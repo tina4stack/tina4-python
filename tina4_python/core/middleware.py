@@ -842,24 +842,49 @@ class CsrfMiddleware:
                 403,
             )
 
-        # Session binding — if token has session_id, verify it matches
-        token_session_id = payload.get("session_id")
-        if token_session_id:
-            session = getattr(request, "session", None)
-            current_session_id = None
-            if session is not None:
-                current_session_id = getattr(session, "session_id", None)
-                if current_session_id is None and hasattr(session, "get"):
-                    current_session_id = session.get("session_id")
-
-            if current_session_id and token_session_id != current_session_id:
-                return request, response.error(
-                    "CSRF_INVALID",
-                    "Invalid or missing form token",
-                    403,
-                )
+        # Session binding, fail closed: see _csrf_session_binding_holds.
+        if not _csrf_session_binding_holds(payload.get("session_id"),
+                                           _csrf_current_session_id(request)):
+            return request, response.error(
+                "CSRF_INVALID",
+                "Invalid or missing form token",
+                403,
+            )
 
         return request, response
+
+
+def _csrf_current_session_id(request):
+    """The id of the session this request carries, or None when none resolves.
+
+    Read through the Session's own ``session_id`` accessor, the one
+    form_token() binds with. Never ``session.get("session_id")``: that is a
+    DATA key nothing sets, so it could only ever stand in for the real id.
+    """
+    session = getattr(request, "session", None)
+    session_id = getattr(session, "session_id", None) if session is not None else None
+    return session_id or None
+
+
+def _csrf_session_binding_holds(token_session_id, current_session_id) -> bool:
+    """Whether a form token's session binding admits this request.
+
+    A bound token (a non-empty ``session_id`` claim) passes only on the session
+    it was rendered for: a different session, or none that resolves, is refused.
+
+    An unbound token passes only when the request carries no session at all.
+    Every dispatched request has a session before a template renders, and
+    form_token() binds to it (keeping a fresh session alive), so the normal form
+    flow never produces an unbound token. One comes only from a render outside
+    any request or a hand-minted ``get_token({"type": "form"})``, and accepting
+    it on a request that has a session would let one visitor's token be
+    replayed against any other. With no session (the session layer is down and
+    degraded, ADR-0021) form_token() itself renders unbound tokens, so forms keep
+    working, and there is no session-borne credential to forge.
+    """
+    if not token_session_id:
+        return current_session_id is None
+    return current_session_id is not None and token_session_id == current_session_id
 
 
 def attach_csrf_from_env() -> bool:
