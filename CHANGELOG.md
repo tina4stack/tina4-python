@@ -9,6 +9,22 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## 3.13.167 - 2026-11-30
+
+### Security
+
+- Routes match the raw request path (ASGI `raw_path`, exposed as `request.raw_path`), not the decoded one (GHSA-7vj6-vpp6-r82q, low). An encoded slash (`%2F`) can no longer cross a segment and pick a different route, and `/admin%0A` no longer matches `/admin` (patterns are anchored with `\Z`). Path parameters are decoded exactly once with `unquote` (`+` stays `+`), which also fixes parameters arriving still encoded on the built-in dev server (#339).
+- The `Api` client no longer follows a redirect from https to http; it returns the 3xx with an error instead of resending the request in clear text (GHSA-9pmj-4fhx-wh27, low) (#339).
+- CSRF form tokens fail closed on session binding. A form token's `session_id` must equal the id of the request's session, read through the session's own accessor. A bound token is refused when the session cannot be resolved, and an unbound token is refused on any request that has a session; both used to pass. Forms rendered with `form_token()` during a request are unaffected, including a first visit. **Upgrade:** code that posts a hand-minted `get_token({"type": "form"})` or a token rendered outside a request must render the form in the request instead (#340).
+
+### Fixed
+
+- `Api`: an explicit `content_type` wins (also over a stream's per-call header), else a Content-Type configured on the client, else `application/json`. The `application/json` default no longer overwrites a configured Content-Type (#341).
+
+### Changed
+
+- The health endpoint's production body `{"status", "uptime", "framework"}` (with `version` only under `TINA4_DEBUG=true`) is now recorded as ADR-0078 and proven on a real server in both modes. The MCP docs now say that `TINA4_API_KEY` is accepted only as the MCP transport's fallback while `TINA4_MCP_TOKEN` is unset (#342).
+
 ## 3.13.166 - 2026-11-24
 
 ### Security
