@@ -166,7 +166,7 @@ class CaseInsensitiveDict(dict):
 # (stashed by middleware over the request's lifetime), and the `_`-prefixed
 # dispatch-internal fields.
 _READONLY_FIELDS = frozenset((
-    "method", "path", "url", "scheme", "query_string", "query", "headers",
+    "method", "path", "raw_path", "url", "scheme", "query_string", "query", "headers",
     "body", "raw_body", "cookies", "files", "ip", "remote_ip", "content_type",
 ))
 
@@ -175,7 +175,7 @@ class Request:
     """Parsed HTTP request — everything a route handler needs."""
 
     __slots__ = (
-        "method", "path", "url", "scheme", "query_string", "params", "query",
+        "method", "path", "raw_path", "url", "scheme", "query_string", "params", "query",
         "headers", "body", "raw_body", "cookies", "files", "ip", "remote_ip",
         "content_type", "session", "user", "_route_params", "_handler", "_frozen",
     )
@@ -185,6 +185,8 @@ class Request:
                                         # of from_scope(), the real construction path.
         self.method: str = "GET"
         self.path: str = "/"
+        self.raw_path: str = ""         # Path as it arrived, still percent-encoded;
+                                        # what the router matches on. "" = use path.
         self.url: str = "/"
         self.scheme: str = "http"       # Native connection scheme (see is_secure_scheme)
         self.query_string: str = ""
@@ -261,6 +263,7 @@ class Request:
         req = cls()
         req.method = scope.get("method", "GET")
         req.path = scope.get("path", "/")
+        req.raw_path = scope_raw_path(scope)
         req.query_string = scope.get("query_string", b"").decode()
         req.raw_body = body
 
@@ -403,6 +406,20 @@ class Request:
 # Parsed TINA4_TRUSTED_PROXIES, cached on the raw env string so a change is
 # picked up but the parse does not run per request. (raw_value, networks)
 _trusted_proxy_cache: tuple = (None, ())
+
+
+def scope_raw_path(scope: dict) -> str:
+    """The request path as it arrived, still percent-encoded.
+
+    ASGI ``path`` is already decoded, so an encoded ``/`` (``%2F``) and a
+    decoded control character are indistinguishable from the real thing in it.
+    Routing must see ``raw_path``; ``path`` is the fallback only for a server
+    that sends no ``raw_path``.
+    """
+    raw = scope.get("raw_path")
+    if isinstance(raw, (bytes, bytearray)) and raw:
+        return bytes(raw).decode("utf-8", errors="replace").partition("?")[0]
+    return scope.get("path", "/")
 
 
 def _normalise_ip(value: str) -> str:

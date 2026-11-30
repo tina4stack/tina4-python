@@ -30,6 +30,7 @@ from tina4_python.core.request import (
     PayloadTooLarge,
     _resolve_limit,
     max_upload_size,
+    scope_raw_path,
 )
 from tina4_python.core.response import Response, unsafe_header_reason
 from tina4_python.core.router import Router
@@ -1280,7 +1281,7 @@ async def _handle_asgi_websocket(scope: dict, receive, send):
     """Handle ASGI WebSocket connections, dispatching to registered routes."""
     path = scope.get("path", "/")
 
-    route, params = Router.match_ws(path)
+    route, params = Router.match_ws(scope_raw_path(scope))
     if route is None:
         # No matching WebSocket route — reject
         await send({"type": "websocket.close", "code": 4004})
@@ -2440,6 +2441,12 @@ def _request_logging_enabled(is_dev: bool) -> bool:
 #
 # Same shape as tina4-ruby/lib/tina4/dispatch_pipeline.rb and
 # tina4-nodejs/packages/core/src/dispatchPipeline.ts.
+def _routing_path(request: Request) -> str:
+    """The path the router matches: the raw (still-encoded) path when the
+    server sent one, else the decoded ``path``. See ``scope_raw_path``."""
+    return request.raw_path or request.path
+
+
 class DispatchContext:
     """Per-request state shared between stages.
 
@@ -2486,7 +2493,7 @@ async def _stage_cors_preflight(ctx: DispatchContext) -> Response | None:
         return None
 
     _cors.apply(ctx.request, ctx.response)
-    ctx.response.header("Allow", ", ".join(Router.methods_allowed_for_path(ctx.request.path)))
+    ctx.response.header("Allow", ", ".join(Router.methods_allowed_for_path(_routing_path(ctx.request))))
     ctx.response.status(204)
     return ctx.response
 
@@ -2664,7 +2671,7 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
     The route's OWN middleware stays AFTER the gate, so middleware attached to
     a secured route never processes an unauthenticated request.
     """
-    route, params = Router.match(ctx.request.method, ctx.request.path)
+    route, params = Router.match(ctx.request.method, _routing_path(ctx.request))
     ctx.route = route
 
     if not route:
@@ -2739,7 +2746,7 @@ def _stage_method_not_allowed(ctx: DispatchContext) -> bool:
 
     Returns True when it answered, so ``_stage_not_found`` is skipped.
     """
-    allowed = Router.methods_allowed_for_path(ctx.request.path)
+    allowed = Router.methods_allowed_for_path(_routing_path(ctx.request))
     if not allowed:
         return False
 
