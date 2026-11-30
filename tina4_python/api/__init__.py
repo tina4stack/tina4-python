@@ -141,6 +141,11 @@ class _AuthStripRedirectHandler(HTTPRedirectHandler):
     It also re-validates the redirect target against the SSRF guard (ADR-0084):
     a hop to a private/internal address is refused even when the initial URL was
     public, closing the redirect-to-metadata SSRF vector.
+
+    A hop from https down to http is never followed: the request the caller
+    made over TLS would be re-sent in clear text. The 3xx comes back as it
+    would for any redirect urllib declines (HTTPError -> the result dict with
+    ``http_code`` set to the 3xx).
     """
 
     def __init__(self, allow_hosts=None):
@@ -148,6 +153,9 @@ class _AuthStripRedirectHandler(HTTPRedirectHandler):
         self._allow_hosts = allow_hosts or []
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(req.full_url).scheme == "https" and urlparse(newurl).scheme == "http":
+            raise HTTPError(req.full_url, code,
+                            f"{msg} (redirect from https to http refused)", headers, fp)
         # Guard BEFORE following: the dangerous hop is the one the caller never
         # wrote. Raises SsrfError, which the request path turns into an error dict.
         guard_url(newurl, self._allow_hosts)
