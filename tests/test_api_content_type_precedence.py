@@ -26,6 +26,7 @@ class _ContentTypeRecorder:
     def __init__(self):
         self.content_type = None
         self.body = None
+        self.all = {}
         recorder = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -38,13 +39,17 @@ class _ContentTypeRecorder:
                 length = int(self.headers.get("Content-Length") or 0)
                 recorder.body = self.rfile.read(length) if length else b""
                 recorder.content_type = self.headers.get("Content-Type")
+                recorder.all = {name: self.headers.get_all(name) or []
+                                for name in ("Content-Type", "User-Agent", "Authorization", "Cookie")}
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                if self.path == "/set-cookie":
+                    self.send_header("Set-Cookie", "jar=1")
                 self.send_header("Content-Length", "2")
                 self.end_headers()
                 self.wfile.write(b"{}")
 
-            do_POST = do_PUT = do_PATCH = _record
+            do_GET = do_POST = do_PUT = do_PATCH = _record
 
         self._httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
@@ -153,3 +158,51 @@ class TestUploadContentType:
         api.upload("/x", file_bytes=b"data", filename="a.txt",
                    headers={"Content-Type": "multipart/mixed; boundary=x"})
         assert server.content_type == "multipart/mixed; boundary=x"
+
+
+class TestOneLinePerHeaderName:
+    """Header names are case-insensitive: the same name in two cases must go
+    out as ONE line on every send path (asserted on every value received)."""
+
+    def test_upload_multipart_replaces_a_configured_content_type_in_any_case(self, server):
+        Api(server.base_url, headers={"content-type": "text/plain"}).upload(
+            "/x", file_bytes=b"data", filename="a.txt")
+        assert len(server.all["Content-Type"]) == 1
+        assert server.all["Content-Type"][0].startswith("multipart/form-data; boundary=")
+
+    def test_upload_per_call_content_type_replaces_multipart_in_any_case(self, server):
+        Api(server.base_url, headers={"CONTENT-TYPE": "text/plain"}).upload(
+            "/x", file_bytes=b"data", filename="a.txt",
+            headers={"content-type": "multipart/mixed; boundary=x"})
+        assert server.all["Content-Type"] == ["multipart/mixed; boundary=x"]
+
+    def test_stream_per_call_header_replaces_a_configured_one_in_another_case(self, server):
+        api = Api(server.base_url, headers={"content-type": "text/plain"})
+        b"".join(api.stream_bytes("/x", method="POST", body="hi",
+                                  extra_headers={"Content-Type": "text/csv"}))
+        assert server.all["Content-Type"] == ["text/csv"]
+
+    def test_download_sends_a_configured_lowercase_content_type_once(self, server, tmp_path):
+        api = Api(server.base_url, headers={"content-type": "text/plain"})
+        assert api.download("/x", dest_path=str(tmp_path / "out"))["http_code"] == 200
+        assert server.all["Content-Type"] == ["text/plain"]
+
+    def test_configured_user_agent_in_any_case_replaces_the_default(self, server):
+        Api(server.base_url, headers={"user-agent": "probe/1"}).post("/x", body="hi")
+        assert server.all["User-Agent"] == ["probe/1"]
+
+    def test_bearer_token_replaces_a_configured_authorization_in_any_case(self, server):
+        api = Api(server.base_url, bearer_token="synthetic-token",
+                  headers={"authorization": "Basic c3ludGg6ZXRpYw=="})
+        api.post("/x", body="hi")
+        sent = server.all["Authorization"]
+        assert len(sent) == 1, "authorization: expected exactly one line"
+        assert sent == ["Bearer synthetic-token"], "authorization: the bearer token must win"
+
+    def test_cookie_jar_replaces_a_configured_cookie_in_any_case(self, server):
+        api = Api(server.base_url, headers={"cookie": "configured=1"}, cookies=True)
+        api.get("/set-cookie")
+        api.post("/x", body="hi")
+        sent = server.all["Cookie"]
+        assert len(sent) == 1, "cookie: expected exactly one line"
+        assert sent == ["jar=1"], "cookie: the jar must win"
