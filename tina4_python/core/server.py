@@ -711,7 +711,9 @@ async def _health_handler(request: Request, response: Response) -> Response:
     Dependency health (database, cache, queue) belongs on a READINESS endpoint,
     which withdraws traffic WITHOUT a restart. See ADR-0016.
 
-    The body is exactly four keys, identical in all four frameworks. It used to
+    The body is {status, uptime, framework} in all four frameworks, plus
+    ``version`` in debug only (ADR-0078: in production the exact version only
+    helps match the instance to known vulnerabilities). It used to
     also carry ``errors`` and ``latest_error`` read from ``data/.broken``. Once
     those stopped driving the status code they were pure diagnostics, and
     diagnostics do not belong on a probe endpoint that should stay minimal and

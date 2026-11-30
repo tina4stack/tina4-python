@@ -242,7 +242,9 @@ def is_request_allowed(remote_ip: str, has_valid_token: bool = False) -> bool:
       `TINA4_MCP_REMOTE` is truthy AND a valid token was supplied
       (`has_valid_token`). A bare `TINA4_MCP_REMOTE=true` is no longer
       enough — remote access to file_write / database_execute now requires
-      a token (TINA4_MCP_TOKEN only; TINA4_API_KEY never unlocks it, ADR-0078).
+      a token: TINA4_MCP_TOKEN, or - only while TINA4_MCP_TOKEN is unset - the
+      MCP transport's documented TINA4_API_KEY fallback (ADR-0082 s4). The
+      other /__dev routes never accept the API key (ADR-0078).
 
     `remote_ip` MUST be the raw socket peer (request.remote_ip).
     """
