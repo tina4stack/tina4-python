@@ -24,6 +24,7 @@ Routes are registered via decorators. Pattern matching supports dynamic params.
 import re
 import inspect
 import functools
+from urllib.parse import unquote
 from tina4_python.debug import Log
 
 
@@ -252,14 +253,11 @@ class Router:
     @staticmethod
     def match_ws(path: str) -> tuple[dict | None, dict]:
         """Find a WebSocket route matching the given path. Returns (route, params)."""
+        path = _matchable_path(path)
         for route in _ws_routes:
             m = route["pattern"].match(path)
             if m:
-                params = {}
-                _types = route.get("param_types", {})
-                for i, name in enumerate(route["param_names"]):
-                    params[name] = _cast_param(m.group(i + 1), _types.get(name))
-                return route, params
+                return route, _route_params(route, m)
         return None, {}
 
     @staticmethod
@@ -474,31 +472,20 @@ class Router:
         the way out, so the handler doesn't need to know HEAD even happened.
         """
         method_upper = method.upper()
+        path = _matchable_path(path)
 
-        # First pass: exact method match (covers HEAD → explicit HEAD route too)
-        for route in _routes:
-            if route["method"] not in (method_upper, "ANY"):
-                continue
-            m = route["pattern"].match(path)
-            if m:
-                params = {}
-                _types = route.get("param_types", {})
-                for i, name in enumerate(route["param_names"]):
-                    params[name] = _cast_param(m.group(i + 1), _types.get(name))
-                return route, params
-
-        # Second pass: HEAD auto-fallback to GET when no HEAD route registered
+        # First pass: exact method match (covers HEAD → explicit HEAD route too).
+        # Second pass: HEAD auto-fallback to GET when no HEAD route registered.
+        passes = [(method_upper, "ANY")]
         if method_upper == "HEAD":
+            passes.append(("GET", "ANY"))
+        for methods in passes:
             for route in _routes:
-                if route["method"] not in ("GET", "ANY"):
+                if route["method"] not in methods:
                     continue
                 m = route["pattern"].match(path)
                 if m:
-                    params = {}
-                    _types = route.get("param_types", {})
-                    for i, name in enumerate(route["param_names"]):
-                        params[name] = _cast_param(m.group(i + 1), _types.get(name))
-                    return route, params
+                    return route, _route_params(route, m)
 
         return None, {}
 
@@ -519,6 +506,7 @@ class Router:
         method_order = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
         seen: set[str] = set()
         any_matched = False
+        path = _matchable_path(path)
 
         for route in _routes:
             if not route["pattern"].match(path):
@@ -612,6 +600,37 @@ _TYPE_CASTS = {
 
 _SLASH_RUN = re.compile(r"/+")
 
+# The two escapes that stay encoded while a path is matched: an encoded "/"
+# must stay inside its segment (``/f/a%2Fb`` is ONE segment, so it can never
+# reach ``/f/{x}/{y}``), and an encoded "%" must not turn into the start of a
+# new escape (``%252F`` is the text ``%2F``, never a slash).
+_KEPT_ESCAPES = re.compile(r"(%2[fF]|%25)")
+
+
+def _matchable_path(path: str) -> str:
+    """The form of a request path that route patterns are matched against.
+
+    ``path`` is the path as it arrived (ASGI ``raw_path``). Every escape is
+    decoded except ``%2F`` and ``%25``, so a route still matches an encoded
+    literal segment (``/caf%C3%A9`` reaches ``/café``) while an encoded slash
+    can never cross a segment boundary. Each captured param is then decoded
+    exactly once by :func:`_route_params`.
+    """
+    if "%" not in path:
+        return path
+    pieces = _KEPT_ESCAPES.split(path)
+    return "".join(piece if i % 2 else unquote(piece) for i, piece in enumerate(pieces))
+
+
+def _route_params(route: dict, m: "re.Match") -> dict:
+    """Decode (``unquote``, never ``unquote_plus``: ``+`` is a literal in a
+    path) and type-cast each captured param of a matched route."""
+    types = route.get("param_types", {})
+    return {
+        name: _cast_param(unquote(m.group(i + 1)), types.get(name))
+        for i, name in enumerate(route["param_names"])
+    }
+
 
 def _join_group_path(prefix: str, path: str) -> str:
     """Join a route-group prefix with a route's own path.
@@ -698,7 +717,9 @@ def _compile_pattern(path: str) -> tuple[re.Pattern, list[str], dict[str, str]]:
         else:
             regex_parts.append(re.escape(segment))
 
-    pattern_str = "^/" + "/".join(regex_parts) + "/?$"
+    # \Z, never $: in Python's re, $ also matches just before a trailing
+    # newline, so a "/admin" pattern ending in $ also matched "/admin" + LF.
+    pattern_str = "^/" + "/".join(regex_parts) + r"/?\Z"
     return re.compile(pattern_str), param_names, param_types
 
 
