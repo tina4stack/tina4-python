@@ -120,3 +120,17 @@ async def test_endpoint_provider_none_but_fragment_exists_renders_empty_context(
     resp = await live_endpoint("static", Request(), Response())
     assert resp.status_code == 200
     assert "<p>hello</p>" in resp.content.decode()
+
+
+def test_an_unknown_live_name_is_echoed_as_plain_text_never_as_html(monkeypatch):
+    """GET /__frond/live/{name} is always on, production included, so its 404
+    must not reflect the URL-decoded name as markup. Real route, real dispatch,
+    debug off. Ruby and Node answered this 404 as text/html."""
+    from tina4_python.test_client import TestClient
+
+    monkeypatch.setenv("TINA4_DEBUG", "false")
+    _register_route_module()
+    _fresh()
+    resp = TestClient().get("/__frond/live/%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E")
+    assert resp.status == 404
+    assert resp.headers.get("content-type", "").startswith("text/plain")

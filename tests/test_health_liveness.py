@@ -25,8 +25,8 @@ the wrong response to a broken route file, so a recorded route error no longer
 touches the status code.
 
 Nor does it appear in the body. Once errors stopped driving the status they were
-pure diagnostics, and the wire contract is exactly four keys - status, version,
-uptime, framework - identical in all four frameworks. ``.broken`` is still
+pure diagnostics, and the wire contract is {status, uptime, framework} - plus
+`version` in debug only (ADR-0078) - identical in all four frameworks. ``.broken`` is still
 written, and the dev dashboard and the MCP tools still read it; the probe just
 stopped carrying it.
 
@@ -66,13 +66,13 @@ def _write_project(root: Path, port: int) -> None:
     )
 
 
-def _boot(root: Path, port: int) -> subprocess.Popen:
+def _boot(root: Path, port: int, debug: bool = False) -> subprocess.Popen:
     import os
 
     env = dict(os.environ)
     env.update({
         "TINA4_OVERRIDE_CLIENT": "true",
-        "TINA4_DEBUG": "false",
+        "TINA4_DEBUG": "true" if debug else "false",
         "PYTHONPATH": child_pythonpath(),
         "PORT": str(port),
     })
@@ -208,13 +208,35 @@ class TestHealthWireContract:
         payload = json.loads(_get(port, "/health")[1])
         assert payload["framework"] == "tina4-python"
 
-    def test_the_body_is_exactly_the_contract_keys(self, live_server):
+    def test_the_production_body_is_exactly_status_uptime_and_framework(self, live_server):
         """The whole point of the contract: one key set, four frameworks.
 
-        Outside debug all four emit exactly {status, uptime, framework}; debug
-        adds `version` (ADR-0078, superseding the ADR-0016 key set). Any other
-        key is a key three other frameworks do not send.
+        Outside debug all four emit exactly {status, uptime, framework}; the
+        release version is withheld (ADR-0078, superseding the ADR-0016 key
+        set). Any other key is a key three other frameworks do not send.
         """
         _, port = live_server
-        payload = json.loads(_get(port, "/health")[1])
-        assert set(payload) == {"status", "uptime", "framework"}
+        for path in ("/health", "/__health"):
+            payload = json.loads(_get(port, path)[1])
+            assert set(payload) == {"status", "uptime", "framework"}, path
+
+    def test_the_debug_body_also_carries_the_version(self, tmp_path):
+        """In debug the body adds the exact release version (ADR-0078)."""
+        from tina4_python import __version__
+
+        port = free_port()
+        _write_project(tmp_path, port)
+        proc = _boot(tmp_path, port, debug=True)
+        try:
+            for path in ("/health", "/__health"):
+                status, body = _get(port, path)
+                assert status == 200, path
+                payload = json.loads(body)
+                assert set(payload) == {"status", "uptime", "framework", "version"}, path
+                assert payload["version"] == __version__
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
