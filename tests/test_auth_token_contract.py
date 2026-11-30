@@ -181,8 +181,17 @@ def test_a_form_token_still_passes_csrf(monkeypatch):
     async def _csrf(request, response):
         return response({"user": request.user})
 
+    # The form is rendered on the user's own session, as a real page is: a form
+    # token is bound to the session that rendered it (CSRF session binding).
+    @noauth()
+    @route_get("/contract/form")
+    async def _form(request, response):
+        from tina4_python.frond.engine import Frond
+        return response(str(Frond().render_string("{{ form_token_value() }}")).strip())
+
     cookie = _session_cookie({"token": get_token({"user_id": 11})})
-    passed = _call("POST", "/contract/csrf", cookie=cookie, body={"formToken": _form_token()})
+    rendered = _call("GET", "/contract/form", cookie=cookie).content.decode().strip()
+    passed = _call("POST", "/contract/csrf", cookie=cookie, body={"formToken": rendered})
     assert passed.status_code == 200, passed.content
     assert json.loads(passed.content)["user"]["user_id"] == 11
     assert _call("POST", "/contract/csrf", cookie=cookie, body={}).status_code == 403

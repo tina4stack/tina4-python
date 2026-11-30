@@ -426,16 +426,49 @@ class TestCsrfSessionBinding:
         assert res.passed is True
         assert res.status_code == 200
 
-    def test_token_without_session_id_skips_binding_check(self):
-        # No session_id claim → binding check does not run, so a mismatched
-        # request session is irrelevant and the request passes.
-        token = _make_form_token()
-        res = _dispatch(
-            body={"formToken": token},
-            session=_started_session("some-other-session"),
-        )
+    def test_token_without_session_id_is_rejected_when_the_request_has_a_session(self):
+        # The normal form flow always binds (form_token() binds to the request
+        # session), so an unbound token on a request that carries a session is
+        # one rendered outside any request or minted by hand: refused.
+        session = Session()
+        session.start()
+        res = _dispatch(body={"formToken": _make_form_token()}, session=session)
+        assert res.passed is False
+        assert res.status_code == 403
+
+    def test_token_without_session_id_passes_when_the_request_has_no_session(self):
+        # No session at all (the session layer is down and degraded): form_token()
+        # renders unbound tokens then, so they keep working.
+        res = _dispatch(body={"formToken": _make_form_token()})
         assert res.passed is True
         assert res.status_code == 200
+
+    def test_a_bound_token_is_rejected_when_no_session_resolves(self):
+        session = Session()
+        session.start()
+        token = _make_form_token(extra_claims={"session_id": session.session_id})
+        res = _dispatch(body={"formToken": token})
+        assert res.passed is False
+        assert res.status_code == 403
+
+    def test_a_token_bound_to_the_real_session_id_passes(self):
+        session = Session()
+        session.start()
+        token = _make_form_token(extra_claims={"session_id": session.session_id})
+        res = _dispatch(body={"formToken": token}, session=session)
+        assert res.passed is True
+        assert res.status_code == 200
+
+    def test_a_session_id_data_key_is_not_the_session_id(self):
+        # The id is read through the Session's accessor. A "session_id" DATA key
+        # (which nothing in the framework sets) must not stand in for it: a
+        # session with no id resolves to no session, and a bound token is refused.
+        session = Session()
+        session.set("session_id", "chosen-by-the-app")
+        token = _make_form_token(extra_claims={"session_id": "chosen-by-the-app"})
+        res = _dispatch(body={"formToken": token}, session=session)
+        assert res.passed is False
+        assert res.status_code == 403
 
 
 # ── Token rotation / refresh ───────────────────────────────────────

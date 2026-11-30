@@ -21,7 +21,7 @@ import pytest
 from tina4_python.auth import get_token
 from tina4_python.cache import ResponseCache
 from tina4_python.core.middleware import CsrfMiddleware, Middleware
-from tina4_python.core.router import Router, get as route_get, middleware, post as route_post
+from tina4_python.core.router import Router, get as route_get, middleware, noauth, post as route_post
 from tina4_python.frond.engine import Frond
 from tina4_python.test_client import TestClient
 
@@ -60,6 +60,12 @@ def _app(tmp_path, monkeypatch):
     @route_post("/save")
     async def save(request, response):
         return response.json({"saved": True})
+
+    # A public form: no identity is required, so CSRF alone decides the write.
+    @noauth()
+    @route_post("/contact")
+    async def contact(request, response):
+        return response.json({"sent": True})
 
     yield
     Router.clear()
@@ -161,3 +167,68 @@ def test_a_dispatch_does_not_leave_its_session_bound_afterwards():
 
     token = asyncio.run(dispatch_then_render())
     assert "session_id" not in Auth(secret=os.environ["TINA4_SECRET"]).get_payload(token)
+
+
+# ── The binding fails closed ───────────────────────────────────────
+#
+# The check used to run only when BOTH sides had an id: a token with no
+# session_id claim skipped it, and so did a write whose session id could not be
+# resolved. Every dispatched request has a session before any template renders,
+# and a token rendered on a fresh session keeps that session (see above), so
+# the normal form flow always produces a bound token that its own POST matches.
+
+
+def _unbound_token():
+    """A real form token rendered outside any request: it carries no session_id."""
+    from tina4_python.auth import Auth
+    token = str(Frond().render_string("{{ form_token_value() }}")).strip()
+    assert "session_id" not in Auth(secret=os.environ["TINA4_SECRET"]).get_payload(token)
+    return token
+
+
+def _session_layer_down(monkeypatch):
+    # An unknown backend makes Session() raise inside _init_session, which logs
+    # and serves the request with request.session = None (ADR-0021 degrade).
+    monkeypatch.setenv("TINA4_SESSION_BACKEND", "no-such-backend")
+
+
+def test_a_bound_token_is_refused_when_the_write_has_no_session(monkeypatch):
+    victim = Browser()
+    victim.get("/login")
+    own = _rendered_token(victim)
+    _session_layer_down(monkeypatch)
+
+    assert victim.post("/contact", own).status == 403
+
+
+def test_an_unbound_token_is_refused_on_a_write_that_has_a_session():
+    victim = Browser()
+    victim.get("/login")
+
+    assert victim.post("/contact", _unbound_token()).status == 403
+
+
+def test_an_unbound_token_passes_when_the_write_has_no_session(monkeypatch):
+    # Frond renders an unbound token while the session layer is down, so the
+    # form keeps working through the outage; there is no session to forge with.
+    token = _unbound_token()
+    _session_layer_down(monkeypatch)
+
+    assert Browser().post("/contact", token).status == 200
+
+
+def test_the_normal_form_round_trip_passes_from_a_first_visit():
+    visitor = Browser()
+    token = _rendered_token(visitor, "/fresh")
+
+    assert visitor.post("/contact", token).status == 200
+
+
+def test_csrf_disabled_still_lets_any_token_through(monkeypatch):
+    attacker, victim = Browser(), Browser()
+    stolen = _rendered_token(attacker)
+    victim.get("/login")
+    monkeypatch.setenv("TINA4_CSRF", "false")
+
+    assert victim.post("/contact", stolen).status == 200
+    assert victim.post("/contact", _unbound_token()).status == 200
