@@ -76,7 +76,7 @@ def test_pool_transaction_lease_prevents_cross_context_dirty_reads_and_lost_writ
     assert [row['id'] for row in db.fetch(f'SELECT id FROM {name} ORDER BY id')] == list(range(100, 104))
 
 
-def test_pool_exhaustion_blocks_then_raises_without_sharing_a_live_transaction(database):
+def test_pool_exhaustion_fails_without_sharing_a_live_transaction(database):
     make, _ = database
     db = make(1)
     db.start_transaction()
