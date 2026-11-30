@@ -71,6 +71,19 @@ def _keep_cross_origin_headers(headers: dict) -> dict:
     return {k: v for k, v in headers.items() if k.lower() in _KEEP_ON_CROSS_ORIGIN}
 
 
+def _label_body(headers: dict, content_type: str | None) -> None:
+    """Set a body's Content-Type: an explicit ``content_type`` wins over any
+    configured or per-call one (in any case); else one already present stays;
+    else application/json."""
+    present = [key for key in headers if key.lower() == "content-type"]
+    if content_type:
+        for key in present:
+            del headers[key]
+        headers["Content-Type"] = content_type
+    elif not present:
+        headers["Content-Type"] = "application/json"
+
+
 class ApiTimeoutError(TimeoutError):
     """A ``stream_*`` call exceeded TINA4_API_CONNECT_TIMEOUT or TINA4_API_TIMEOUT."""
 
@@ -283,15 +296,21 @@ class Api:
             url += "?" + urlencode(params)
         return self._request("GET", url)
 
-    def post(self, path: str = "", body=None, content_type: str = "application/json") -> dict:
-        """HTTP POST request."""
+    def post(self, path: str = "", body=None, content_type: str | None = None) -> dict:
+        """HTTP POST request.
+
+        Content-Type precedence (post/put/patch/send_request/stream_*): an
+        explicit ``content_type`` wins; when omitted, a Content-Type configured
+        on the client (or a stream's per-call header) applies; else
+        application/json.
+        """
         return self._request("POST", self._url(path), body, content_type)
 
-    def put(self, path: str = "", body=None, content_type: str = "application/json") -> dict:
+    def put(self, path: str = "", body=None, content_type: str | None = None) -> dict:
         """HTTP PUT request."""
         return self._request("PUT", self._url(path), body, content_type)
 
-    def patch(self, path: str = "", body=None, content_type: str = "application/json") -> dict:
+    def patch(self, path: str = "", body=None, content_type: str | None = None) -> dict:
         """HTTP PATCH request."""
         return self._request("PATCH", self._url(path), body, content_type)
 
@@ -300,7 +319,7 @@ class Api:
         return self._request("DELETE", self._url(path), body)
 
     def send_request(self, method: str, path: str = "", body=None,
-                     content_type: str = "application/json") -> dict:
+                     content_type: str | None = None) -> dict:
         """Generic request method — pick the HTTP verb at call time.
 
         ``send_request`` is the name all four frameworks share (PHP
@@ -362,9 +381,11 @@ class Api:
         body = self._build_multipart_body(
             boundary, field_name, upload_name, bytes(content),
             part_content_type, extra_fields)
-        content_type = f"multipart/form-data; boundary={boundary}"
-        return self._request("POST", self._url(path), body, content_type,
-                             extra_headers=headers)
+        # The multipart type sits under the per-call headers (which may override
+        # it, as before) but above the client's configured Content-Type.
+        multipart = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        return self._request("POST", self._url(path), body, None,
+                             extra_headers={**multipart, **(headers or {})})
 
     def download(self, path: str = "", dest_path: str | None = None,
                  params: dict | None = None) -> dict:
@@ -454,7 +475,7 @@ class Api:
     # http.client's ``response.read(n)`` streams cleanly.
 
     def stream_bytes(self, path: str = "", *, method: str = "GET",
-                     body=None, content_type: str = "application/json",
+                     body=None, content_type: str | None = None,
                      extra_headers: dict | None = None,
                      timeout: float | None = None,
                      connect_timeout: float | None = None,
@@ -806,7 +827,7 @@ class Api:
         chunks.append(delimiter + b"--" + crlf)
         return b"".join(chunks)
 
-    def _build_request(self, method: str, url: str, body, content_type: str,
+    def _build_request(self, method: str, url: str, body, content_type: str | None,
                        extra_headers: dict | None = None) -> Request:
         # VERSION-DEC-03 (feature 130): every outbound request carries a
         # default ``Tina4/<version>`` User-Agent. ``self._headers`` is merged
@@ -840,18 +861,17 @@ class Api:
 
         data = None
         if body is not None:
-            if content_type == "application/json" and isinstance(body, (dict, list)):
+            if content_type in (None, "application/json") and isinstance(body, (dict, list)):
                 data = json.dumps(body, default=str).encode("utf-8")
-                headers["Content-Type"] = "application/json"
             elif isinstance(body, str):
                 data = body.encode("utf-8")
-                headers["Content-Type"] = content_type
             elif isinstance(body, bytes):
                 data = body
-                headers["Content-Type"] = content_type
 
         if extra_headers:
             headers.update(extra_headers)
+        if data is not None:
+            _label_body(headers, content_type)
 
         # Match redirect policy after every configured/per-call header merge.
         if not _same_origin(url, self.base_url):
@@ -860,7 +880,7 @@ class Api:
         return Request(url, data=data, headers=headers, method=method)
 
     def _request(self, method: str, url: str, body=None,
-                 content_type: str = "application/json",
+                 content_type: str | None = None,
                  extra_headers: dict | None = None) -> dict:
         """Execute the request with opt-in retry/backoff. Returns a result dict.
 
