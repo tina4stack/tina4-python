@@ -98,6 +98,19 @@ def _child_env(port: int, **extra) -> dict:
     return env
 
 
+def _serves_our_app(port: int) -> bool:
+    """Whether OUR app answers on the port (its /ping), not merely whether the
+    port accepts: on Windows a free 127.0.0.1 port can still be held by an
+    orphaned server listening on 0.0.0.0, and a bare connect would count it."""
+    if not port_open(port, timeout=0.2):
+        return False
+    try:
+        status, body = _get(port, "/ping")
+    except Exception:
+        return False
+    return status == 200 and '"ok"' in body
+
+
 def _run_to_exit(proj, env, argv, timeout: float = 60.0):
     """Run a child to completion; return (exit code, combined output, served)."""
     port = int(env["PORT"])
@@ -109,7 +122,7 @@ def _run_to_exit(proj, env, argv, timeout: float = 60.0):
     deadline = time.time() + timeout
     try:
         while time.time() < deadline and proc.poll() is None:
-            if port_open(port, timeout=0.2):
+            if _serves_our_app(port):
                 served = True
                 break
             time.sleep(0.1)
