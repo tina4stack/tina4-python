@@ -433,9 +433,8 @@ def postgres_options(options: "dict[str, list[str]]") -> "dict[str, str]":
     for key in chosen:
         if key in POSTGRES_URL_ONLY_KEYWORDS:
             raise DatabaseUrlError(
-                f"DatabaseUrl: unsupported option '{key}' for postgres "
-                f"(supported: libpq connection keywords other than "
-                f"{', '.join(POSTGRES_URL_ONLY_KEYWORDS)}, which belong in the URL itself)")
+                f"DatabaseUrl: option '{key}' is not allowed in the query for postgres "
+                "(set it in the URL itself)")
     return chosen
 
 

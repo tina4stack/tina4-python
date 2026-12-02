@@ -217,7 +217,7 @@ def test_postgres_sslmode_require_refuses_a_plaintext_server():
 def test_postgres_endpoint_keys_in_query_are_refused():
     for key in ("host", "hostaddr", "port", "dbname", "user", "password", "passfile", "service"):
         message = _refusal(f"postgres://u:p@{CLOSED}/db?{key}={SENTINEL}")
-        assert f"unsupported option '{key}' for postgres" in message, message
+        assert f"option '{key}' is not allowed in the query for postgres (set it in the URL itself)" in message, message
         assert SENTINEL not in message
 
 
