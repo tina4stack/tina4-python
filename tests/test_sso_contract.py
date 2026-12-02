@@ -49,8 +49,9 @@ def test_surface_and_configuration_fail_closed():
     assert Sso._safe_return("//evil.example") == "/"
     with pytest.raises(SsoError):
         Sso(**{**options(), "issuer": "http://identity.example/realm"})
-    with pytest.raises(SsoError, match="cryptography capability"):
-        Sso(**{**options(), "verify": "jwks"})
+    # ADR-0114: jwks mode now configures (cryptography is installed in the test
+    # extra); tests/test_sso_jwks_contract.py proves the verification itself.
+    assert Sso(**{**options(), "verify": "jwks"}).verify == "jwks"
 
 
 def test_reserved_sso_values_never_appear_in_session_all():

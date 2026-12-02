@@ -23,6 +23,54 @@ class SsoError(RuntimeError):
     """An OIDC configuration, protocol, or verification failure."""
 
 
+# ADR-0114: jwks mode verifies the ID token locally. Only these algorithms are
+# accepted, each pinned to the key type (and curve) that may verify it. none,
+# HS* and everything else are refused before any key is touched.
+_JWKS_ALGORITHMS = {"RS256": ("RSA", None), "ES256": ("EC", "P-256")}
+
+# At most one unknown-kid JWKS refetch per window (seconds), so a stream of
+# invented kids can never become a provider fetch per request (ADR-0114 s5).
+_JWKS_REFETCH_COOLDOWN = 60
+
+_CRYPTOGRAPHY_MISSING = (
+    "jwks verification needs the cryptography package. Python's standard library "
+    "has no RSA or ECDSA, and Tina4 does not add a dependency for you. Install it:\n"
+    "    uv add cryptography       (or: pip install cryptography)\n"
+    "Or keep TINA4_SSO_VERIFY=introspection, which needs no package."
+)
+
+
+def _require_cryptography():
+    """The asymmetric primitives jwks mode needs, or a loud SsoError.
+
+    The same opt-in Auth RS256 uses: the import is the detection, and Tina4 never
+    declares the package. Called at configuration (so a missing package fails at
+    startup, not at the first login) and again at verification.
+    """
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+    except ImportError:
+        raise SsoError(_CRYPTOGRAPHY_MISSING) from None
+    return InvalidSignature, hashes, ec, padding, rsa, encode_dss_signature
+
+
+def _b64url_decode(part: str) -> bytes:
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def _numeric(value) -> bool:
+    """An RFC 7519 NumericDate: a JSON number. bool is an int subclass, so excluded."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _same(left, right) -> bool:
+    """Constant-time string equality that also accepts non-ASCII input."""
+    return hmac.compare_digest(str(left).encode(), str(right).encode())
+
+
 def _expires_at(tokens: dict) -> int:
     """When the provider's access token lapses; 0 when it gave no lifetime.
 
@@ -61,7 +109,8 @@ class Sso:
 
     def __init__(self, issuer=None, client_id=None, client_secret=None,
                  redirect_uri=None, scopes=None, verify=None,
-                 post_logout_redirect_uri=None, claim_map=None, timeout=10):
+                 post_logout_redirect_uri=None, claim_map=None, timeout=10,
+                 clock_skew=None):
         self.issuer = (issuer or os.environ.get("TINA4_SSO_ISSUER", "")).rstrip("/")
         self.client_id = client_id or os.environ.get("TINA4_SSO_CLIENT_ID", "")
         self.client_secret = client_secret if client_secret is not None else os.environ.get("TINA4_SSO_CLIENT_SECRET")
@@ -71,7 +120,10 @@ class Sso:
         self.post_logout_redirect_uri = post_logout_redirect_uri or os.environ.get("TINA4_SSO_POST_LOGOUT_REDIRECT_URI")
         self.claim_map = claim_map or self._json_env("TINA4_SSO_CLAIM_MAP", {})
         self.timeout = timeout
+        self.clock_skew = self._clock_skew(clock_skew)
         self.metadata = {}
+        self._jwks = None
+        self._jwks_refetched_at = None
         self._validate_config()
 
     @classmethod
@@ -97,6 +149,16 @@ class Sso:
             raise SsoError(f"{name} must be valid JSON") from exc
 
     @staticmethod
+    def _clock_skew(value):
+        """TINA4_SSO_CLOCK_SKEW: seconds of leeway on exp/nbf, a non-negative integer (default 60)."""
+        raw = value if value is not None else os.environ.get("TINA4_SSO_CLOCK_SKEW", 60)
+        if isinstance(raw, str) and raw.strip().isdigit():
+            raw = int(raw.strip())
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise SsoError("TINA4_SSO_CLOCK_SKEW must be a non-negative integer")
+        return raw
+
+    @staticmethod
     def _loopback(host):
         return host in {"localhost", "127.0.0.1", "::1"}
 
@@ -116,7 +178,7 @@ class Sso:
         if self.verify not in {"introspection", "jwks"}:
             raise SsoError("TINA4_SSO_VERIFY must be introspection or jwks")
         if self.verify == "jwks":
-            raise SsoError("jwks verification requires an installed cryptography capability")
+            _require_cryptography()
         if self.verify == "introspection" and not self.client_secret:
             raise SsoError("introspection verification requires TINA4_SSO_CLIENT_SECRET")
         if not isinstance(self.scopes, list) or "openid" not in self.scopes:
@@ -151,6 +213,8 @@ class Sso:
         required = ["authorization_endpoint", "token_endpoint"]
         if self.verify == "introspection":
             required.append("introspection_endpoint")
+        else:
+            required.append("jwks_uri")
         for key in required:
             if not result.get(key):
                 raise SsoError(f"OIDC discovery is missing {key}")
@@ -205,6 +269,123 @@ class Sso:
             raise SsoError("OIDC token audience mismatch")
         return result
 
+    def _load_jwks(self):
+        """Fetch the provider's key set and REPLACE the cache, so a removed key stops verifying."""
+        result = self._request_json(self.discover()["jwks_uri"])
+        keys = result.get("keys")
+        if not isinstance(keys, list):
+            raise SsoError("OIDC JWKS is malformed")
+        self._jwks = {
+            key["kid"]: key for key in keys
+            if isinstance(key, dict) and isinstance(key.get("kid"), str)
+        }
+
+    def _signing_key(self, kid):
+        """The published JWK for kid: cached, with one refetch per cooldown for an unknown kid."""
+        if self._jwks is None:
+            self._load_jwks()
+        if kid not in self._jwks:
+            now = time.monotonic()
+            if self._jwks_refetched_at is None or now - self._jwks_refetched_at >= _JWKS_REFETCH_COOLDOWN:
+                self._jwks_refetched_at = now
+                self._load_jwks()
+        key = self._jwks.get(kid)
+        if key is None:
+            raise SsoError("OIDC ID token signing key is unknown")
+        return key
+
+    @staticmethod
+    def _public_key(jwk, alg, crypto):
+        """Import a JWK the algorithm may use; the JWK's own use/alg must agree with it."""
+        kty, crv = _JWKS_ALGORITHMS[alg]
+        if (jwk.get("kty") != kty or (crv and jwk.get("crv") != crv)
+                or jwk.get("use", "sig") != "sig" or jwk.get("alg", alg) != alg):
+            raise SsoError("OIDC ID token signing key does not match its algorithm")
+        _, _, ec, _, rsa, _ = crypto
+        try:
+            if kty == "RSA":
+                return rsa.RSAPublicNumbers(
+                    int.from_bytes(_b64url_decode(jwk["e"]), "big"),
+                    int.from_bytes(_b64url_decode(jwk["n"]), "big"),
+                ).public_key()
+            return ec.EllipticCurvePublicNumbers(
+                int.from_bytes(_b64url_decode(jwk["x"]), "big"),
+                int.from_bytes(_b64url_decode(jwk["y"]), "big"),
+                ec.SECP256R1(),
+            ).public_key()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SsoError("OIDC ID token signing key is malformed") from exc
+
+    def _verify_id_token(self, token, nonce=None):
+        """Verify an ID token's signature against the JWKS, then its claims (ADR-0114)."""
+        parts = token.split(".") if isinstance(token, str) else []
+        if len(parts) != 3:
+            raise SsoError("OIDC ID token is malformed")
+        try:
+            header = json.loads(_b64url_decode(parts[0]))
+            claims = json.loads(_b64url_decode(parts[1]))
+            signature = _b64url_decode(parts[2])
+        except (ValueError, TypeError) as exc:
+            raise SsoError("OIDC ID token is malformed") from exc
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            raise SsoError("OIDC ID token is malformed")
+        alg = header.get("alg")
+        if alg not in _JWKS_ALGORITHMS:
+            raise SsoError("OIDC ID token algorithm is not allowed")
+        kid = header.get("kid")
+        if not isinstance(kid, str) or not kid:
+            raise SsoError("OIDC ID token has no key id")
+        crypto = _require_cryptography()
+        invalid_signature, hashes, ec, padding, _, encode_dss_signature = crypto
+        key = self._public_key(self._signing_key(kid), alg, crypto)
+        signing_input = f"{parts[0]}.{parts[1]}".encode()
+        try:
+            if alg == "RS256":
+                key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+            else:
+                if len(signature) != 64:
+                    raise invalid_signature()
+                der = encode_dss_signature(
+                    int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
+                )
+                key.verify(der, signing_input, ec.ECDSA(hashes.SHA256()))
+        except invalid_signature:
+            raise SsoError("OIDC ID token signature is invalid") from None
+        self._check_id_token_claims(claims, nonce)
+        return claims
+
+    def _check_id_token_claims(self, claims, nonce):
+        if claims.get("iss") != self.issuer:
+            raise SsoError("OIDC ID token issuer mismatch")
+        audience = claims.get("aud")
+        if not (audience == self.client_id if isinstance(audience, str)
+                else isinstance(audience, list) and self.client_id in audience):
+            raise SsoError("OIDC ID token audience mismatch")
+        if "azp" in claims and claims["azp"] != self.client_id:
+            raise SsoError("OIDC ID token authorized party mismatch")
+        now = time.time()
+        expires = claims.get("exp")
+        if not _numeric(expires):
+            raise SsoError("OIDC ID token exp is missing or invalid")
+        if now >= expires + self.clock_skew:
+            raise SsoError("OIDC ID token has expired")
+        if "nbf" in claims:
+            if not _numeric(claims["nbf"]):
+                raise SsoError("OIDC ID token nbf is invalid")
+            if now < claims["nbf"] - self.clock_skew:
+                raise SsoError("OIDC ID token is not yet valid")
+        if nonce is not None and not _same(claims.get("nonce", ""), nonce):
+            raise SsoError("OIDC ID token nonce mismatch")
+
+    def _with_userinfo(self, claims, access_token, metadata):
+        """Merge UserInfo over verified ID-token claims, only for the same subject (OIDC Core 5.3.2)."""
+        if not metadata.get("userinfo_endpoint"):
+            return claims
+        info = self._request_json(metadata["userinfo_endpoint"], bearer=access_token)
+        if info.get("sub") != claims.get("sub"):
+            raise SsoError("OIDC UserInfo subject does not match the ID token")
+        return {**claims, **info}
+
     @staticmethod
     def _claim(claims, path, fallback):
         value = claims
@@ -250,12 +431,14 @@ class Sso:
         if not access_token or not id_token:
             raise SsoError("OIDC token response is incomplete")
         if self.verify == "jwks":
-            raise SsoError("JWKS verification requires an installed cryptography capability")
-        claims = self._introspect(access_token)
-        if not hmac.compare_digest(str(self._jwt_payload(id_token).get("nonce", "")), str(pending.get("nonce", ""))):
-            raise SsoError("OIDC ID token nonce mismatch")
-        if self.discover().get("userinfo_endpoint"):
-            claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
+            claims = self._verify_id_token(id_token, nonce=str(pending.get("nonce", "")))
+            claims = self._with_userinfo(claims, access_token, self.discover())
+        else:
+            claims = self._introspect(access_token)
+            if not hmac.compare_digest(str(self._jwt_payload(id_token).get("nonce", "")), str(pending.get("nonce", ""))):
+                raise SsoError("OIDC ID token nonce mismatch")
+            if self.discover().get("userinfo_endpoint"):
+                claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
         identity = self._normalize(claims)
         session.regenerate()
         session.set(self.SESSION_KEY, {
@@ -287,10 +470,13 @@ class Sso:
                 "client_id": self.client_id,
             }, basic=bool(self.client_secret))
             access_token = tokens.get("access_token")
-            claims = self._introspect(access_token)
-            if self.discover().get("userinfo_endpoint"):
-                claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
-            identity = self._normalize(claims)
+            if self.verify == "jwks":
+                identity = self._refreshed_identity(stored, tokens)
+            else:
+                claims = self._introspect(access_token)
+                if self.discover().get("userinfo_endpoint"):
+                    claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
+                identity = self._normalize(claims)
             stored.update({
                 "identity": identity, "access_token": access_token,
                 "refresh_token": tokens.get("refresh_token") or refresh_token,
@@ -302,6 +488,17 @@ class Sso:
         except Exception:
             session.delete(self.SESSION_KEY)
             raise
+
+    def _refreshed_identity(self, stored, tokens):
+        """jwks mode: verify a returned ID token (no nonce) for the same subject, else keep the identity."""
+        if not tokens.get("access_token"):
+            raise SsoError("OIDC refresh response is incomplete")
+        if not tokens.get("id_token"):
+            return stored["identity"]
+        claims = self._verify_id_token(tokens["id_token"])
+        if self._normalize(claims)["subject"] != (stored.get("identity") or {}).get("subject"):
+            raise SsoError("OIDC refreshed ID token subject changed")
+        return self._normalize(self._with_userinfo(claims, tokens["access_token"], self.discover()))
 
     def logout(self, request_or_session, return_to="/"):
         session = getattr(request_or_session, "session", request_or_session)
