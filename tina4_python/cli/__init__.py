@@ -1760,118 +1760,10 @@ def _emit_resolution(target: str, name: str, flags: dict) -> None:
         ))
 
 
-# ── Name rules + transactional writes ─────────────────────────────────
-#
-# A generate that fails part-way must leave NOTHING behind (a route half
-# scaffolded with its test never arriving is worse than no route), so every
-# write below goes through _mkdirs / _write_text / _copy_file, which record what
-# this run created; _rollback_writes() undoes it.
-
-_NESTED_NAME_GENERATORS = {"route"}      # the name IS a URL path
-_SLUGGING_GENERATORS = {"queue", "websocket", "listener"}  # already flatten to a slug
-
-_written: dict = {"files": [], "dirs": []}
-
-
-def _name_problem(what: str, name: str):
-    """Why ``name`` can't be used for ``generate <what>``, or None. Checked
-    BEFORE anything is written. A model/middleware/service/... name becomes a
-    class or function identifier, so a nested name has no valid spelling there;
-    a route name is a URL path and nests."""
-    if not name or what in _SLUGGING_GENERATORS:
-        return None
-    nested = what in _NESTED_NAME_GENERATORS
-    body = name[1:] if nested and name.startswith("/") else name
-    if "\\" in body or ":" in body:
-        return f"'{name}' has a backslash or colon; use '/' to nest (route only)"
-    if "/" not in body:
-        return None
-    if not nested:
-        return (f"nested names ('{name}') are not supported for 'generate {what}': use a flat name. "
-                "Only 'generate route' takes a nested name (reports/sales -> /api/reports/sales)")
-    if any(seg in ("", ".", "..") for seg in body.split("/")):
-        return f"'{name}' has an empty, '.' or '..' segment"
-    return None
-
-
-def _begin_writes() -> None:
-    _written["files"] = []
-    _written["dirs"] = []
-
-
-def _rollback_writes() -> None:
-    """Undo this run's writes: files first, then the folders it created (deepest first)."""
-    for f in reversed(_written["files"]):
-        try:
-            Path(f).unlink()
-        except OSError:
-            pass
-    for d in sorted(_written["dirs"], key=lambda x: len(str(x)), reverse=True):
-        try:
-            Path(d).rmdir()
-        except OSError:
-            pass  # not empty / already gone: leave it
-    _begin_writes()
-
-
-def _missing_dirs(d: Path) -> list:
-    """Every missing folder from ``d`` up to the first one that exists, deepest first."""
-    missing = []
-    d = Path(os.path.abspath(d))
-    while not d.exists():
-        missing.append(d)
-        if d.parent == d:
-            break
-        d = d.parent
-    return missing
-
-
-def _assert_writable(path, root=None) -> None:
-    """Refuse a target that cannot be written, before writing: a path that leaves
-    the project, or one whose nearest existing ancestor is a file."""
-    root = Path(os.path.abspath(root or os.getcwd()))
-    target = Path(os.path.abspath(path))
-    try:
-        target.relative_to(root)
-    except ValueError:
-        raise OSError(f"refusing to write outside the project: {path}")
-    missing = _missing_dirs(target.parent)
-    anchor = missing[-1].parent if missing else target.parent
-    if anchor.exists() and not anchor.is_dir():
-        raise OSError(f"cannot create {path}: {anchor} is a file, not a folder")
-
-
-def _mkdirs(d) -> None:
-    d = Path(d)
-    missing = _missing_dirs(d)
-    if missing:
-        _assert_writable(d / "x")
-        d.mkdir(parents=True, exist_ok=True)
-        _written["dirs"].extend(missing)
-
-
-def _write_text(path, content: str, encoding: str = "utf-8") -> None:
-    path = Path(path)
-    _assert_writable(path)
-    _mkdirs(path.parent)  # a nested name's parent folders
-    existed = path.exists()
-    path.write_text(content, encoding=encoding)
-    if not existed:
-        _written["files"].append(os.path.abspath(path))
-
-
-def _copy_file(src, dest) -> None:
-    dest = Path(dest)
-    _assert_writable(dest)
-    _mkdirs(dest.parent)
-    shutil.copyfile(src, dest)
-    _written["files"].append(os.path.abspath(dest))
-
-
-def _flat(route_path: str) -> str:
-    """A nested route name as one identifier / file stem: reports/sales -> reports_sales."""
-    return route_path.replace("/", "_")
-
+from tina4_python.cli._writes import (  # noqa: E402  (name rules + transactional writes)
+    _assert_writable, _begin_writes, _copy_file, _flat, _mkdirs, _name_problem,
+    _rollback_writes, _write_text,
+)
 
 # ── Generate (rich scaffolding) ───────────────────────────────────────
 
@@ -1918,10 +1810,14 @@ def _generate(args):
         sys.exit(1)
     flags, _ = _parse_flags(args[2:] if len(args) > 2 else [])
 
-    # A generator that fails part-way leaves NOTHING behind.
+    _run_transactionally(what, lambda: _generate_dispatch(what, name, flags, _all))
+
+
+def _run_transactionally(what: str, run) -> None:
+    """Run a generator; if it fails part-way, leave NOTHING behind."""
     _begin_writes()
     try:
-        _generate_dispatch(what, name, flags, _all)
+        run()
     except SystemExit as exc:
         if exc.code not in (None, 0):
             _rollback_writes()

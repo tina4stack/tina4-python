@@ -160,3 +160,15 @@ def test_entry_point_has_no_symlink_blind_spot(tmp_path):
         os.rmdir(link) if os.name == "nt" else link.unlink()  # drop the link, never the package
     assert r.returncode == 0, r.stderr
     assert "generate" in r.stdout
+
+
+def test_name_rules_unit():
+    """The pure name rules in tina4_python/cli/_writes.py."""
+    from tina4_python.cli._writes import _name_problem
+    assert _name_problem("route", "reports/sales") is None
+    assert _name_problem("route", "/reports/sales") is None
+    assert _name_problem("route", "sales") is None
+    assert _name_problem("queue", "reports/sale") is None
+    assert "not supported" in _name_problem("model", "reports/Sale")
+    assert "empty" in _name_problem("route", "a//b")
+    assert "backslash" in _name_problem("route", "a\\b")
