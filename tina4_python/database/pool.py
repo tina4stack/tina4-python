@@ -20,6 +20,7 @@ import asyncio
 import os
 import threading
 import time
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -80,6 +81,39 @@ def resolve_pool_timeout() -> float | None:
     return None if seconds <= 0 else seconds
 
 
+#: Every live pool, so a forked child can leave its parent's connections.
+_LIVE_POOLS: "weakref.WeakSet[ConnectionPool]" = weakref.WeakSet()
+
+#: Connections a forked child inherited and left: never used again and never
+#: closed. Closing one - or letting it be freed - makes some drivers send their
+#: goodbye (MySQL's COM_QUIT) on the server session the PARENT still owns.
+_INHERITED: list = []
+
+
+def _keep_forever(adapter) -> None:
+    """Hold an inherited connection for the rest of the process, past
+    interpreter shutdown, so its driver never runs its close-on-free path: the
+    socket is the parent's session, and the OS closes the child's copy of the
+    descriptor at exit without a word to the server."""
+    _INHERITED.append(adapter)
+    try:
+        import ctypes
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(adapter))
+    except Exception:  # noqa: BLE001 - not CPython: the list reference is the fallback
+        pass
+
+
+def _leave_inherited_connections_after_fork() -> None:
+    """os.register_at_fork(after_in_child=...): runs in the child, on the one
+    thread that survived the fork, before anything else can use a pool."""
+    for pool in list(_LIVE_POOLS):
+        pool._leave_inherited_connections()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_leave_inherited_connections_after_fork)
+
+
 class ConnectionPool:
     """A bounded pool that lends each adapter to exactly one borrower.
 
@@ -109,6 +143,39 @@ class ConnectionPool:
         self._connect_hooks: list = []
         self._executor: ThreadPoolExecutor | None = None
         self.timeout = resolve_pool_timeout()
+        _LIVE_POOLS.add(self)
+
+    def _leave_inherited_connections(self) -> None:
+        """In a forked child: never use a connection the parent opened.
+
+        A pre-fork server (gunicorn --preload, any os.fork / multiprocessing
+        fork) copies the pool into every child, sockets included, so each
+        child's connection IS the parent's server session: one process's
+        statement would run inside the other's transaction. The child leaves
+        those connections (held, never closed - see _keep_forever) and opens its
+        own on first use. An in-memory SQLite database is kept: it exists only
+        in that handle, so leaving it would empty the database. A SQLite file is
+        reopened like any other (SQLite forbids carrying a connection across a
+        fork, and the parent may be mid-transaction on it). The
+        locks, waiters and worker threads are the parent's too, so they start
+        fresh (a lock held by a thread that did not survive the fork would never
+        be released).
+        """
+        self._lock = threading.Lock()
+        self._available = threading.Condition(self._lock)
+        self._threads_waiting = 0
+        self._coroutines_waiting = deque()
+        self._executor = None
+        self._creating = 0
+        kept = []
+        for adapter in self._adapters:
+            if self._connect_path == ":memory:":
+                kept.append(adapter)
+            else:
+                _keep_forever(adapter)
+        self._adapters = kept
+        self._idle = list(kept)
+        self._lent = set()
 
     # ── Introspection ──────────────────────────────────────────────
 
