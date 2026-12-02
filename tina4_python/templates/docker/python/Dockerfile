@@ -8,7 +8,7 @@
 # docker build -f docker/python/Dockerfile -t my-app .
 # docker run -p 7145:7145 my-app
 
-FROM python:3.13-alpine AS builder
+FROM python:3.13-alpine3.23 AS builder
 RUN apk add --no-cache build-base libffi-dev
 WORKDIR /app
 COPY . .
@@ -49,7 +49,7 @@ RUN set -e; \
     strip /usr/local/lib/libpython3.13.so.1.0 2>/dev/null; \
     true
 
-FROM alpine:3.21
+FROM alpine:3.23
 RUN apk add --no-cache libffi
 WORKDIR /app
 

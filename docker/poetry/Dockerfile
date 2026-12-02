@@ -8,7 +8,7 @@
 # docker build -f docker/poetry/Dockerfile -t my-app .
 # docker run -p 7145:7145 my-app
 
-FROM python:3.13-alpine AS builder
+FROM python:3.13-alpine3.23 AS builder
 RUN apk add --no-cache build-base libffi-dev
 RUN pip install --no-cache-dir poetry
 WORKDIR /app
@@ -47,7 +47,7 @@ RUN set -e; \
           _multiprocessing* _xxsubinterpreters* _xxinterpchannels* \
     ; true
 
-FROM alpine:3.21
+FROM alpine:3.23
 RUN apk add --no-cache libffi
 WORKDIR /app
 COPY --from=builder /usr/local/bin/python3.13 /usr/local/bin/python

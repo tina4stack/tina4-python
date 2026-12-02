@@ -799,10 +799,10 @@ def _init(args):
     root_dockerfile = target / "Dockerfile"
     if not root_dockerfile.exists():
         root_dockerfile.write_text(
-            'FROM python:3.13-slim AS build\nWORKDIR /app\n'
+            'FROM python:3.13-alpine3.23 AS build\nWORKDIR /app\n'
             'COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv\n'
             'COPY pyproject.toml uv.lock* ./\nRUN uv sync --frozen --no-dev\nCOPY . .\n\n'
-            'FROM python:3.13-slim\nWORKDIR /app\n'
+            'FROM python:3.13-alpine3.23\nWORKDIR /app\n'
             'COPY --from=build /app .\nCOPY --from=build /usr/local/bin/uv /usr/local/bin/uv\n'
             'ENV PATH="/app/.venv/bin:$PATH"\nENV HOST=0.0.0.0\nENV PORT=7146\n'
             'ENV TINA4_OVERRIDE_CLIENT=true\nENV TINA4_DEBUG=false\n'
