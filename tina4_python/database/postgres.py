@@ -353,9 +353,7 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
         self._commit_fetched_write(sql)
 
     def connect(self, connection_string: str, username: str = "", password: str = "", **kwargs):
-        """Connect to PostgreSQL.
-
-        Connection string: postgresql://user:pass@host:port/dbname
+        """Connect to PostgreSQL: postgresql://user:pass@host:port/dbname[?libpq keywords].
         Credentials priority: URL > username/password params > adapter defaults.
         """
         kwargs = {**postgres_options(url_options(connection_string)), **kwargs}  # ADR-0113: libpq keywords

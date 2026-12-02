@@ -274,3 +274,85 @@ def test_firebird_unknown_option_is_refused():
         message = _refusal(f"{base}?{key}={SENTINEL}")
         assert f"unsupported option '{key}' for firebird (supported: charset)" in message, message
         assert SENTINEL not in message
+
+
+# ── secret-valued-url-options-are-redacted ──────────────────────────────────
+
+# Every key the shared rule treats as secret-valued: an exact name, or a name
+# containing password / secret / token, in any case.
+SECRET_KEYS = ("password", "pass", "pwd", "passwd", "sslpassword",
+               "api_token", "client_secret", "PGPASSWORD")
+
+
+@pytest.fixture
+def shown(caplog, capfd):
+    """Everything a human could see: log records and fd-level stdout/stderr."""
+    import logging
+    caplog.set_level(logging.DEBUG)
+
+    def read() -> str:
+        out, err = capfd.readouterr()
+        return "\n".join([caplog.text, out, err])
+
+    return read
+
+
+@needs_pg
+def test_secret_valued_url_options_are_redacted_everywhere(monkeypatch, tmp_path, shown):
+    import json
+
+    from tina4_python.core.server import _auto_migrate_on_startup
+    from tina4_python.database.database_url import redact_url
+    from tina4_python.mcp import McpServer
+    from tina4_python.mcp.tools import register_dev_tools
+
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "000001_secret_option_probe.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    monkeypatch.setenv("TINA4_AUTO_MIGRATE", "true")
+    monkeypatch.chdir(tmp_path)  # the runner reads ./migrations
+    # The boot line that names the configured URL is a DEBUG line.
+    from tina4_python.debug import Log
+    monkeypatch.setenv("TINA4_LOG_LEVEL", "DEBUG")
+    Log.reset()
+
+    for key in SECRET_KEYS:
+        url = (f"postgresql://{PG_USER}:{quote(PG_PASS, safe='')}@{PG_HOST}:{PG_PORT}/{PG_DB}"
+               f"?{key}={SENTINEL}&sslmode=require")
+
+        # The one redaction primitive: the value goes, the key and the other
+        # options stay readable.
+        redacted = redact_url(url)
+        assert SENTINEL not in redacted, (key, redacted)
+        assert f"{key}=***" in redacted, (key, redacted)
+        assert "sslmode=require" in redacted, (key, redacted)
+
+        # The value object's displays.
+        parsed = DatabaseUrl(url)
+        for display in (repr(parsed), str(parsed), parsed.to_safe_string()):
+            assert SENTINEL not in display, (key, display)
+
+        # The real error from a real connect against the lab PostgreSQL (TLS
+        # off, so sslmode=require fails; `password` is refused before it).
+        message = _refusal(url)
+        assert SENTINEL not in message, (key, message)
+
+        # The boot log: startup migrations against the same URL.
+        monkeypatch.setenv("TINA4_DATABASE_URL", url)
+        _auto_migrate_on_startup()
+        logged = shown()
+        assert "could not connect to postgresql://" in logged, logged
+        assert "sslmode=require" in logged, logged
+        assert SENTINEL not in logged, (key, logged)
+
+        # The dev MCP env listing, through the real JSON-RPC dispatch.
+        server = McpServer("/__dev/mcp-secret-options")
+        register_dev_tools(server)
+        reply = server.handle_message(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "env_list", "arguments": {}},
+        }))
+        assert SENTINEL not in reply, (key, reply)
+        listed = json.loads(json.loads(reply)["result"]["content"][0]["text"])
+        assert f"{key}=***" in listed["TINA4_DATABASE_URL"], listed["TINA4_DATABASE_URL"]
+        assert "sslmode=require" in listed["TINA4_DATABASE_URL"], listed["TINA4_DATABASE_URL"]
