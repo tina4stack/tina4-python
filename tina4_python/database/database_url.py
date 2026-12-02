@@ -46,8 +46,26 @@ from urllib.parse import quote, urlparse, unquote
 # containing a space kept its tail in the "redacted" message. `(?:[^}]|\}\})*`
 # consumes ODBC's doubled-brace escape for a literal `}`, so `PWD={pa}}ss}` is
 # redacted whole instead of ending at the first brace and leaving `ss` behind.
+#
+# Secret-valued keys (ADR-0113): the query string is connection options, so a
+# URL can carry a secret there too (libpq's `sslpassword`, a driver token). A
+# key is secret-valued when its name is `pass`, `pwd` or `passwd`, or contains
+# `password`, `secret` or `token`, case-insensitively - so `PWD`, `PASSWORD`,
+# `sslpassword`, `api_token`, `client_secret`. Only the VALUE is masked; the
+# key and every other option stay readable.
+_SECRET_KEY = (r"(?:[A-Za-z0-9_.\-]*(?:password|secret|token)[A-Za-z0-9_.\-]*"
+               r"|pass|pwd|passwd)")
+
+# In a keyword/value DSN (`KEY=VALUE;KEY=VALUE`, libpq's `key='value' ...`).
+# Never right after `?` or `&`: that is a URL query option (below), whose value
+# ends at the next `&`, not the next `;`.
 _ODBC_PASSWORD = re.compile(
-    r"(?i)\b(PWD|PASSWORD)\s*=\s*(?:\{(?:[^}]|\}\})*\}|[^;]*)")
+    r"(?i)(?<![?&A-Za-z0-9_.\-])(" + _SECRET_KEY + r")\s*=\s*"
+    r"(?:\{(?:[^}]|\}\})*\}|'(?:[^'\\]|\\.)*'|[^;]*)")
+
+# In a URL query, `?key=value&key=value`: the value ends at `&`, `#` or
+# whitespace, so `?sslpassword=x&sslmode=require` keeps `sslmode=require`.
+_SECRET_QUERY_OPTION = re.compile(r"(?i)([?&])(" + _SECRET_KEY + r")=[^&#\s]*")
 
 # The password inside URL userinfo. GHSA-h2mr-m3v3-cq8c: the previous
 # single-regex form, `(://[^/@\s:]*:)[^/\r\n]*@`, could not cross a `/`, never
@@ -174,7 +192,8 @@ def _redact_line(line: str) -> str:
 
 
 def redact_url(value: str) -> str:
-    """Any connection string with its password replaced by ``***``.
+    """Any connection string with its password, and the value of every
+    secret-valued query option or DSN keyword, replaced by ``***``.
 
     The ONLY form of a connection string allowed in a log line, an exception, an
     API response or a console print. Unlike :meth:`DatabaseUrl.to_safe_string`
@@ -187,6 +206,7 @@ def redact_url(value: str) -> str:
     """
     if not isinstance(value, str) or value == "":
         return value
+    value = _SECRET_QUERY_OPTION.sub(r"\1\2=***", value)
     value = _ODBC_PASSWORD.sub(r"\1=***", value)
     parts = _LINE_BREAK.split(value)
     # Odd indexes are the line breaks themselves (the split keeps them).
