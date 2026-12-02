@@ -151,7 +151,7 @@ class _Borrow:
         self._async_lock = None
         self._finalizer = None
         if sticky:
-            self._finalizer = weakref.finalize(self, _return_abandoned, pool, adapter)
+            self._finalizer = weakref.finalize(self, _return_abandoned, pool, adapter, os.getpid())
             self._finalizer.atexit = False  # the process is ending; the server rolls back
 
     def async_lock(self) -> "asyncio.Lock":
@@ -167,9 +167,14 @@ class _Borrow:
         pool.checkin(self.adapter)
 
 
-def _return_abandoned(pool, adapter) -> None:
-    """A context ended while still holding a transaction: roll it back, return it."""
-    if pool is None:
+def _return_abandoned(pool, adapter, pid: int | None = None) -> None:
+    """A context ended while still holding a transaction: roll it back, return it.
+
+    Not in a forked child: a borrow that came through a fork holds the PARENT's
+    connection, and rolling it back would roll back the parent's transaction on
+    the parent's session (ADR-0074). The child has already left that connection.
+    """
+    if pool is None or (pid is not None and pid != os.getpid()):
         return
     try:
         from tina4_python.debug import Log
@@ -250,6 +255,26 @@ def _resolve_lazy_driver(scheme: str) -> None:
     register_driver(scheme, getattr(module, class_name))
 
 
+#: Every live Database, so a forked child can drop a borrow it inherited.
+_LIVE_DATABASES: "weakref.WeakSet[Database]" = weakref.WeakSet()
+
+
+def _forget_inherited_borrows_after_fork() -> None:
+    """In a forked child (ADR-0074): the forking thread's context came through
+    the fork, and with it any connection it held (a transaction open in the
+    parent). That connection is the parent's session, so the child forgets the
+    borrow; its next statement borrows a connection of its own. The SQLite
+    process write lock may have been held by a thread that does not exist here."""
+    for db in list(_LIVE_DATABASES):
+        db._borrowed.set(None)
+    from tina4_python.database.sqlite import SQLiteAdapter
+    SQLiteAdapter._write_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_inherited_borrows_after_fork)
+
+
 class Database(DatabaseAsyncMixin):
     """Database connection manager.
 
@@ -318,6 +343,7 @@ class Database(DatabaseAsyncMixin):
         # task onto whichever worker runs the next statement.
         self._borrowed: contextvars.ContextVar = contextvars.ContextVar(
             f"tina4_db_borrow_{id(self)}", default=None)
+        _LIVE_DATABASES.add(self)
         # Manual-commit mode (TINA4_AUTOCOMMIT=false): a write keeps its
         # connection until commit()/rollback(), exactly as the single shared
         # connection used to, but now per context.
