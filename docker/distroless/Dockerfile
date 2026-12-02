@@ -9,7 +9,7 @@
 # docker build -f docker/distroless/Dockerfile -t my-app .
 # docker run -p 7145:7145 my-app
 
-FROM python:3.13-alpine AS builder
+FROM python:3.13-alpine3.23 AS builder
 RUN apk add --no-cache build-base libffi-dev
 WORKDIR /app
 COPY . .
@@ -52,7 +52,7 @@ RUN set -e; \
     rm -f /bin/sh /bin/ash /bin/busybox; \
     true
 
-FROM alpine:3.21
+FROM alpine:3.23
 RUN apk add --no-cache libffi && \
     rm -rf /bin/sh /bin/ash /sbin /usr/bin /usr/sbin /var/cache/apk
 WORKDIR /app

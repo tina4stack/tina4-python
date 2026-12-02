@@ -8,14 +8,14 @@
 # docker build -f docker/uv/Dockerfile -t my-app .
 # docker run -p 7145:7145 my-app
 
-FROM python:3.13-alpine AS builder
+FROM python:3.13-alpine3.23 AS builder
 RUN apk add --no-cache build-base libffi-dev curl
 ADD https://astral.sh/uv/install.sh /uv-installer.sh
 RUN sh /uv-installer.sh && rm /uv-installer.sh
 ENV PATH="/root/.local/bin:$PATH"
 WORKDIR /app
 COPY . .
-RUN uv sync --no-dev --frozen
+RUN if [ -f uv.lock ]; then uv sync --no-dev --frozen; else uv sync --no-dev; fi
 
 # Strip unused stdlib
 RUN set -e; \
@@ -48,7 +48,7 @@ RUN set -e; \
           _multiprocessing* _xxsubinterpreters* _xxinterpchannels* \
     ; true
 
-FROM alpine:3.21
+FROM alpine:3.23
 RUN apk add --no-cache libffi
 WORKDIR /app
 COPY --from=builder /usr/local/bin/python3.13 /usr/local/bin/python
