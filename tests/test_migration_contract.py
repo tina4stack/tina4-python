@@ -544,3 +544,64 @@ class TestFirebirdMssqlCreateAddIdempotencyReal:
             except Exception:
                 pass
             db.close()
+
+
+# ── engine-ddl-through-the-public-factory (ADR-0113, tina4-nodejs#227) ──────
+#
+# Node picked the tracking table's DDL from the adapter's class name and only
+# unwrapped the query cache when that name was exactly "CachedDatabaseAdapter";
+# the published bundle renamed it, so every PostgreSQL app got SQLite DDL. Its
+# tests drove raw adapters, never the factory an app uses, so they stayed
+# green. This drives the PUBLIC factory with the cross-request cache on, on a
+# ledger dropped first so the CREATE path really runs.
+
+_ID_IS_AUTO_INCREMENT = {
+    "postgres": ("SELECT column_default AS v FROM information_schema.columns "
+                 "WHERE table_name = 'tina4_migration' AND column_name = 'id'",
+                 lambda v: str(v or "").startswith("nextval(")),
+    "mysql": ("SELECT extra AS v FROM information_schema.columns WHERE table_schema = DATABASE() "
+              "AND table_name = 'tina4_migration' AND column_name = 'id'",
+              lambda v: "auto_increment" in str(v or "").lower()),
+    "mssql": ("SELECT COLUMNPROPERTY(OBJECT_ID('tina4_migration'), 'id', 'IsIdentity') AS v",
+              lambda v: v == 1),
+}
+
+
+class TestEngineDdlThroughThePublicFactory:
+    @pytest.mark.parametrize("engine", [
+        pytest.param("postgres", marks=needs_pg),
+        pytest.param("mysql", marks=needs_mysql),
+        pytest.param("mssql", marks=needs_mssql),
+    ])
+    def test_tracking_table_uses_engine_ddl_through_the_public_factory(self, engine, tmp_path, monkeypatch):
+        monkeypatch.setenv("TINA4_DB_CACHE", "true")
+        table = f"a2py_factory_{engine}"
+        mig_dir = tmp_path / "migrations"
+        mig_dir.mkdir()
+        (mig_dir / f"000001_create_{table}.sql").write_text(
+            f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, name VARCHAR(20));"
+        )
+        db = {"postgres": _pg, "mysql": _mysql, "mssql": _mssql}[engine]()
+        assert db._cache_persistent, "precondition: the query cache is on"
+        for stale in (table, "tina4_migration"):
+            try:
+                db.execute(f"DROP TABLE {stale}")
+                db.commit()
+            except Exception:
+                db.rollback()
+        try:
+            applied = Migration(db, str(mig_dir)).migrate()
+            assert applied == [f"000001_create_{table}.sql"]
+            assert db.table_exists(table)
+            sql, is_auto = _ID_IS_AUTO_INCREMENT[engine]
+            row = db.fetch_one(sql)
+            assert row is not None and is_auto(next(iter(row.values()))), (
+                f"tina4_migration.id is not {engine}'s auto-increment column: {row}")
+        finally:
+            try:
+                db.execute(f"DROP TABLE {table}")
+                db.execute("DELETE FROM tina4_migration WHERE migration_name = ?", [f"000001_create_{table}"])
+                db.commit()
+            except Exception:
+                db.rollback()
+            db.close()

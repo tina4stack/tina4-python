@@ -336,6 +336,108 @@ def normalise_url(url: str, label: str = "Connection URL") -> str:
     return f"{scheme}://{auth}@{host_part}"
 
 
+# ── Query options (ADR-0113) ──────────────────────────────────────────
+# A database URL's query string is connection options. It is parsed ONCE, here,
+# from the query `parse_url` already split off by the shared rule (a `?` inside
+# the password is not the query), and each adapter either hands an option to
+# its driver or refuses it before connecting. Before ADR-0113 the PostgreSQL,
+# MySQL and MSSQL adapters dropped the query, so `?sslmode=require` connected
+# in plain text and nothing said so.
+
+
+class DatabaseUrlError(ValueError):
+    """A database URL Tina4 refuses before any connection is attempted.
+
+    A ValueError, as every DatabaseUrl refusal always was. The message never
+    carries the URL or an option VALUE (a value can be a secret); it names the
+    engine and the key.
+    """
+
+
+# Engines whose query string is connection options. sqlite and odbc are parsed
+# raw (a path, a driver string); mongodb hands its URL to the driver, which
+# validates its own options.
+_OPTION_ENGINES = frozenset({"postgres", "mysql", "mssql", "firebird"})
+
+# A `%` that does not start a two-hex-digit escape.
+_BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+# libpq keywords that name the endpoint or the credentials. They belong in the
+# URL itself, where the credential precedence applies; libpq would let a query
+# `password=` or `dbname=` silently override the URL.
+POSTGRES_URL_ONLY_KEYWORDS = ("host", "hostaddr", "port", "dbname", "user",
+                              "password", "passfile", "service")
+
+
+def parse_query_options(query: str) -> "dict[str, list[str]]":
+    """``a=1&b=x%20y&a=2`` -> ``{"a": ["1", "2"], "b": ["x y"]}``, in order.
+
+    Percent-decoded once; a ``+`` stays a ``+`` (this is a URI, not a form). An
+    empty segment is skipped and a key without ``=`` has the value ``""``. A
+    malformed escape is refused without echoing anything.
+    """
+    options: "dict[str, list[str]]" = {}
+    for segment in query.split("&"):
+        if not segment:
+            continue
+        if _BAD_ESCAPE.search(segment):
+            raise DatabaseUrlError("DatabaseUrl: malformed percent-encoding in the query")
+        key, _, value = segment.partition("=")
+        options.setdefault(unquote(key), []).append(unquote(value))
+    return options
+
+
+def url_options(connection_string: str) -> "dict[str, list[str]]":
+    """The query options of a connection URL, by the shared rule."""
+    return parse_query_options(parse_url(connection_string, "Database").query)
+
+
+def single_options(options: "dict[str, list[str]]") -> "dict[str, str]":
+    """One value per key; a key given more than once is ambiguous, so refused."""
+    for key, values in options.items():
+        if len(values) > 1:
+            raise DatabaseUrlError(f"DatabaseUrl: option '{key}' is given more than once")
+    return {key: values[0] for key, values in options.items()}
+
+
+def check_options(engine: str, options: "dict[str, list[str]]",
+                  supported: "dict[str, tuple[str, ...] | None]") -> "dict[str, str]":
+    """The options a provider honours, one value each - or the refusal.
+
+    ``supported`` maps each key the provider honours to its allowed values, or
+    to None when any value is accepted. Anything else is refused BEFORE the
+    driver is reached, naming the key and never the value.
+    """
+    chosen = single_options(options)
+    for key, value in chosen.items():
+        if key not in supported:
+            raise DatabaseUrlError(
+                f"DatabaseUrl: unsupported option '{key}' for {engine} "
+                f"(supported: {', '.join(supported)})")
+        allowed = supported[key]
+        if allowed is not None and value not in allowed:
+            raise DatabaseUrlError(
+                f"DatabaseUrl: invalid value for option '{key}' for {engine} "
+                f"(expected: {', '.join(allowed)})")
+    return chosen
+
+
+def postgres_options(options: "dict[str, list[str]]") -> "dict[str, str]":
+    """PostgreSQL options, as libpq keywords.
+
+    The driver is libpq, which validates its own keywords and refuses an
+    unknown one, so every keyword passes through except the endpoint and
+    credential ones (they belong in the URL itself).
+    """
+    chosen = single_options(options)
+    for key in chosen:
+        if key in POSTGRES_URL_ONLY_KEYWORDS:
+            raise DatabaseUrlError(
+                f"DatabaseUrl: option '{key}' is not allowed in the query for postgres "
+                "(set it in the URL itself)")
+    return chosen
+
+
 # URL scheme to CANONICAL engine. Alias resolution happens ONCE, here, so
 # nothing downstream ever compares raw schemes.
 #
@@ -402,10 +504,13 @@ class DatabaseUrl:
             Absent and blank are different values and they behave differently:
             only ``None`` lets the ``TINA4_DATABASE_PASSWORD`` fallback fire.
         connection_string: odbc only - the raw string handed to the driver.
+        options: the query string as connection options (ADR-0113), key ->
+            ordered list of percent-decoded values; postgres, mysql, mssql and
+            firebird only, empty otherwise. Never part of ``database``.
     """
 
     __slots__ = ("engine", "host", "port", "database", "username", "password",
-                 "connection_string")
+                 "connection_string", "options")
 
     def __init__(self, url: str, username: str = "", password: str = ""):
         if not isinstance(url, str) or url.strip() == "":
@@ -417,6 +522,7 @@ class DatabaseUrl:
         self.username = None
         self.password = None
         self.connection_string = None
+        self.options = {}
 
         if url.startswith("sqlite:") or url.startswith("sqlite3:"):
             self._parse_sqlite(url)
@@ -571,6 +677,9 @@ class DatabaseUrl:
         # takes one or two leading slashes and rejects a relative path outright.
         database = _strip_one_slash(path)
         self.database = database or ("tina4" if engine == "mongodb" else "")
+        # ADR-0113: the query is options, never part of the database name.
+        if engine in _OPTION_ENGINES:
+            self.options = parse_query_options(parts.query)
 
 
 def url_credentials(connection_string: str,

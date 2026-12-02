@@ -13,7 +13,9 @@ Microsoft SQL Server adapter using pymssql.
 Requires: pip install pymssql
 """
 import re
-from tina4_python.database.database_url import parse_url, url_credentials
+from tina4_python.database.database_url import (
+    DatabaseUrlError, check_options, parse_url, url_credentials, url_options,
+)
 from tina4_python.database.adapter import (
     DatabaseAdapter, DatabaseResult, SQLTranslator, SqlCrudMixin,
     call_with_deadline, connect_deadline, driver_connect_timeout_seconds,
@@ -39,7 +41,25 @@ class MSSQLAdapter(SqlCrudMixin, DatabaseAdapter):
 
         Connection string: mssql://user:pass@host:port/dbname
         Credentials priority: URL > username/password params > adapter defaults.
+
+        URL options (ADR-0113): ``encrypt`` and ``trustServerCertificate``,
+        ``true`` or ``false``. pymssql is a FreeTDS driver and cannot require
+        TLS per connection - measured, ``encryption="require"`` connected
+        UNENCRYPTED to SQL Server 2022 - so ``encrypt=true`` is refused rather
+        than ignored. ``encrypt=false`` maps to ``encryption="off"``, and
+        ``trustServerCertificate`` is accepted because FreeTDS does not verify
+        the certificate anyway. Any other key is refused before connecting.
         """
+        url_option = check_options("mssql", url_options(connection_string), {
+            "encrypt": ("true", "false"),
+            "trustServerCertificate": ("true", "false"),
+        })
+        if url_option.get("encrypt") == "true":
+            raise DatabaseUrlError(
+                "DatabaseUrl: option 'encrypt=true' is not supported by the pymssql driver: "
+                "it cannot require TLS per connection")
+        if url_option.get("encrypt") == "false":
+            kwargs.setdefault("encryption", "off")
         try:
             import pymssql
         except ImportError:

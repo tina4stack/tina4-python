@@ -14,7 +14,7 @@ PostgreSQL adapter using psycopg2.
 Requires: pip install psycopg2-binary
 """
 import re
-from tina4_python.database.database_url import parse_url, url_credentials
+from tina4_python.database.database_url import parse_url, postgres_options, url_credentials, url_options
 from tina4_python.database.adapter import (
     DatabaseAdapter, DatabaseResult, SQLTranslator, SqlCrudMixin,
     connect_deadline, driver_connect_timeout_seconds,
@@ -358,6 +358,7 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
         Connection string: postgresql://user:pass@host:port/dbname
         Credentials priority: URL > username/password params > adapter defaults.
         """
+        kwargs = {**postgres_options(url_options(connection_string)), **kwargs}  # ADR-0113: libpq keywords
         try:
             import psycopg2
             import psycopg2.extras
