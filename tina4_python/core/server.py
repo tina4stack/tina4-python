@@ -2192,10 +2192,11 @@ _REQUEST_ARG_NAMES = ("request", "req")
 _RESPONSE_ARG_NAMES = ("response", "res")
 
 
-def _handler_args(handler, request, response, params: dict) -> list:
+def _handler_args(handler, request, response, params: dict) -> tuple[list, dict]:
     """Bind a route handler's parameters, POSITION BY POSITION.
 
-    Each parameter is resolved by its own name and annotation:
+    Returns ``(args, kwargs)`` for the call. Each parameter is resolved by its
+    own name and annotation:
 
       1. ``request``/``req`` (or a ``Request`` annotation) gets the request and
          ``response``/``res`` (or a ``Response`` annotation) gets the response,
@@ -2204,41 +2205,66 @@ def _handler_args(handler, request, response, params: dict) -> list:
          request argument (parity with tina4-nodejs#233). That segment is still
          in ``request.params``;
       2. otherwise a path parameter of that name gets its value;
-      3. anything left is unclaimed: a single one gets the response, and with
-         two or more the first gets the request and the rest the response.
+      3. the parameters left after the path parameters are the framework's
+         slots. One alone gets the response. With two or more, an unclaimed
+         one in the first slot gets the request and in the second the
+         response; a later unclaimed one keeps its default (AutoCRUD's
+         ``_cls=model_class``) or, without one, gets the response.
 
     Each value lands at its parameter's own position, so a path parameter
     declared between the two, ``(request, id, response)``, binds correctly.
+    Once a parameter is left to its default, later values go by keyword.
     """
     import inspect
     _params = list(inspect.signature(handler).parameters.values())
 
-    _args: list = [None] * len(_params)
-    _unclaimed: list[int] = []
+    _values: dict[int, object] = {}
+    _slots: list[int] = []  # params not bound to a path parameter, in order
     for i, p in enumerate(_params):
+        if p.kind is p.VAR_KEYWORD:
+            continue
         _ann = p.annotation
         if p.name in _REQUEST_ARG_NAMES or _ann is Request or _ann in ("Request", "request"):
-            _args[i] = request
+            _values[i] = request
+            _slots.append(i)
         elif p.name in _RESPONSE_ARG_NAMES or _ann is Response or _ann == "Response":
-            _args[i] = response
-        elif p.name in params:
-            _args[i] = params[p.name]
+            _values[i] = response
+            _slots.append(i)
+        elif p.name in params and p.kind is not p.VAR_POSITIONAL:
+            _values[i] = params[p.name]
         else:
-            _unclaimed.append(i)
+            _slots.append(i)
 
-    if len(_unclaimed) == 1:
-        _args[_unclaimed[0]] = response
-    elif _unclaimed:
-        _args[_unclaimed[0]] = request
-        for i in _unclaimed[1:]:
-            _args[i] = response
-    return _args
+    for position, i in enumerate(_slots):
+        if i in _values:
+            continue
+        if len(_slots) == 1:
+            _values[i] = response
+        elif position == 0:
+            _values[i] = request
+        elif position == 1 or _params[i].default is _params[i].empty:
+            _values[i] = response
+        # else: a later slot with a default keeps it
+
+    _args: list = []
+    _kwargs: dict = {}
+    _positional = True
+    for i, p in enumerate(_params):
+        if i not in _values:
+            _positional = False
+            continue
+        if p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL) or (
+                _positional and p.kind is p.POSITIONAL_OR_KEYWORD):
+            _args.append(_values[i])
+        else:
+            _kwargs[p.name] = _values[i]
+    return _args, _kwargs
 
 
 async def _invoke_handler(request: Request, response: Response, route: dict, params: dict) -> Response:
     """Call the route handler with the correct arguments."""
     import inspect
-    _args = _handler_args(route["handler"], request, response, params)
+    _args, _kwargs = _handler_args(route["handler"], request, response, params)
 
     # A SYNC HANDLER RUNS IN A THREAD, AN ASYNC ONE RUNS ON THE LOOP.
     #
@@ -2275,9 +2301,9 @@ async def _invoke_handler(request: Request, response: Response, route: dict, par
     current_route.set(f"{route.get('method', request.method)} {route.get('path', request.path)}")
 
     if _is_async:
-        result = await _handler(*_args)
+        result = await _handler(*_args, **_kwargs)
     else:
-        result = await asyncio.to_thread(_handler, *_args)
+        result = await asyncio.to_thread(_handler, *_args, **_kwargs)
 
     return _coerce_handler_result(result, response)
 

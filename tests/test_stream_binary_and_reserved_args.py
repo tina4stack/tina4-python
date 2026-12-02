@@ -133,6 +133,20 @@ async def rn_legacy(id, request, response):
     return response.json({"id": id, "second": describe(request), "third": describe(response)})
 
 
+@get("/rn/defaults/{id}")
+async def rn_defaults(request, response, id, _kind="kept"):
+    # AutoCRUD's handlers carry a defaulted extra (_cls=model_class): it must
+    # keep its default, never be filled with the request or response.
+    return response.json({"first": describe(request), "second": describe(response),
+                          "id": id, "kind": _kind})
+
+
+@get("/rn/positional/{id}")
+def rn_positional(a, b, id):
+    # Unnamed, unannotated framework slots still bind positionally.
+    return b.json({"a": describe(a), "b": describe(b), "id": id})
+
+
 run(host="127.0.0.1", port=__PORT__, no_browser=True, no_reload=True)
 '''
 
@@ -212,6 +226,18 @@ def test_ordinary_path_param_binds_by_name_in_the_middle(server):
     status, body = _get_json(server, "/rn/things/42")
     assert status == 200, body
     assert body == {"first": "request", "id": "42", "third": "response"}
+
+
+def test_a_defaulted_extra_parameter_keeps_its_default(server):
+    status, body = _get_json(server, "/rn/defaults/9")
+    assert status == 200, body
+    assert body == {"first": "request", "second": "response", "id": "9", "kind": "kept"}
+
+
+def test_unnamed_slots_bind_request_then_response(server):
+    status, body = _get_json(server, "/rn/positional/5")
+    assert status == 200, body
+    assert body == {"a": "request", "b": "response", "id": "5"}
 
 
 def test_ordinary_path_param_first_still_binds(server):
