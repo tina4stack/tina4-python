@@ -684,6 +684,20 @@ def _console(args=None):
 
 # ── Init ──────────────────────────────────────────────────────────────
 
+def _write_uv_lock(target):
+    """Write uv.lock for a fresh project so the generated Dockerfile's first
+    `docker build` is a locked, reproducible install. Needs uv on PATH; without
+    it (or if locking fails) the Dockerfile falls back to an unlocked `uv sync`."""
+    if not shutil.which("uv") or (target / "uv.lock").exists():
+        return
+    try:
+        subprocess.run(["uv", "lock"], cwd=str(target), check=True,
+                       capture_output=True, timeout=180)
+        print("  Created uv.lock")
+    except (subprocess.SubprocessError, OSError):
+        print("  Skipped uv.lock (uv lock failed; the Dockerfile will resolve at build time)")
+
+
 def _init(args):
     """Scaffold a new Tina4 project."""
     target = Path(args[0]) if args else Path(".")
@@ -812,16 +826,7 @@ def _init(args):
             encoding="utf-8",
         )
 
-    # uv.lock: the generated Dockerfile installs from it when present. Write it
-    # now when uv is available so the first `docker build` is reproducible; without
-    # uv the Dockerfile falls back to an unlocked `uv sync`.
-    if shutil.which("uv") and not (target / "uv.lock").exists():
-        try:
-            subprocess.run(["uv", "lock"], cwd=str(target), check=True,
-                           capture_output=True, timeout=180)
-            print("  Created uv.lock")
-        except (subprocess.SubprocessError, OSError):
-            print("  Skipped uv.lock (uv lock failed; the Dockerfile will resolve at build time)")
+    _write_uv_lock(target)
 
     # .dockerignore
     root_dockerignore = target / ".dockerignore"
