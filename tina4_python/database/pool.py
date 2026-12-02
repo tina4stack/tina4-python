@@ -194,6 +194,9 @@ class ConnectionPool:
             adapter = self._factory()
             _connect_or_explain(adapter, self._connect_path, username=self._username,
                                 password=self._password, **self._connect_kwargs)
+            # The SAME list, not a copy: an adapter that reconnects on its own
+            # replays every hook, including one added after it opened (#337).
+            adapter._connect_hooks = self._connect_hooks
             for hook in list(self._connect_hooks):
                 hook(adapter)
         except BaseException:

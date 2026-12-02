@@ -92,7 +92,7 @@ The `tina4` Rust CLI is the sole file watcher for the Tina4 stack — there is n
 
 1. Rust CLI (`tina4 serve`) watches `src/`, `migrations/`, `.env`. Noise is filtered (Access/Metadata events, `__pycache__`, `.git`, `node_modules`, `logs`, `.log`/`.db*`/`.swp`/`.pyc` files) and a real mtime check defeats overlayfs spurious events.
 2. On a real change, the CLI POSTs `/__dev/api/reload` to the running framework.
-3. The framework re-runs auto-discover (registers new `src/` files and re-imports changed ones in-process — `src/` modules only, framework modules never), bumps its in-memory reload counter, then (a) broadcasts `{type: 'reload'}` over WebSocket at `/__dev_reload`, and (b) exposes the counter at `GET /__dev/api/mtime` for the polling fallback.
+3. The framework re-runs auto-discover (registers new `src/` files and re-imports changed ones in-process — `src/` modules only, framework modules never; a file that fails is logged and skipped, never fatal on a reload), bumps its in-memory reload counter, then (a) broadcasts `{type: 'reload'}` over WebSocket at `/__dev_reload`, and (b) exposes the counter at `GET /__dev/api/mtime` for the polling fallback.
 4. The browser's dev toolbar JS listens on the WS (primary) and polls `/__dev/api/mtime` every 3s (fallback). On a change it reloads the page, or swaps the stylesheet if the change was CSS.
 
 No configuration needed. If you're running without the Rust CLI (e.g. Docker), set `TINA4_OVERRIDE_CLIENT=true` — in that mode there is no automatic reload.
@@ -157,6 +157,12 @@ tests/                 # pytest test files (271 test modules)
 benchmarks/            # Performance benchmarks
 migrations/            # Database migration SQL files
 ```
+
+**A `src/` module that fails to import stops a production boot (ADR-0112, #336).** Outside
+`TINA4_DEBUG`, the boot discovery pass exits with code 1 and names the file and the cause,
+so an import-time guard in `src/app/` can never fail open. In debug the file is logged and
+skipped (a `data/.broken/discover_*.broken` marker is written), and a dev-reload pass is
+never fatal. `TINA4_STRICT_DISCOVER=true|false` overrides the default either way.
 
 ## Key Method Stubs
 
@@ -252,6 +258,14 @@ async def create_order(request, response):
 Pool env: `TINA4_DB_POOL` (default 10), `TINA4_DB_POOL_TIMEOUT` (seconds a borrow may
 wait, default 30). An exhausted pool raises `DatabasePoolExhausted` (a `TimeoutError`)
 naming both.
+
+**Reconnect (ADR-0110, #337).** A PostgreSQL connection the server drops is replaced,
+and the pool's connect hooks (`db.pool.add_connect_hook(fn)`) run again on the new
+connection before any statement. Session state set any other way (`SET`,
+`set_config(..., false)` per request) does NOT survive. The statement that hit the drop
+is re-run once when nothing was pending; `TINA4_DB_RECONNECT_RETRY=false` turns that
+re-run off (the connection still heals; the caller gets the error and restores its
+state). Apps that keep per-request session state (row-level security) should set it.
 
 **`tina4_sequences` table** — Auto-created by `get_next_id()` on first use for SQLite, MySQL, and MSSQL. Stores the current sequence value per table. Do not modify this table manually.
 

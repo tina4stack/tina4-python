@@ -710,6 +710,43 @@ class DatabaseAdapter:
     def supports_atomic_batch(self) -> bool:
         return self._supports_atomic_batch
 
+    # -- Reconnect (ADR-0110, #337) ----------------------------------------
+    #
+    # An adapter that replaces a connection the server dropped gets a NEW
+    # session: nothing set with SET / set_config on the old one carries over.
+
+    @staticmethod
+    def _reconnect_retry_enabled() -> bool:
+        """Whether a statement that hit a dropped connection is re-run once on
+        the new one. ``TINA4_DB_RECONNECT_RETRY=false`` turns the silent re-run
+        off: the connection still heals, but the caller sees the error, so an
+        app holding per-request session state can restore it first."""
+        from tina4_python.dotenv import is_truthy
+        return is_truthy(os.environ.get("TINA4_DB_RECONNECT_RETRY", "true"))
+
+    def _replay_connect_hooks(self) -> None:
+        """Run the pool's connect hooks on a connection this adapter just
+        re-opened, before anything else runs on it - the same hooks the pool
+        ran when it first opened the connection (``pool.add_connect_hook``).
+
+        A hook that fails leaves the session without its state, so the new
+        connection is closed again: the next statement reconnects and runs the
+        hooks afresh, rather than running without them.
+        """
+        for hook in list(getattr(self, "_connect_hooks", None) or ()):
+            try:
+                hook(self)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    self._close_after_failed_hook()
+                raise
+
+    def _close_after_failed_hook(self) -> None:
+        """Close the raw connection so the adapter reads it as dropped."""
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            conn.close()
+
     @supports_atomic_batch.setter
     def supports_atomic_batch(self, value: bool):
         self._supports_atomic_batch = value
