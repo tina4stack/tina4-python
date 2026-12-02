@@ -158,7 +158,7 @@ benchmarks/            # Performance benchmarks
 migrations/            # Database migration SQL files
 ```
 
-**A `src/` module that fails to import stops a production boot (ADR-0109, #336).** Outside
+**A `src/` module that fails to import stops a production boot (ADR-0112, #336).** Outside
 `TINA4_DEBUG`, the boot discovery pass exits with code 1 and names the file and the cause,
 so an import-time guard in `src/app/` can never fail open. In debug the file is logged and
 skipped (a `data/.broken/discover_*.broken` marker is written), and a dev-reload pass is

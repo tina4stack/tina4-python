@@ -4,7 +4,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""#336 / ADR-0109: a module under src/ that fails to import at boot stops a
+"""#336 / ADR-0112: a module under src/ that fails to import at boot stops a
 production start instead of serving without it.
 
 Apps put startup code in src/app/: middleware registration, schedulers, and
@@ -12,7 +12,7 @@ guards such as "refuse to boot without this secret". Auto-discover used to log
 the failure, write a data/.broken marker and serve anyway, so a guard that
 raised turned a fail-closed check into a fail-open one, and /health stayed 200.
 
-ADR-0109: outside debug, the BOOT discovery pass is strict - the first module
+ADR-0112: outside debug, the BOOT discovery pass is strict - the first module
 that fails to import stops startup with exit code 1, naming the file and the
 cause. In debug it keeps the skip-and-log behaviour (a typo must not kill the
 dev server), and a re-discovery pass (dev reload) never stops a running

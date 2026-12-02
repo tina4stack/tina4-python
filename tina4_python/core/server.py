@@ -426,7 +426,7 @@ def _cascade_reload_dependents(reloaded: str, root_pkg: str, visited: set[str]) 
 class DiscoveryError(RuntimeError):
     """A module under ``src/`` failed to import during a STRICT discovery pass.
 
-    Raised by the boot pass outside debug (ADR-0109, #336). ``file`` is the
+    Raised by the boot pass outside debug (ADR-0112, #336). ``file`` is the
     module's path; the original exception is chained as ``__cause__``.
     """
 
@@ -436,14 +436,14 @@ class DiscoveryError(RuntimeError):
             f"Refusing to start: {file} failed to import "
             f"({type(error).__name__}: {error}). A production boot stops on a module "
             f"that cannot load, so the app never serves without it. Fix the module, "
-            f"or set TINA4_STRICT_DISCOVER=false to serve without it (ADR-0109)."
+            f"or set TINA4_STRICT_DISCOVER=false to serve without it (ADR-0112)."
         )
 
 
 def _strict_discover() -> bool:
     """Whether the BOOT discovery pass stops on the first module that fails.
 
-    ADR-0109: strict outside debug, lenient in debug (a typo must not kill the
+    ADR-0112: strict outside debug, lenient in debug (a typo must not kill the
     dev server). ``TINA4_STRICT_DISCOVER`` set to any value overrides that
     default in either direction.
     """
@@ -474,7 +474,7 @@ def _auto_discover(root_dir: str = "src", strict: bool = False):
     An import failure is logged and recorded as a ``data/.broken/discover_*``
     marker. ``/health`` does NOT read those markers: it is a liveness probe and
     a restart cannot fix a module that fails to import (ADR-0016). With
-    ``strict=True`` - the boot pass outside debug, ADR-0109 - the first failure
+    ``strict=True`` - the boot pass outside debug, ADR-0112 - the first failure
     also raises :class:`DiscoveryError`, so a production start stops instead of
     serving without the module. Re-discovery passes (dev reload) stay lenient.
     """
@@ -631,7 +631,7 @@ def _record_broken_import(py_file: Path, error: Exception) -> None:
     """Write a ``data/.broken/discover_*.broken`` marker for a module that
     failed to import. A diagnostic record only: ``/health`` does not read it
     (ADR-0016), and outside debug the boot pass refuses to start instead
-    (ADR-0109)."""
+    (ADR-0112)."""
     try:
         broken_dir = Path("data/.broken")
         broken_dir.mkdir(parents=True, exist_ok=True)
@@ -4600,7 +4600,7 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     # Auto-wire i18n → Frond global t() if locale files exist
     _auto_wire_i18n()
 
-    # Auto-discover routes. Outside debug this pass is strict (ADR-0109,
+    # Auto-discover routes. Outside debug this pass is strict (ADR-0112,
     # #336): a module that fails to import stops the boot, exactly like the
     # insecure-secret refusal above, instead of serving without it - an
     # import-time guard or the middleware it registers would otherwise be
