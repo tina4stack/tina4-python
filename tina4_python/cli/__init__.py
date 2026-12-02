@@ -684,6 +684,20 @@ def _console(args=None):
 
 # ── Init ──────────────────────────────────────────────────────────────
 
+def _write_uv_lock(target):
+    """Write uv.lock for a fresh project so the generated Dockerfile's first
+    `docker build` is a locked, reproducible install. Needs uv on PATH; without
+    it (or if locking fails) the Dockerfile falls back to an unlocked `uv sync`."""
+    if not shutil.which("uv") or (target / "uv.lock").exists():
+        return
+    try:
+        subprocess.run(["uv", "lock"], cwd=str(target), check=True,
+                       capture_output=True, timeout=180)
+        print("  Created uv.lock")
+    except (subprocess.SubprocessError, OSError):
+        print("  Skipped uv.lock (uv lock failed; the Dockerfile will resolve at build time)")
+
+
 def _init(args):
     """Scaffold a new Tina4 project."""
     target = Path(args[0]) if args else Path(".")
@@ -799,16 +813,20 @@ def _init(args):
     root_dockerfile = target / "Dockerfile"
     if not root_dockerfile.exists():
         root_dockerfile.write_text(
-            'FROM python:3.13-slim AS build\nWORKDIR /app\n'
+            'FROM python:3.13-alpine3.23 AS build\nWORKDIR /app\n'
             'COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv\n'
-            'COPY pyproject.toml uv.lock* ./\nRUN uv sync --frozen --no-dev\nCOPY . .\n\n'
-            'FROM python:3.13-slim\nWORKDIR /app\n'
+            'COPY pyproject.toml uv.lock* ./\n'
+            '# Locked install when uv.lock exists, plain resolve when it does not.\n'
+            'RUN if [ -f uv.lock ]; then uv sync --frozen --no-dev; else uv sync --no-dev; fi\nCOPY . .\n\n'
+            'FROM python:3.13-alpine3.23\nWORKDIR /app\n'
             'COPY --from=build /app .\nCOPY --from=build /usr/local/bin/uv /usr/local/bin/uv\n'
             'ENV PATH="/app/.venv/bin:$PATH"\nENV HOST=0.0.0.0\nENV PORT=7146\n'
             'ENV TINA4_OVERRIDE_CLIENT=true\nENV TINA4_DEBUG=false\n'
             'EXPOSE 7146\nCMD ["tina4python", "serve", "--production"]\n',
             encoding="utf-8",
         )
+
+    _write_uv_lock(target)
 
     # .dockerignore
     root_dockerignore = target / ".dockerignore"
