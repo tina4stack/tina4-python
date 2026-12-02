@@ -1512,7 +1512,7 @@ def _resolve_generation(target: str, name: str, flags: dict,
                 f"/api/{route_path}",
                 f"/api/{route_path}/{{id:int}}",
             ],
-            "test_paths": [f"tests/test_{route_path}.py"],
+            "test_paths": [f"tests/test_{_flat(route_path)}.py"],
         }
 
     if target == "migration":
@@ -1727,8 +1727,16 @@ def _emit_resolution(target: str, name: str, flags: dict) -> None:
                 with contextlib.redirect_stdout(io.StringIO()):
                     handler(name, generator_flags)
                 edit_hints = _scan_edit_hints(Path(tmp), hint_paths)
+                # The dry run wrote into a throw-away tree; make sure every file
+                # it would create can really be written in the REAL one, so a
+                # preview never promises a write that then fails.
+                for produced in sorted(Path(tmp).rglob("*")):
+                    if produced.is_file():
+                        _assert_writable(Path(original_cwd) / produced.relative_to(tmp),
+                                         root=original_cwd)
             finally:
                 os.chdir(original_cwd)
+                _begin_writes()  # the tmp tree is discarded: nothing to roll back
     else:
         # Real write. When --json we swallow the generator's stdout so the
         # JSON envelope is the SOLE thing on stdout; otherwise we let its
@@ -1770,6 +1778,11 @@ def _emit_resolution(target: str, name: str, flags: dict) -> None:
         ))
 
 
+from tina4_python.cli._writes import (  # noqa: E402  (name rules + transactional writes)
+    _assert_writable, _begin_writes, _copy_file, _flat, _mkdirs, _name_problem,
+    _rollback_writes, _write_text,
+)
+
 # ── Generate (rich scaffolding) ───────────────────────────────────────
 
 def _generate(args):
@@ -1809,7 +1822,33 @@ def _generate(args):
     name = args[1] if len(args) > 1 else ""
     if what not in no_name_generators:
         _reject_flag_like_name(name, what)
+    problem = _name_problem(what, name)
+    if problem:
+        print(f"  Cannot generate {what}: {problem}. Nothing was written.", file=sys.stderr)
+        sys.exit(1)
     flags, _ = _parse_flags(args[2:] if len(args) > 2 else [])
+
+    _run_transactionally(what, lambda: _generate_dispatch(what, name, flags, _all))
+
+
+def _run_transactionally(what: str, run) -> None:
+    """Run a generator; if it fails part-way, leave NOTHING behind."""
+    _begin_writes()
+    try:
+        run()
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            _rollback_writes()
+            print("  Nothing was written.", file=sys.stderr)
+        raise
+    except Exception as exc:
+        _rollback_writes()
+        print(f"  Generate {what} failed: {exc}", file=sys.stderr)
+        print("  Nothing was written.", file=sys.stderr)
+        sys.exit(1)
+
+
+def _generate_dispatch(what: str, name: str, flags: dict, _all: str) -> None:
 
     # ADR-0062: the four wired generators expose a JSON envelope and a
     # stderr resolution block on every call, so an agent can see WHAT the
@@ -1869,7 +1908,7 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
 
     # Write model file
     target = Path("src/orm")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{name}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -1882,7 +1921,7 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
         f"    # plural_table = True  # uncomment for plural: {table}s\n\n"
         + "\n".join(field_lines) + "\n"
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Generate matching migration (unless --no-migration). The model's own test
@@ -1911,12 +1950,13 @@ def _gen_route(name: str, flags: dict, *, emit_test: bool = True):
     (tina4_python/crud/__init__.py: secure-by-default write routes).
     """
     route_path = name.lstrip("/")
-    singular = route_path.rstrip("s") if route_path.endswith("s") else route_path
+    ident = _flat(route_path)  # reports/sales -> reports_sales: identifiers can't hold a slash
+    singular = ident.rstrip("s") if ident.endswith("s") else ident
     model = flags.get("model", "")
     public = bool(flags.get("public"))
 
     target = Path("src/routes")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{route_path}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -1955,7 +1995,7 @@ def _gen_route(name: str, flags: dict, *, emit_test: bool = True):
 @description("List all {route_path}")
 @tags(["{route_path}"])
 @get("/api/{route_path}")
-def list_{route_path}(request, response):
+def list_{ident}(request, response):
     """List all {route_path} with pagination."""
     page = int(request.query.get("page", 1))
     per_page = int(request.query.get("per_page", 20))
@@ -2020,10 +2060,10 @@ def delete_{singular}(request, response):
         # AI-FILL fill-spec + raise NotImplementedError (fails loud until filled).
         m = "".join(p.capitalize() for p in singular.split("_"))  # PascalCase hint
         b_list = _ai_fill(
-            f"list_{route_path}",
+            f"list_{ident}",
             f"return the {route_path} collection (add pagination if it grows)",
             f"{m}.all()  or  {m}.where(sql, params).to_paginate()  (import {m} from src.orm.{m})",
-            f"list_{route_path}: query and return the records",
+            f"list_{ident}: query and return the records",
             ret='response({"records": [r.to_dict() for r in rows]})',
             ground=f'tina4_context("list ORM records with pagination", "python")',
         )
@@ -2068,7 +2108,7 @@ def delete_{singular}(request, response):
 @description("List all {route_path}")
 @tags(["{route_path}"])
 @get("/api/{route_path}")
-def list_{route_path}(request, response):
+def list_{ident}(request, response):
     """List all {route_path}."""
 {b_list}
 
@@ -2100,7 +2140,7 @@ def delete_{singular}(request, response):
     """Delete a {singular}. {write_doc}"""
 {b_delete}'''
 
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real test. A --model route is working code → the secure-gate
@@ -2162,7 +2202,7 @@ def _gen_crud_admin_route(model: str, table: str, is_public: bool):
     to_crud owns no routes of its own, so the backend is AutoCrud and only the
     GET page lives here. Secure by default; ``is_public`` opens the writes."""
     target = Path("src/routes")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{table}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -2200,7 +2240,7 @@ def _gen_crud_admin_route(model: str, table: str, is_public: bool):
         + f"def {table}_admin(request, response):\n"
         + f'    return response(Crud.to_crud(request, model={model}, title="{model} Admin"))\n'
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
 
@@ -2214,13 +2254,13 @@ def _copy_crud_templates():
 
     source_dir = Path(tina4_python.__file__).resolve().parent / "templates" / "crud"
     target_dir = Path("src/templates/crud")
-    target_dir.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target_dir)
     for src in sorted(source_dir.glob("*.twig")):
         dest = target_dir / src.name
         if dest.exists():
             print(f"  ✗ File already exists: {dest}")
         else:
-            shutil.copyfile(src, dest)
+            _copy_file(src, dest)
             print(f"  ✓ Created {dest}")
 
 
@@ -2251,7 +2291,7 @@ def _gen_migration(name: str, flags: dict = None, *,
     if flags.get("_no_test"):
         emit_test = False
     target = Path("migrations")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
 
     # Determine table name
     if table_override:
@@ -2314,13 +2354,13 @@ def _gen_migration(name: str, flags: dict = None, *,
         f"-- Created: {now.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         f"{up_sql}\n"
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Also create .down.sql for the migration runner
     down_filename = f"{timestamp}_{name}.down.sql"
     down_path = target / down_filename
-    down_path.write_text(
+    _write_text(down_path,
         f"-- Rollback: {name}\n"
         f"-- Created: {now.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         f"{down_sql}\n",
@@ -2342,7 +2382,7 @@ def _gen_middleware(name: str, flags: dict = None):
     """
     snake = _to_snake(name)
     target = Path("src/middleware")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{snake}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -2382,7 +2422,7 @@ class {name}:
         # tina4:edit  inject headers or audit the response here
         return request, response
 '''
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real dispatch test (drives the scaffold through the real
@@ -2398,7 +2438,8 @@ def _gen_test(name: str, flags: dict = None):
     """
     flags = flags or {}
     model = flags.get("model", "")
-    snake = _to_snake(name)
+    url = _to_snake(name)      # keeps the slash of a nested route: the URL and module path
+    snake = _flat(url)         # one identifier / file stem
     singular = snake.rstrip("s") if snake.endswith("s") else snake
 
     # Secure-by-default CRUD test (emitted by `generate crud`): proves the gate
@@ -2410,12 +2451,12 @@ def _gen_test(name: str, flags: dict = None):
         write_neg = (
             '    def test_create___SINGULAR___requires_auth(self):\n'
             '        """Secure by default: a tokenless POST is rejected with 401."""\n'
-            '        assert TestClient().post("/api/__SNAKE__", json={"name": "test"}).status == 401\n'
+            '        assert TestClient().post("/api/__URL__", json={"name": "test"}).status == 401\n'
         )
         write_pos = (
             '    def test_create___SINGULAR___with_token(self):\n'
             '        """A valid Bearer token passes the gate and creates → 201."""\n'
-            '        res = TestClient().post("/api/__SNAKE__", json={"name": "test"}, headers=_auth_headers())\n'
+            '        res = TestClient().post("/api/__URL__", json={"name": "test"}, headers=_auth_headers())\n'
             "        assert res.status == 201\n"
         )
         if flags.get("public"):
@@ -2423,7 +2464,7 @@ def _gen_test(name: str, flags: dict = None):
             write_neg = (
                 '    def test_create___SINGULAR___is_public(self):\n'
                 '        """--public opened the write: an anonymous POST creates → 201."""\n'
-                '        assert TestClient().post("/api/__SNAKE__", json={"name": "test"}).status == 201\n'
+                '        assert TestClient().post("/api/__URL__", json={"name": "test"}).status == 201\n'
             )
             write_pos = ""
         gate_template = (
@@ -2443,7 +2484,7 @@ def _gen_test(name: str, flags: dict = None):
             "from tina4_python.orm.model import bind_database\n"
             "from tina4_python.test_client import TestClient\n"
             "from src.orm.__MODEL__ import __MODEL__\n"
-            "import src.routes.__SNAKE__  # noqa: F401 — importing registers the routes\n"
+            "import src.routes.__MODULE__  # noqa: F401 — importing registers the routes\n"
             "\n"
             "\n"
             "def _auth_headers():\n"
@@ -2460,7 +2501,7 @@ def _gen_test(name: str, flags: dict = None):
             "\n"
             "    def test_list___SNAKE___is_public(self):\n"
             '        """GET is public — no token needed."""\n'
-            '        assert TestClient().get("/api/__SNAKE__").status == 200\n'
+            '        assert TestClient().get("/api/__URL__").status == 200\n'
             "\n"
             "__WRITE_NEG__"
             "\n"
@@ -2473,6 +2514,8 @@ def _gen_test(name: str, flags: dict = None):
             .replace("__NAME__", name)
             .replace("__MODEL__", model)
             .replace("__SINGULAR__", singular_)
+            .replace("__URL__", url)
+            .replace("__MODULE__", url.replace("/", "."))
             .replace("__SNAKE__", snake)
             # A >=32-byte secret baked at generation time, like init writes to .env.
             # "test-secret" (11 bytes) tripped auth's InsecureSecretError (tina4-python#259).
@@ -2564,12 +2607,12 @@ def _write_test(test_name: str, content: str) -> None:
     every generator prints). Generalized from _gen_test so the generators share
     one rule instead of 12 copy-pasted write blocks."""
     target = Path("tests")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"test_{test_name}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
         return
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
 
@@ -2691,8 +2734,11 @@ def _emit_route_stub_test(route: str) -> None:
         "            return  # still the scaffold stub — expected until filled in\n"
         "        assert result is not None  # filled in: must hand back a response\n"
     )
-    content = content.replace("__CLASS__", _pascal(route)).replace("__ROUTE__", route)
-    _write_test(route, content)
+    content = (content.replace("src.routes.__ROUTE__", "src.routes." + route.replace("/", "."))
+               .replace("/api/__ROUTE__", "/api/" + route)
+               .replace("src/routes/__ROUTE__.py", f"src/routes/{route}.py")
+               .replace("__CLASS__", _pascal(route)).replace("__ROUTE__", _flat(route)))
+    _write_test(_flat(route), content)
 
 
 def _emit_middleware_test(name: str, snake: str) -> None:
@@ -3095,7 +3141,7 @@ def _gen_service(name: str, flags: dict = None):
         schedule_note = f"every {seconds}s"
 
     target = Path("src/services")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{snake}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3151,7 +3197,7 @@ def _gen_service(name: str, flags: dict = None):
         .replace("__SCHEDULE_KV__", schedule_kv)
         .replace("__SNAKE__", snake)
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real ServiceRunner registration/discovery test.
@@ -3167,7 +3213,7 @@ def _gen_queue(name: str, flags: dict = None):
     slug = _to_snake(re.sub(r"[^0-9a-zA-Z]+", "_", topic)).strip("_") or "topic"
 
     target = Path("src/services")  # consumer runs as a daemon service (see below)
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{slug}_consumer.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3231,7 +3277,7 @@ def _gen_queue(name: str, flags: dict = None):
         .replace("__TOPIC__", topic)
         .replace("__SLUG__", slug)
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real file-backed Queue test (push a real job + daemon wiring).
@@ -3245,7 +3291,7 @@ def _gen_validator(name: str, flags: dict = None):
     """
     snake = _to_snake(name)
     target = Path("src/validators")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{snake}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3287,7 +3333,7 @@ def _gen_validator(name: str, flags: dict = None):
         .replace("__NAME__", name)
         .replace("__SNAKE__", snake)
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real valid + invalid test against the starter rule.
@@ -3301,7 +3347,7 @@ def _gen_seeder(name: str, flags: dict = None):
     """
     table = _resolve_table(name, flags)
     target = Path("src/seeds")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{table}_seeder.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3341,7 +3387,7 @@ def _gen_seeder(name: str, flags: dict = None):
         '    print(f"Seeded {summary.seeded} __NAME__ row(s), {summary.failed} failed")\n'
     )
     content = template.replace("__BODY__", body).replace("__NAME__", name)
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real seeding test (runs the seeder against real SQLite).
@@ -3362,7 +3408,7 @@ def _gen_websocket(name: str, flags: dict = None):
     handler = f"{base}_ws"
 
     target = Path("src/routes")  # @websocket auto-registers on import (src/ is discovered)
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"ws_{base}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3406,7 +3452,7 @@ def _gen_websocket(name: str, flags: dict = None):
         .replace("__WSPATH__", ws_path)
         .replace("__HANDLER__", handler)
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real handler test (Router registration + drives the handler).
@@ -3422,7 +3468,7 @@ def _gen_listener(name: str, flags: dict = None):
     slug = _to_snake(re.sub(r"[^0-9a-zA-Z]+", "_", event)).strip("_") or "event"
 
     target = Path("src/listeners")  # @on auto-registers on import (src/ is discovered)
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{slug}.py"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3458,7 +3504,7 @@ def _gen_listener(name: str, flags: dict = None):
         .replace("__EVENT__", event)
         .replace("__SLUG__", slug)
     )
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
     # Co-emit a real event-bus test (emit the real event, assert it ran).
@@ -3488,7 +3534,7 @@ def _gen_form(name: str, flags: dict = None):
     }
 
     target = Path("src/templates/forms")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     path = target / f"{table}.twig"
     if path.exists():
         print(f"  ✗ File already exists: {path}")
@@ -3547,7 +3593,7 @@ def _gen_form(name: str, flags: dict = None):
         '{%% endblock %%}\n'
     ) % (name, name, name, route_name, field_html, route_name)
 
-    path.write_text(content, encoding="utf-8")
+    _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
 
 
@@ -3580,11 +3626,11 @@ def _ensure_base_template():
     into a fresh project and still inherit from a real base."""
     created = []
     templates = Path("src/templates")
-    templates.mkdir(parents=True, exist_ok=True)
-    (templates / "pages").mkdir(parents=True, exist_ok=True)
+    _mkdirs(templates)
+    _mkdirs(templates / "pages")
     base = templates / "base.twig"
     if not base.exists():
-        base.write_text(_BASE_TWIG, encoding="utf-8")
+        _write_text(base, _BASE_TWIG, encoding="utf-8")
         created.append(str(base))
     return created
 
@@ -3626,13 +3672,13 @@ def _gen_base(name: str = None, flags: dict = None):
     created = _ensure_base_template()
     index_tpl = Path("src/templates/pages/index.twig")
     if not index_tpl.exists():
-        index_tpl.write_text(_page_twig("Home"), encoding="utf-8")
+        _write_text(index_tpl, _page_twig("Home"), encoding="utf-8")
         created.append(str(index_tpl))
     routes = Path("src/routes")
-    routes.mkdir(parents=True, exist_ok=True)
+    _mkdirs(routes)
     index_route = routes / "index.py"
     if not index_route.exists():
-        index_route.write_text(_page_route("/", "pages/index.twig", "index_page", "Home"), encoding="utf-8")
+        _write_text(index_route, _page_route("/", "pages/index.twig", "index_page", "Home"), encoding="utf-8")
         created.append(str(index_route))
     if created:
         for p in created:
@@ -3660,13 +3706,13 @@ def _gen_page(name: str, flags: dict = None):
     if tpl.exists():
         print(f"  ✗ File already exists: {tpl}")
         return
-    tpl.write_text(_page_twig(title), encoding="utf-8")
+    _write_text(tpl, _page_twig(title), encoding="utf-8")
     created.append(str(tpl))
     routes = Path("src/routes")
-    routes.mkdir(parents=True, exist_ok=True)
+    _mkdirs(routes)
     route = routes / f"{slug}.py"
     if not route.exists():
-        route.write_text(_page_route(f"/{slug}", f"pages/{slug}.twig", f"{slug}_page", title), encoding="utf-8")
+        _write_text(route, _page_route(f"/{slug}", f"pages/{slug}.twig", f"{slug}_page", title), encoding="utf-8")
         created.append(str(route))
     for p in created:
         print(f"  ✓ Created {p}")
@@ -3684,7 +3730,7 @@ def _gen_view(name: str, flags: dict = None):
     route_name = _pluralize_table(_to_snake(name))  # single plural of the singular base (never table + "s")
 
     target = Path("src/templates/pages")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
 
     cols = [f for f, _ in fields]
 
@@ -3694,7 +3740,7 @@ def _gen_view(name: str, flags: dict = None):
         th = "\n                ".join(f"<th>{c.replace('_', ' ').title()}</th>" for c in cols)
         td = "\n                ".join(f"<td>{{{{ item.{c} }}}}</td>" for c in cols)
 
-        list_path.write_text(
+        _write_text(list_path,
             '{%% extends "base.twig" %%}\n'
             '{%% block title %%}%s{%% endblock %%}\n'
             '{%% block content %%}\n'
@@ -3740,7 +3786,7 @@ def _gen_view(name: str, flags: dict = None):
             for c in cols
         )
 
-        detail_path.write_text(
+        _write_text(detail_path,
             '{%% extends "base.twig" %%}\n'
             '{%% block title %%}%s Detail{%% endblock %%}\n'
             '{%% block content %%}\n'
@@ -3776,10 +3822,10 @@ def _gen_auth(name: str = None, flags: dict = None):
 
     # 2. Auth routes
     target = Path("src/routes")
-    target.mkdir(parents=True, exist_ok=True)
+    _mkdirs(target)
     auth_path = target / "auth.py"
     if not auth_path.exists():
-        auth_path.write_text(
+        _write_text(auth_path,
             'from tina4_python.core.router import get, post, noauth\n'
             'from tina4_python.swagger import description, tags\n'
             'from tina4_python.auth import Auth\n'
@@ -3843,10 +3889,10 @@ def _gen_auth(name: str = None, flags: dict = None):
 
     # 3. Login template
     forms_dir = Path("src/templates/forms")
-    forms_dir.mkdir(parents=True, exist_ok=True)
+    _mkdirs(forms_dir)
     login_path = forms_dir / "login.twig"
     if not login_path.exists():
-        login_path.write_text(
+        _write_text(login_path,
             '{% extends "base.twig" %}\n'
             '{% block title %}Login{% endblock %}\n'
             '{% block content %}\n'
@@ -3878,7 +3924,7 @@ def _gen_auth(name: str = None, flags: dict = None):
     # 4. Register template
     register_path = forms_dir / "register.twig"
     if not register_path.exists():
-        register_path.write_text(
+        _write_text(register_path,
             '{% extends "base.twig" %}\n'
             '{% block title %}Register{% endblock %}\n'
             '{% block content %}\n'
