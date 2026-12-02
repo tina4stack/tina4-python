@@ -28,6 +28,8 @@ ALGORITHMS = {"RS256": ("RSA", None), "ES256": ("EC", "P-256")}
 # can never become a provider fetch per request.
 REFETCH_COOLDOWN = 60
 
+_NO_KEY_ID = "OIDC ID token has no key id"
+
 _CRYPTOGRAPHY_MISSING = (
     "jwks verification needs the cryptography package. Python's standard library "
     "has no RSA or ECDSA, and Tina4 does not add a dependency for you. Install it:\n"
@@ -68,19 +70,22 @@ def _numeric(value) -> bool:
 class JwksVerifier:
     """Verifies ID tokens for one issuer and client, caching the provider's keys by kid."""
 
-    def __init__(self, issuer, client_id, clock_skew, fetch_jwks):
+    def __init__(self, issuer, client_id, clock_skew, fetch_jwks, max_age=3600):
         self.issuer = issuer
         self.client_id = client_id
         self.clock_skew = clock_skew
+        self.max_age = max_age
         self._fetch_jwks = fetch_jwks
         self._keys = None
+        self._published = []
+        self._loaded_at = None
         self._refetched_at = None
 
     def verify(self, token, nonce=None):
         """The verified claims of an ID token, or SsoError. nonce=None skips the nonce check."""
         parts, header, claims, signature = self._parse(token)
         alg, kid = self._algorithm(header)
-        key = self._public_key(self._signing_key(kid), alg)
+        key = self._public_key(self._signing_key(kid, alg), alg)
         self._check_signature(alg, key, f"{parts[0]}.{parts[1]}".encode(), signature)
         self._check_claims(claims, nonce)
         return claims
@@ -104,8 +109,8 @@ class JwksVerifier:
         alg, kid = header.get("alg"), header.get("kid")
         if alg not in ALGORITHMS:
             raise SsoError("OIDC ID token algorithm is not allowed")
-        if not isinstance(kid, str) or not kid:
-            raise SsoError("OIDC ID token has no key id")
+        if kid is not None and (not isinstance(kid, str) or not kid):
+            raise SsoError(_NO_KEY_ID)
         return alg, kid
 
     def _load(self):
@@ -113,27 +118,52 @@ class JwksVerifier:
         keys = self._fetch_jwks().get("keys")
         if not isinstance(keys, list):
             raise SsoError("OIDC JWKS is malformed")
-        self._keys = {key["kid"]: key for key in keys if isinstance(key, dict) and isinstance(key.get("kid"), str)}
+        self._published = [key for key in keys if isinstance(key, dict)]
+        self._keys = {key["kid"]: key for key in self._published if isinstance(key.get("kid"), str)}
+        self._loaded_at = time.monotonic()
 
-    def _signing_key(self, kid):
-        if self._keys is None:
-            self._load()
+    def _signing_key(self, kid, alg):
+        """The JWK for kid, or the one key that fits alg when the token names none.
+
+        The set is fetched on first use and again once it is older than max_age. An
+        unknown kid refetches once, unless this verification already fetched, and at
+        most once per REFETCH_COOLDOWN.
+        """
         now = time.monotonic()
-        if kid not in self._keys and (self._refetched_at is None or now - self._refetched_at >= REFETCH_COOLDOWN):
+        fresh = self._keys is None or now - self._loaded_at >= self.max_age
+        if fresh:
+            self._load()
+        if kid is None:
+            return self._only_fitting_key(alg)
+        if kid not in self._keys and not fresh and (
+                self._refetched_at is None or now - self._refetched_at >= REFETCH_COOLDOWN):
             self._refetched_at = now
             self._load()
         if kid not in self._keys:
             raise SsoError("OIDC ID token signing key is unknown")
         return self._keys[kid]
 
+    def _only_fitting_key(self, alg):
+        """A token without a kid is verified only when exactly one published key fits its algorithm."""
+        fitting = [key for key in self._published if self._fits(key, alg)]
+        if len(fitting) != 1:
+            raise SsoError(_NO_KEY_ID)
+        return fitting[0]
+
     @staticmethod
-    def _public_key(jwk, alg):
-        """Import a JWK the algorithm may use; the JWK's own use and alg must agree with it."""
+    def _fits(jwk, alg):
+        """A key of the algorithm's type (and curve) whose own use and alg agree with it."""
         kty, crv = ALGORITHMS[alg]
         if jwk.get("kty") != kty or (crv is not None and jwk.get("crv") != crv):
+            return False
+        return jwk.get("use", "sig") == "sig" and jwk.get("alg", alg) == alg
+
+    @classmethod
+    def _public_key(cls, jwk, alg):
+        """Import a JWK the algorithm may use."""
+        if not cls._fits(jwk, alg):
             raise SsoError("OIDC ID token signing key does not match its algorithm")
-        if jwk.get("use", "sig") != "sig" or jwk.get("alg", alg) != alg:
-            raise SsoError("OIDC ID token signing key does not match its algorithm")
+        kty = ALGORITHMS[alg][0]
         _, _, ec, _, rsa, _ = require_cryptography()
         try:
             if kty == "RSA":
@@ -157,6 +187,8 @@ class JwksVerifier:
             raise SsoError("OIDC ID token signature is invalid") from None
 
     def _check_claims(self, claims, nonce):
+        if not isinstance(claims.get("sub"), str) or not claims["sub"]:
+            raise SsoError("OIDC ID token has no subject")
         if claims.get("iss") != self.issuer:
             raise SsoError("OIDC ID token issuer mismatch")
         self._check_audience(claims)

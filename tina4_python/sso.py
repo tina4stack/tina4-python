@@ -62,7 +62,7 @@ class Sso:
     def __init__(self, issuer=None, client_id=None, client_secret=None,
                  redirect_uri=None, scopes=None, verify=None,
                  post_logout_redirect_uri=None, claim_map=None, timeout=10,
-                 clock_skew=None):
+                 clock_skew=None, jwks_max_age=None):
         self.issuer = (issuer or os.environ.get("TINA4_SSO_ISSUER", "")).rstrip("/")
         self.client_id = client_id or os.environ.get("TINA4_SSO_CLIENT_ID", "")
         self.client_secret = client_secret if client_secret is not None else os.environ.get("TINA4_SSO_CLIENT_SECRET")
@@ -72,7 +72,8 @@ class Sso:
         self.post_logout_redirect_uri = post_logout_redirect_uri or os.environ.get("TINA4_SSO_POST_LOGOUT_REDIRECT_URI")
         self.claim_map = claim_map or self._json_env("TINA4_SSO_CLAIM_MAP", {})
         self.timeout = timeout
-        self.clock_skew = self._clock_skew(clock_skew)
+        self.clock_skew = self._seconds(clock_skew, "TINA4_SSO_CLOCK_SKEW", 60)
+        self.jwks_max_age = self._seconds(jwks_max_age, "TINA4_SSO_JWKS_MAX_AGE", 3600)
         self.metadata = {}
         self._jwks_verifier = None
         self._validate_config()
@@ -100,13 +101,17 @@ class Sso:
             raise SsoError(f"{name} must be valid JSON") from exc
 
     @staticmethod
-    def _clock_skew(value):
-        """TINA4_SSO_CLOCK_SKEW: seconds of leeway on exp/nbf, a non-negative integer (default 60)."""
-        raw = value if value is not None else os.environ.get("TINA4_SSO_CLOCK_SKEW", 60)
+    def _seconds(value, name, default):
+        """A non-negative integer number of seconds: argument, else env, else default.
+
+        TINA4_SSO_CLOCK_SKEW (default 60) is the leeway on ID-token exp/nbf;
+        TINA4_SSO_JWKS_MAX_AGE (default 3600) is how long fetched signing keys are trusted.
+        """
+        raw = value if value is not None else os.environ.get(name, default)
         if isinstance(raw, str) and raw.strip().isdigit():
             raw = int(raw.strip())
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-            raise SsoError("TINA4_SSO_CLOCK_SKEW must be a non-negative integer")
+            raise SsoError(f"{name} must be a non-negative integer")
         return raw
 
     @staticmethod
@@ -229,17 +234,21 @@ class Sso:
 
             self._jwks_verifier = JwksVerifier(
                 self.issuer, self.client_id, self.clock_skew,
-                lambda: self._request_json(self.discover()["jwks_uri"]),
+                lambda: self._request_json(self.discover()["jwks_uri"]), self.jwks_max_age,
             )
         return self._jwks_verifier.verify(token, nonce)
 
     def _with_userinfo(self, claims, access_token, metadata):
-        """Merge UserInfo over verified ID-token claims, only for the same subject (OIDC Core 5.3.2)."""
+        """Merge UserInfo over verified claims, only for the same subject (OIDC Core 5.3.2).
+
+        Both modes: the subject is the ID token's (jwks) or the introspected one. An
+        introspection response without a sub (RFC 7662 makes it optional) takes UserInfo's.
+        """
         if not metadata.get("userinfo_endpoint"):
             return claims
         info = self._request_json(metadata["userinfo_endpoint"], bearer=access_token)
-        if info.get("sub") != claims.get("sub"):
-            raise SsoError("OIDC UserInfo subject does not match the ID token")
+        if claims.get("sub") is not None and info.get("sub") != claims["sub"]:
+            raise SsoError("OIDC UserInfo subject does not match the verified token")
         return {**claims, **info}
 
     @staticmethod
@@ -293,8 +302,7 @@ class Sso:
             claims = self._introspect(access_token)
             if not hmac.compare_digest(str(self._jwt_payload(id_token).get("nonce", "")), str(pending.get("nonce", ""))):
                 raise SsoError("OIDC ID token nonce mismatch")
-            if self.discover().get("userinfo_endpoint"):
-                claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
+            claims = self._with_userinfo(claims, access_token, self.discover())
         identity = self._normalize(claims)
         session.regenerate()
         session.set(self.SESSION_KEY, {
@@ -329,9 +337,7 @@ class Sso:
             if self.verify == "jwks":
                 identity = self._refreshed_identity(stored, tokens)
             else:
-                claims = self._introspect(access_token)
-                if self.discover().get("userinfo_endpoint"):
-                    claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
+                claims = self._with_userinfo(self._introspect(access_token), access_token, self.discover())
                 identity = self._normalize(claims)
             stored.update({
                 "identity": identity, "access_token": access_token,

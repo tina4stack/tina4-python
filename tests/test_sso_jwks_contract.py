@@ -47,16 +47,20 @@ CASE_NAMES = [
     "jwks mode needs no client secret or introspection endpoint",
     "discovery without jwks uri fails",
     "negative clock skew fails configuration",
+    "negative jwks max age fails configuration",
     "rs256 token from a published key is accepted",
     "es256 token from a published key is accepted",
     "token naming an unpublished kid is rejected",
-    "token without a kid is rejected",
+    "token without a kid is accepted when exactly one published key fits",
+    "token without a kid is rejected when several published keys fit",
+    "published key without a kid verifies a token without a kid",
     "tampered payload is rejected",
     "token signed by an unpublished key under a published kid is rejected",
     "encryption key cannot verify a token",
     "key published for another algorithm cannot verify a token",
     "alg none is rejected",
     "hs256 signed with the public key is rejected",
+    "token without a subject is rejected",
     "wrong issuer is rejected",
     "wrong audience is rejected",
     "audience list containing the client is accepted",
@@ -70,10 +74,15 @@ CASE_NAMES = [
     "userinfo for another subject is rejected",
     "key rotation refetches once and then serves from the cache",
     "unknown kid refetches at most once",
+    "a removed key stops verifying once the cache is older than the max age",
     "refresh with a new id token updates the identity",
     "refresh id token for another subject clears sso",
     "refresh with a forged id token clears sso",
     "refresh without an id token keeps the identity",
+    "introspection userinfo for the same subject is merged",
+    "introspection userinfo for another subject is rejected",
+    "introspection without a subject takes the userinfo subject",
+    "introspection refresh with userinfo for another subject clears sso",
     "jwks without cryptography fails configuration",
 ]
 
@@ -165,6 +174,7 @@ class Provider:
         self.with_jwks_uri = True
         self.id_token = None
         self.userinfo = dict(CONTRACT["userinfo"])
+        self.introspection = None  # a dict switches the provider into introspection mode
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -189,6 +199,8 @@ class Provider:
                     }
                     if provider.with_jwks_uri:
                         document["jwks_uri"] = provider.issuer + "/jwks"
+                    if provider.introspection is not None:
+                        document["introspection_endpoint"] = provider.issuer + "/introspect"
                     return self._json(document)
                 if self.path == "/jwks":
                     provider.jwks_fetches += 1
@@ -199,6 +211,8 @@ class Provider:
 
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == "/introspect" and provider.introspection is not None:
+                    return self._json(provider.introspection)
                 if self.path != "/token":
                     return self.send_error(404)
                 tokens = {"access_token": "opaque-access-token", "token_type": "Bearer",
@@ -235,9 +249,18 @@ def no_client_secret(monkeypatch):
     monkeypatch.delenv("TINA4_SSO_CLOCK_SKEW", raising=False)
 
 
-def make_sso(provider, **overrides):
-    return Sso(issuer=provider.issuer, client_id=CONFIG["client_id"], redirect_uri=CONFIG["redirect_uri"],
-               verify=CONFIG["verify"], claim_map=CONFIG["claim_map"], **overrides)
+def make_sso(provider, case=None, **overrides):
+    """A fresh Sso for a case: jwks by default, introspection (with its secret) when the case says so."""
+    case = case or {}
+    options = dict(verify=case.get("verify", CONFIG["verify"]), claim_map=CONFIG["claim_map"])
+    if options["verify"] == "introspection":
+        options["client_secret"] = "tina4-secret"
+        response = {k: v for k, v in CONTRACT["introspection_response"].items()
+                    if k not in case.get("remove_introspection", [])}
+        provider.introspection = {k: _resolve(v, provider.issuer, None) for k, v in response.items()}
+    options.update(case.get("options", {}))
+    options.update(overrides)
+    return Sso(issuer=provider.issuer, client_id=CONFIG["client_id"], redirect_uri=CONFIG["redirect_uri"], **options)
 
 
 def real_session(directory):
@@ -261,6 +284,8 @@ def sign_in(sso, provider, spec, userinfo=None):
 
 
 def expect_outcome(sso, provider, case_or_step, userinfo=None):
+    if "publish" in case_or_step:
+        provider.publish(case_or_step["publish"])
     if case_or_step["expect"] == "accept":
         result, session = sign_in(sso, provider, case_or_step["token"], userinfo)
         identity = result["identity"]
@@ -302,25 +327,47 @@ def test_negative_clock_skew_fails_configuration(provider, no_client_secret):
     assert make_sso(provider).clock_skew == CONFIG["clock_skew"]
 
 
+def test_negative_jwks_max_age_fails_configuration(provider, no_client_secret):
+    with pytest.raises(SsoError, match="TINA4_SSO_JWKS_MAX_AGE"):
+        make_sso(provider, jwks_max_age=-1)
+    assert make_sso(provider).jwks_max_age == CONFIG["jwks_max_age"]
+
+
 TOKEN_CASES = [
     case for inv in ("id-token-signature-verifies-against-published-keys", "id-token-algorithm-is-pinned",
-                     "id-token-claims-are-strict")
-    for case in _cases(inv)
+                     "id-token-claims-are-strict", "userinfo-subject-must-match-the-verified-token")
+    for case in _cases(inv) if "refresh_userinfo" not in case
 ]
 
 
 @pytest.mark.parametrize("case", TOKEN_CASES, ids=[case["name"] for case in TOKEN_CASES])
 def test_token_case(provider, no_client_secret, case):
-    expect_outcome(make_sso(provider), provider, case, case.get("userinfo"))
+    expect_outcome(make_sso(provider, case), provider, case, case.get("userinfo"))
 
 
-@pytest.mark.parametrize("case", _cases("unknown-kid-refetches-the-jwks-once"),
-                         ids=[case["name"] for case in _cases("unknown-kid-refetches-the-jwks-once")])
+INTROSPECTION_REFRESH = [case for case in _cases("userinfo-subject-must-match-the-verified-token") if "refresh_userinfo" in case]
+
+
+@pytest.mark.parametrize("case", INTROSPECTION_REFRESH, ids=[case["name"] for case in INTROSPECTION_REFRESH])
+def test_introspection_refresh_case(provider, no_client_secret, case):
+    sso = make_sso(provider, case)
+    session = expect_outcome(sso, provider, {**case, "expect": "accept"})
+    provider.userinfo = {**CONTRACT["userinfo"], **case["refresh_userinfo"]}
+    with pytest.raises(SsoError, match=case["error"]):
+        sso.refresh(session)
+    assert session.get(Sso.SESSION_KEY) is None, "a failed refresh must clear SSO"
+
+
+@pytest.mark.parametrize("case", _cases("jwks-cache-refetches-sparingly-and-expires"),
+                         ids=[case["name"] for case in _cases("jwks-cache-refetches-sparingly-and-expires")])
 def test_jwks_cache_and_refetch(provider, no_client_secret, case):
-    sso = make_sso(provider)
+    sso = make_sso(provider, case)
     for step in case["steps"]:
         if "publish" in step:
             provider.publish(step["publish"])
+            continue
+        if "sleep_seconds" in step:
+            time.sleep(step["sleep_seconds"])  # real wall-clock time: the cache max age is real time
             continue
         expect_outcome(sso, provider, step)
         assert provider.jwks_fetches == step["jwks_fetches"], step
