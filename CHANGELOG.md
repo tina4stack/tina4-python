@@ -9,6 +9,41 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## 3.13.169 - 2026-12-02
+
+### Breaking
+
+- **A `src/` file that fails to load stops startup outside `TINA4_DEBUG`.** The process exits with status 1 and names the file, instead of serving without that module. In debug mode a file that fails is logged and skipped, as before. **Upgrade:** fix the import error, or set `TINA4_STRICT_DISCOVER=false` to restore the old behaviour (ADR-0112) (#349).
+- **Database URL query options are now passed to the driver (ADR-0113).** An option the engine or driver cannot honour (for example `?encrypt=true` on pymssql) fails at connect instead of being ignored, and `?sslmode=require` now actually applies. **Upgrade:** remove an option your driver cannot honour from the URL (#346).
+- **`Api` returns a body that is not valid UTF-8 as `bytes`,** not a garbled string (ADR-0109). Valid UTF-8 is still parsed as JSON, else returned as text (#345).
+- **Route handler binding:** a parameter named `request`/`req` always receives the request and `response`/`res` the response, even when a path parameter has the same name. A lone `request` parameter used to receive the response. `(request, id, response)` now binds by position (#345).
+
+### Added
+
+- **SSO ID-token verification against the provider's JWKS.** `TINA4_SSO_VERIFY=jwks` verifies RS256 and ES256 tokens (`iss`, `aud`, `azp`, `exp`, `nbf` and `nonce`) and works with Microsoft Entra ID. New settings: `TINA4_SSO_CLOCK_SKEW` (default 60 seconds) and `TINA4_SSO_JWKS_MAX_AGE` (default 3600 seconds). A token without a `kid` is accepted only when exactly one key fits. In the default introspection mode, UserInfo is merged only when its `sub` matches the token's (ADR-0114) (#348).
+- **`TINA4_DB_RECONNECT_RETRY`** (default `true`) controls whether a query is re-run after a lost connection is re-established. Connect hooks registered with `add_connect_hook` are replayed on every new connection, so session state survives a reconnect (#349).
+- **`TINA4_WS_MAX_CONNECTIONS`** (default 10000) now applies to the built-in server: a connection past the limit gets 503 before the handshake, and a closed connection frees its slot (#353).
+- **`TINA4_WS_MAX_FRAME_SIZE`** (default 1 MiB): a refused frame is now logged as a warning, and a 64-bit length with the top bit set on the frame header is refused (#352).
+- `tina4 init` writes `uv.lock` when `uv` is on the path, and the generated Dockerfile builds with or without one (#351).
+
+### Fixed
+
+- **Fork safety:** a forked child (for example under `gunicorn --preload`) never uses a database connection it inherited from its parent (#355).
+- **Middleware hooks:** a synchronous hook now runs in a worker thread instead of blocking the event loop, and an `async def` hook now actually runs, so one that returns `False` now denies the request (#349).
+- **WebSocket server:** a route registered with `@conn.on_message` on the standalone `WebSocketServer` is no longer closed right after the handshake, and the server closes its side when a client leaves (#352).
+- **`generate`:** only `route` takes a nested name (such as `reports/sales`); the other generators refuse one before writing anything, and a generate that fails part-way removes what it wrote (#350).
+
+### Security
+
+- A database URL's secret-valued query options (`pass`, `pwd`, `passwd`, and any name containing `password`, `secret` or `token`) are masked wherever a URL is shown (#357).
+- A WebSocket connection is released when the peer closes its side, with a regression test (#354).
+- An error raised after a response has started is logged and the response is ended, with a regression test (#356).
+
+### Changed
+
+- The scaffolded and bundled Dockerfiles pin their bases to `python:3.13-alpine3.23` and `alpine:3.23`, and `tina4 init` writes the same Dockerfile (#351).
+- Single-connection transaction isolation under concurrent requests is pinned by a regression test (#347).
+
 ## 3.13.167 - 2026-11-30
 
 ### Security
