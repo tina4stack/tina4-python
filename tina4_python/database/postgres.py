@@ -355,14 +355,8 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
 
         Connection string: postgresql://user:pass@host:port/dbname
         Credentials priority: URL > username/password params > adapter defaults.
-
-        The query string is libpq connection keywords (ADR-0109):
-        ``?sslmode=require&application_name=app``. libpq refuses an unknown
-        keyword itself; the endpoint and credential keywords are refused here
-        because they belong in the URL. An explicit keyword argument wins over
-        the URL's.
         """
-        url_keywords = postgres_options(url_options(connection_string))
+        kwargs = {**postgres_options(url_options(connection_string)), **kwargs}  # ADR-0109: libpq keywords
         try:
             import psycopg2
             import psycopg2.extras
@@ -391,16 +385,15 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
         # An explicit connect_timeout in kwargs is the caller overriding us.
         with connect_deadline(host, port) as timeout_seconds:
             timeout_option = driver_connect_timeout_seconds(timeout_seconds)
-            driver_options = {**url_keywords, **kwargs}
-            if timeout_option is not None and "connect_timeout" not in driver_options:
-                driver_options["connect_timeout"] = timeout_option
+            if timeout_option is not None and "connect_timeout" not in kwargs:
+                kwargs["connect_timeout"] = timeout_option
             self._conn = psycopg2.connect(
                 host=host,
                 port=port,
                 user=_url_user,
                 password=_url_pass,
                 dbname=parsed.path.lstrip("/") if parsed.path else "",
-                **driver_options,
+                **kwargs,
             )
         # Use RealDictCursor for dict-style rows
         self._conn.autocommit = False

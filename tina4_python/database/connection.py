@@ -24,7 +24,7 @@ import threading
 import time
 import weakref
 from urllib.parse import urlparse
-from tina4_python.database.database_url import DatabaseUrl, DatabaseUrlError, redact_url
+from tina4_python.database.database_url import DatabaseUrl, DatabaseUrlError, parse_url, redact_url
 from tina4_python.database.adapter import DatabaseAdapter, DatabaseResult, column_key
 from tina4_python.database.async_api import DatabaseAsyncMixin
 
@@ -61,13 +61,18 @@ def _display_target(path: str) -> str:
 
     ``redact_url`` keeps a ``?key=value`` query, and since ADR-0109 the query
     is driver options, some of which are secrets (libpq's ``sslpassword``).
-    ``DatabaseUrl.to_safe_string()`` renders no query. A sqlite file path is
-    not a URL and falls back to the primitive.
+    The query (found by the shared rule, so a ``?`` in the password is not
+    it) is cut off; the URL is otherwise shown as written. A sqlite file path
+    is not a URL and goes to the primitive unchanged.
     """
     try:
-        return DatabaseUrl(path).to_safe_string()
+        parts = parse_url(path, "Database")
+        tail = (f"?{parts.query}" if parts.query else "") + (f"#{parts.fragment}" if parts.fragment else "")
+        if tail and path.endswith(tail):
+            path = path[: -len(tail)]
     except ValueError:
-        return redact_url(path)
+        pass
+    return redact_url(path)
 
 
 # ADR-0074: the pool lives in pool.py; re-exported here because callers import

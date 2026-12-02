@@ -14,8 +14,8 @@ Requires: pip install firebird-driver  (or pip install fdb for legacy)
 """
 import os
 import re
-from urllib.parse import unquote, parse_qs
-from tina4_python.database.database_url import check_options, parse_url, url_credentials, url_options, url_query
+from urllib.parse import unquote
+from tina4_python.database.database_url import check_options, parse_url, url_credentials, url_options
 from tina4_python.database.adapter import (
     DatabaseAdapter, DatabaseResult, SQLTranslator, SqlCrudMixin,
     call_with_deadline, connect_deadline,
@@ -93,13 +93,9 @@ def _resolve_firebird_charset(connection_string: str, kwarg_charset: str | None 
     Pure config resolution over its inputs (URL string, kwarg, env) — no
     connection is opened, so it is unit-testable without a live server.
     """
-    url_charset = None
-    # The shared rule (GHSA-h2mr-m3v3-cq8c): a password holding `?` is not a query.
-    query = url_query(connection_string)
-    if query:
-        values = parse_qs(query).get("charset")
-        if values:
-            url_charset = values[0]
+    # The shared rule (GHSA-h2mr-m3v3-cq8c): a password holding `?` is not a
+    # query. `charset` is the only URL option; any other key is refused (ADR-0109).
+    url_charset = check_options("firebird", url_options(connection_string), {"charset": None}).get("charset")
     return (
         url_charset
         or kwarg_charset
@@ -161,11 +157,8 @@ class FirebirdAdapter(SqlCrudMixin, DatabaseAdapter):
 
         Connection string: firebird://user:pass@host:port/path/to/db.fdb
         Credentials priority: URL > username/password params > adapter defaults (SYSDBA/masterkey).
-
-        ``?charset=`` is the only URL option (ADR-0109); any other key is
-        refused before connecting.
+        ``?charset=`` is the only URL option (ADR-0109).
         """
-        check_options("firebird", url_options(connection_string), {"charset": None})
         if _driver is None:
             raise ImportError(
                 "A Firebird driver is required. Install one of:\n"
