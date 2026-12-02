@@ -1469,7 +1469,7 @@ async def _handle_dev_websocket(reader, writer, headers, path, query_string: str
         writer.close()
         return
 
-    from tina4_python.websocket import compute_accept_key, origin_allowed, ws_authorized
+    from tina4_python.websocket import at_connection_cap, compute_accept_key, origin_allowed, ws_authorized
 
     ws_key = headers.get("sec-websocket-key")
     if not ws_key:
@@ -1503,6 +1503,15 @@ async def _handle_dev_websocket(reader, writer, headers, path, query_string: str
     _ws_payload, _ws_ok = ws_authorized(route, headers, query_string, _ws_subproto)
     if not _ws_ok:
         writer.write(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        return
+
+    # Connection cap (TINA4_WS_MAX_CONNECTIONS, default 10000), the same check
+    # as the standalone WebSocketServer: past it the upgrade is answered 503
+    # before the handshake; a connection that closes frees its slot.
+    if at_connection_cap(_ws_manager):
+        writer.write(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
         await writer.drain()
         writer.close()
         return

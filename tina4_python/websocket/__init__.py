@@ -158,6 +158,30 @@ def build_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
     return bytes(frame)
 
 
+#: Default for TINA4_WS_MAX_CONNECTIONS, the same in all four frameworks.
+DEFAULT_MAX_CONNECTIONS = 10000
+
+
+def max_connections() -> int:
+    """The most open WebSocket connections a server holds, TINA4_WS_MAX_CONNECTIONS.
+
+    A value that is not a positive whole number uses the default.
+    """
+    raw = os.environ.get("TINA4_WS_MAX_CONNECTIONS", "").strip()
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_MAX_CONNECTIONS
+
+
+def at_connection_cap(manager) -> bool:
+    """True when ``manager`` already holds TINA4_WS_MAX_CONNECTIONS connections.
+
+    An upgrade past the cap is answered 503 before the handshake; a connection
+    that closes frees its slot.
+    """
+    return manager.count() >= max_connections()
+
+
 async def _read_frame(reader: asyncio.StreamReader, max_size: int = 1048576) -> tuple:
     """Read one WebSocket frame. Returns (fin, opcode, payload).
 
@@ -865,8 +889,7 @@ class WebSocketServer:
             writer.close()
             return
 
-        max_conns = int(os.environ.get("TINA4_WS_MAX_CONNECTIONS", 10000))
-        if self.manager.count() >= max_conns:
+        if at_connection_cap(self.manager):
             writer.write(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
             await writer.drain()
             writer.close()
@@ -985,6 +1008,7 @@ class WebSocketServer:
 __all__ = [
     "WebSocketServer", "WebSocketConnection", "WebSocketManager", "RoomMemberMixin",
     "compute_accept_key", "build_frame", "origin_allowed",
+    "max_connections", "DEFAULT_MAX_CONNECTIONS", "at_connection_cap",
     "OP_TEXT", "OP_BINARY", "OP_CLOSE", "OP_PING", "OP_PONG",
     "CLOSE_NORMAL", "CLOSE_GOING_AWAY", "CLOSE_PROTOCOL_ERROR", "CLOSE_TOO_LARGE",
 ]
