@@ -156,15 +156,10 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
                 self._on_query_error(e, sql, params)
                 raise
             self._reconnect()
-            if not nothing_pending:
-                # Uncommitted work went down with the old connection, so the
-                # statement is not retried on its own; the caller sees the error.
-                self._on_query_error(e, sql, params)
-                raise
-            if not self._reconnect_retry_enabled():
+            if not nothing_pending or not self._reconnect_retry_enabled():
+                # Uncommitted work went down with the old connection, or
                 # TINA4_DB_RECONNECT_RETRY=false (ADR-0110): the link is healed
-                # but the statement is not re-run, so an app whose session
-                # state went down with the old connection hears about it.
+                # but the statement is not re-run; the caller sees the error.
                 self._on_query_error(e, sql, params)
                 raise
             self._log_reconnect_retry(e, sql)
@@ -195,9 +190,7 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
     def _reconnect(self):
         """Replace a dropped connection with a new one, opened from the
         arguments the original :meth:`connect` received. Session state set with
-        ``SET`` after connecting does not carry over; connect ``options`` do,
-        and so does anything a pool connect hook sets: the hooks run again on
-        the new connection before any statement does (ADR-0110, #337).
+        ``SET`` does not carry over; connect ``options`` and hooks do (ADR-0110).
         """
         try:
             self._conn.close()
