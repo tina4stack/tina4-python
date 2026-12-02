@@ -356,7 +356,7 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
         Connection string: postgresql://user:pass@host:port/dbname
         Credentials priority: URL > username/password params > adapter defaults.
         """
-        kwargs = {**postgres_options(url_options(connection_string)), **kwargs}  # ADR-0109: libpq keywords
+        kwargs = {**postgres_options(url_options(connection_string)), **kwargs}  # ADR-0113: libpq keywords
         try:
             import psycopg2
             import psycopg2.extras

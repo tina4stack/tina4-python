@@ -94,7 +94,7 @@ def _resolve_firebird_charset(connection_string: str, kwarg_charset: str | None 
     connection is opened, so it is unit-testable without a live server.
     """
     # The shared rule (GHSA-h2mr-m3v3-cq8c): a password holding `?` is not a
-    # query. `charset` is the only URL option; any other key is refused (ADR-0109).
+    # query. `charset` is the only URL option; any other key is refused (ADR-0113).
     url_charset = check_options("firebird", url_options(connection_string), {"charset": None}).get("charset")
     return (
         url_charset
@@ -157,7 +157,7 @@ class FirebirdAdapter(SqlCrudMixin, DatabaseAdapter):
 
         Connection string: firebird://user:pass@host:port/path/to/db.fdb
         Credentials priority: URL > username/password params > adapter defaults (SYSDBA/masterkey).
-        ``?charset=`` is the only URL option (ADR-0109).
+        ``?charset=`` is the only URL option (ADR-0113).
         """
         if _driver is None:
             raise ImportError(

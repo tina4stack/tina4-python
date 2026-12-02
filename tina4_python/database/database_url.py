@@ -336,11 +336,11 @@ def normalise_url(url: str, label: str = "Connection URL") -> str:
     return f"{scheme}://{auth}@{host_part}"
 
 
-# ── Query options (ADR-0109) ──────────────────────────────────────────
+# ── Query options (ADR-0113) ──────────────────────────────────────────
 # A database URL's query string is connection options. It is parsed ONCE, here,
 # from the query `parse_url` already split off by the shared rule (a `?` inside
 # the password is not the query), and each adapter either hands an option to
-# its driver or refuses it before connecting. Before ADR-0109 the PostgreSQL,
+# its driver or refuses it before connecting. Before ADR-0113 the PostgreSQL,
 # MySQL and MSSQL adapters dropped the query, so `?sslmode=require` connected
 # in plain text and nothing said so.
 
@@ -505,7 +505,7 @@ class DatabaseUrl:
             Absent and blank are different values and they behave differently:
             only ``None`` lets the ``TINA4_DATABASE_PASSWORD`` fallback fire.
         connection_string: odbc only - the raw string handed to the driver.
-        options: the query string as connection options (ADR-0109), key ->
+        options: the query string as connection options (ADR-0113), key ->
             ordered list of percent-decoded values; postgres, mysql, mssql and
             firebird only, empty otherwise. Never part of ``database``.
     """
@@ -678,7 +678,7 @@ class DatabaseUrl:
         # takes one or two leading slashes and rejects a relative path outright.
         database = _strip_one_slash(path)
         self.database = database or ("tina4" if engine == "mongodb" else "")
-        # ADR-0109: the query is options, never part of the database name.
+        # ADR-0113: the query is options, never part of the database name.
         if engine in _OPTION_ENGINES:
             self.options = parse_query_options(parts.query)
 

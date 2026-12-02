@@ -4,7 +4,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Database URL query options -- ADR-0109 (tina4-nodejs#229, Feature 4 decision 4).
+"""Database URL query options -- ADR-0113 (tina4-nodejs#229, Feature 4 decision 4).
 
 A database URL's query string is connection options: parsed once by the
 shared URL rule, handed to the driver or refused before connecting, never part
@@ -203,7 +203,7 @@ def test_postgres_application_name_reaches_the_server():
 
 @needs_pg
 def test_postgres_sslmode_require_refuses_a_plaintext_server():
-    # The lab and CI PostgreSQL run with ssl=off. Before ADR-0109 the query was
+    # The lab and CI PostgreSQL run with ssl=off. Before ADR-0113 the query was
     # dropped and this connected in plain text.
     message = _refusal(f"postgresql://{PG_USER}:{quote(PG_PASS, safe='')}@{PG_HOST}:{PG_PORT}/{PG_DB}?sslmode=require")
     assert "SSL" in message, message

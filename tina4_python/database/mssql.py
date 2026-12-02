@@ -42,7 +42,7 @@ class MSSQLAdapter(SqlCrudMixin, DatabaseAdapter):
         Connection string: mssql://user:pass@host:port/dbname
         Credentials priority: URL > username/password params > adapter defaults.
 
-        URL options (ADR-0109): ``encrypt`` and ``trustServerCertificate``,
+        URL options (ADR-0113): ``encrypt`` and ``trustServerCertificate``,
         ``true`` or ``false``. pymssql is a FreeTDS driver and cannot require
         TLS per connection - measured, ``encryption="require"`` connected
         UNENCRYPTED to SQL Server 2022 - so ``encrypt=true`` is refused rather

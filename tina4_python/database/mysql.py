@@ -41,7 +41,7 @@ class MySQLAdapter(SqlCrudMixin, DatabaseAdapter):
         Connection string: mysql://user:pass@host:port/dbname[?charset=utf8mb4]
         Credentials priority: URL > username/password params > adapter defaults.
 
-        ``?charset=`` is the only URL option (ADR-0109); any other key is
+        ``?charset=`` is the only URL option (ADR-0113); any other key is
         refused before connecting. An explicit ``charset=`` argument wins.
         """
         url_option = check_options("mysql", url_options(connection_string), {"charset": None})

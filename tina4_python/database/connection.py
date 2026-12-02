@@ -45,7 +45,7 @@ def _connect_or_explain(adapter: DatabaseAdapter, path: str,
     except (ImportError, DatabaseUrlError):
         # "install psycopg2" is already the actionable message; wrapping it in
         # a connection error would bury the one instruction that fixes it. A
-        # refused URL option (ADR-0109) is a configuration error raised before
+        # refused URL option (ADR-0113) is a configuration error raised before
         # any connection was attempted, and its message is already safe.
         raise
     except Exception as cause:
@@ -59,7 +59,7 @@ def _connect_or_explain(adapter: DatabaseAdapter, path: str,
 def _display_target(path: str) -> str:
     """The connect target for an error: redacted, and WITHOUT its query.
 
-    ``redact_url`` keeps a ``?key=value`` query, and since ADR-0109 the query
+    ``redact_url`` keeps a ``?key=value`` query, and since ADR-0113 the query
     is driver options, some of which are secrets (libpq's ``sslpassword``).
     The query (found by the shared rule, so a ``?`` in the password is not
     it) is cut off; the URL is otherwise shown as written. A sqlite file path

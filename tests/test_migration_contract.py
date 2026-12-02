@@ -546,7 +546,7 @@ class TestFirebirdMssqlCreateAddIdempotencyReal:
             db.close()
 
 
-# ── engine-ddl-through-the-public-factory (ADR-0109, tina4-nodejs#227) ──────
+# ── engine-ddl-through-the-public-factory (ADR-0113, tina4-nodejs#227) ──────
 #
 # Node picked the tracking table's DDL from the adapter's class name and only
 # unwrapped the query cache when that name was exactly "CachedDatabaseAdapter";
