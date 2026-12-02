@@ -24,7 +24,7 @@ import pytest
 
 from conftest import boot_child_server, read_child_log
 from tina4_python.websocket import (
-    DEFAULT_MAX_FRAME_SIZE, FrameLengthError, WebSocketServer, _read_frame, max_frame_size,
+    DEFAULT_MAX_FRAME_SIZE, WebSocketServer, _read_frame, max_frame_size,
 )
 
 MIB = 1048576
@@ -180,15 +180,19 @@ class TestMaxFrameSize:
         reader = asyncio.StreamReader()
         reader.feed_data(header64((1 << 63) + 3))
         reader.feed_eof()  # a missing check then fails on the short read, not by waiting
-        with pytest.raises(FrameLengthError, match="most significant bit set"):
+        # ConnectionError (FrameLengthError's base) and the type by name: another test
+        # reloads tina4_python.websocket, which gives FrameLengthError a new identity.
+        with pytest.raises(ConnectionError, match="most significant bit set") as refused:
             await asyncio.wait_for(_read_frame(reader, 1 << 64), 2)
+        assert type(refused.value).__name__ == "FrameLengthError"
 
     async def test_a_length_past_the_limit_is_refused_on_the_header_alone(self):
         reader = asyncio.StreamReader()
         reader.feed_data(header64(201))  # no payload follows
         reader.feed_eof()
-        with pytest.raises(FrameLengthError, match="payload of 201 bytes is past the 200-byte limit"):
+        with pytest.raises(ConnectionError, match="payload of 201 bytes is past the 200-byte limit") as refused:
             await asyncio.wait_for(_read_frame(reader, 200), 2)
+        assert type(refused.value).__name__ == "FrameLengthError"
 
 
 # ── Standalone WebSocketServer ──────────────────────────────────────────────

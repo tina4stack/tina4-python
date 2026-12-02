@@ -132,7 +132,7 @@ class TestReadFrame:
         frame = build_frame(OP_TEXT, payload)
         reader = asyncio.StreamReader()
         reader.feed_data(frame)
-        with pytest.raises(ConnectionError, match="Frame too large"):
+        with pytest.raises(ConnectionError, match="payload of 100 bytes is past the 50-byte limit"):
             await read_frame(reader, max_size=50)
 
 
