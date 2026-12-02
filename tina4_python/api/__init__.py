@@ -14,6 +14,10 @@ Make HTTP requests without requests/httpx/aiohttp.
     result = api.get("/users")
     result = api.post("/users", {"name": "Alice"})
 
+Every verb returns ``{"http_code", "body", "headers", "error"}``. ``body`` is
+the parsed JSON, else the decoded text, else - for a body that is not valid
+UTF-8, such as an image - the raw ``bytes``, byte-for-byte.
+
 Multipart upload (from disk or in-memory bytes), streaming download,
 an injectable transport seam (for USERS to unit-test their own code),
 and an opt-in per-client cookie jar are all built on the same zero-dependency
@@ -127,6 +131,24 @@ def _stream_env_timeout(name: str, default: float) -> float:
     except (TypeError, ValueError):
         return default
     return value if value > 0 else default
+
+
+def _parse_body(raw: bytes):
+    """The ``body`` of a buffered result (ADR-0109).
+
+    Valid UTF-8 is decoded, then JSON-parsed when it parses. Anything that is
+    not valid UTF-8 is returned as the raw ``bytes``: decoding it would replace
+    every invalid byte with U+FFFD and destroy a binary body (an image, an
+    archive), which PHP and Ruby never did.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return bytes(raw)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:
@@ -933,12 +955,8 @@ class Api:
             guard_url(req.full_url, self._allow_hosts)
             resp = _open(req, self.timeout, self._opener())
             self._store_cookies(resp.headers)
-            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = _parse_body(resp.read())
             resp_headers = dict(resp.headers)
-            try:
-                parsed = json.loads(raw)
-            except (json.JSONDecodeError, ValueError):
-                parsed = raw
 
             return {
                 "http_code": resp.status,
@@ -948,11 +966,7 @@ class Api:
             }
         except HTTPError as e:
             self._store_cookies(e.headers)
-            raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
-            try:
-                parsed = json.loads(raw)
-            except (json.JSONDecodeError, ValueError):
-                parsed = raw
+            parsed = _parse_body(e.read()) if e.fp else ""
             return {
                 "http_code": e.code,
                 "body": parsed,
