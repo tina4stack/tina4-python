@@ -61,7 +61,8 @@ class Sso:
 
     def __init__(self, issuer=None, client_id=None, client_secret=None,
                  redirect_uri=None, scopes=None, verify=None,
-                 post_logout_redirect_uri=None, claim_map=None, timeout=10):
+                 post_logout_redirect_uri=None, claim_map=None, timeout=10,
+                 clock_skew=None, jwks_max_age=None):
         self.issuer = (issuer or os.environ.get("TINA4_SSO_ISSUER", "")).rstrip("/")
         self.client_id = client_id or os.environ.get("TINA4_SSO_CLIENT_ID", "")
         self.client_secret = client_secret if client_secret is not None else os.environ.get("TINA4_SSO_CLIENT_SECRET")
@@ -71,7 +72,10 @@ class Sso:
         self.post_logout_redirect_uri = post_logout_redirect_uri or os.environ.get("TINA4_SSO_POST_LOGOUT_REDIRECT_URI")
         self.claim_map = claim_map or self._json_env("TINA4_SSO_CLAIM_MAP", {})
         self.timeout = timeout
+        self.clock_skew = self._seconds(clock_skew, "TINA4_SSO_CLOCK_SKEW", 60)
+        self.jwks_max_age = self._seconds(jwks_max_age, "TINA4_SSO_JWKS_MAX_AGE", 3600)
         self.metadata = {}
+        self._jwks_verifier = None
         self._validate_config()
 
     @classmethod
@@ -97,6 +101,20 @@ class Sso:
             raise SsoError(f"{name} must be valid JSON") from exc
 
     @staticmethod
+    def _seconds(value, name, default):
+        """A non-negative integer number of seconds: argument, else env, else default.
+
+        TINA4_SSO_CLOCK_SKEW (default 60) is the leeway on ID-token exp/nbf;
+        TINA4_SSO_JWKS_MAX_AGE (default 3600) is how long fetched signing keys are trusted.
+        """
+        raw = value if value is not None else os.environ.get(name, default)
+        if isinstance(raw, str) and raw.strip().isdigit():
+            raw = int(raw.strip())
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise SsoError(f"{name} must be a non-negative integer")
+        return raw
+
+    @staticmethod
     def _loopback(host):
         return host in {"localhost", "127.0.0.1", "::1"}
 
@@ -116,7 +134,9 @@ class Sso:
         if self.verify not in {"introspection", "jwks"}:
             raise SsoError("TINA4_SSO_VERIFY must be introspection or jwks")
         if self.verify == "jwks":
-            raise SsoError("jwks verification requires an installed cryptography capability")
+            from tina4_python.sso_jwks import require_cryptography
+
+            require_cryptography()
         if self.verify == "introspection" and not self.client_secret:
             raise SsoError("introspection verification requires TINA4_SSO_CLIENT_SECRET")
         if not isinstance(self.scopes, list) or "openid" not in self.scopes:
@@ -151,6 +171,8 @@ class Sso:
         required = ["authorization_endpoint", "token_endpoint"]
         if self.verify == "introspection":
             required.append("introspection_endpoint")
+        else:
+            required.append("jwks_uri")
         for key in required:
             if not result.get(key):
                 raise SsoError(f"OIDC discovery is missing {key}")
@@ -205,6 +227,30 @@ class Sso:
             raise SsoError("OIDC token audience mismatch")
         return result
 
+    def _verify_id_token(self, token, nonce=None):
+        """jwks mode: the ID token's verified claims (ADR-0114, tina4_python.sso_jwks)."""
+        if self._jwks_verifier is None:
+            from tina4_python.sso_jwks import JwksVerifier
+
+            self._jwks_verifier = JwksVerifier(
+                self.issuer, self.client_id, self.clock_skew,
+                lambda: self._request_json(self.discover()["jwks_uri"]), self.jwks_max_age,
+            )
+        return self._jwks_verifier.verify(token, nonce)
+
+    def _with_userinfo(self, claims, access_token, metadata):
+        """Merge UserInfo over verified claims, only for the same subject (OIDC Core 5.3.2).
+
+        Both modes: the subject is the ID token's (jwks) or the introspected one. An
+        introspection response without a sub (RFC 7662 makes it optional) takes UserInfo's.
+        """
+        if not metadata.get("userinfo_endpoint"):
+            return claims
+        info = self._request_json(metadata["userinfo_endpoint"], bearer=access_token)
+        if claims.get("sub") is not None and info.get("sub") != claims["sub"]:
+            raise SsoError("OIDC UserInfo subject does not match the verified token")
+        return {**claims, **info}
+
     @staticmethod
     def _claim(claims, path, fallback):
         value = claims
@@ -250,12 +296,13 @@ class Sso:
         if not access_token or not id_token:
             raise SsoError("OIDC token response is incomplete")
         if self.verify == "jwks":
-            raise SsoError("JWKS verification requires an installed cryptography capability")
-        claims = self._introspect(access_token)
-        if not hmac.compare_digest(str(self._jwt_payload(id_token).get("nonce", "")), str(pending.get("nonce", ""))):
-            raise SsoError("OIDC ID token nonce mismatch")
-        if self.discover().get("userinfo_endpoint"):
-            claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
+            claims = self._verify_id_token(id_token, nonce=str(pending.get("nonce", "")))
+            claims = self._with_userinfo(claims, access_token, self.discover())
+        else:
+            claims = self._introspect(access_token)
+            if not hmac.compare_digest(str(self._jwt_payload(id_token).get("nonce", "")), str(pending.get("nonce", ""))):
+                raise SsoError("OIDC ID token nonce mismatch")
+            claims = self._with_userinfo(claims, access_token, self.discover())
         identity = self._normalize(claims)
         session.regenerate()
         session.set(self.SESSION_KEY, {
@@ -287,10 +334,11 @@ class Sso:
                 "client_id": self.client_id,
             }, basic=bool(self.client_secret))
             access_token = tokens.get("access_token")
-            claims = self._introspect(access_token)
-            if self.discover().get("userinfo_endpoint"):
-                claims.update(self._request_json(self.discover()["userinfo_endpoint"], bearer=access_token))
-            identity = self._normalize(claims)
+            if self.verify == "jwks":
+                identity = self._refreshed_identity(stored, tokens)
+            else:
+                claims = self._with_userinfo(self._introspect(access_token), access_token, self.discover())
+                identity = self._normalize(claims)
             stored.update({
                 "identity": identity, "access_token": access_token,
                 "refresh_token": tokens.get("refresh_token") or refresh_token,
@@ -302,6 +350,17 @@ class Sso:
         except Exception:
             session.delete(self.SESSION_KEY)
             raise
+
+    def _refreshed_identity(self, stored, tokens):
+        """jwks mode: verify a returned ID token (no nonce) for the same subject, else keep the identity."""
+        if not tokens.get("access_token"):
+            raise SsoError("OIDC refresh response is incomplete")
+        if not tokens.get("id_token"):
+            return stored["identity"]
+        claims = self._verify_id_token(tokens["id_token"])
+        if self._normalize(claims)["subject"] != (stored.get("identity") or {}).get("subject"):
+            raise SsoError("OIDC refreshed ID token subject changed")
+        return self._normalize(self._with_userinfo(claims, tokens["access_token"], self.discover()))
 
     def logout(self, request_or_session, return_to="/"):
         session = getattr(request_or_session, "session", request_or_session)
