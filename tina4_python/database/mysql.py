@@ -13,7 +13,7 @@ MySQL/MariaDB adapter using mysql-connector-python.
 Requires: pip install mysql-connector-python
 """
 import re
-from tina4_python.database.database_url import parse_url, url_credentials
+from tina4_python.database.database_url import check_options, parse_url, url_credentials, url_options
 from tina4_python.database.adapter import (
     DatabaseAdapter, DatabaseResult, SQLTranslator, SqlCrudMixin,
     connect_deadline, driver_connect_timeout_seconds,
@@ -38,9 +38,15 @@ class MySQLAdapter(SqlCrudMixin, DatabaseAdapter):
     def connect(self, connection_string: str, username: str = "", password: str = "", **kwargs):
         """Connect to MySQL.
 
-        Connection string: mysql://user:pass@host:port/dbname
+        Connection string: mysql://user:pass@host:port/dbname[?charset=utf8mb4]
         Credentials priority: URL > username/password params > adapter defaults.
+
+        ``?charset=`` is the only URL option (ADR-0109); any other key is
+        refused before connecting. An explicit ``charset=`` argument wins.
         """
+        url_option = check_options("mysql", url_options(connection_string), {"charset": None})
+        if "charset" in url_option:
+            kwargs.setdefault("charset", url_option["charset"])
         try:
             import mysql.connector
         except ImportError:

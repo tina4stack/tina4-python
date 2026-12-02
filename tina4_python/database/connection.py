@@ -24,7 +24,7 @@ import threading
 import time
 import weakref
 from urllib.parse import urlparse
-from tina4_python.database.database_url import DatabaseUrl, redact_url
+from tina4_python.database.database_url import DatabaseUrl, DatabaseUrlError, redact_url
 from tina4_python.database.adapter import DatabaseAdapter, DatabaseResult, column_key
 from tina4_python.database.async_api import DatabaseAsyncMixin
 
@@ -42,16 +42,32 @@ def _connect_or_explain(adapter: DatabaseAdapter, path: str,
     """
     try:
         adapter.connect(path, username=username, password=password, **kwargs)
-    except ImportError:
+    except (ImportError, DatabaseUrlError):
         # "install psycopg2" is already the actionable message; wrapping it in
-        # a connection error would bury the one instruction that fixes it.
+        # a connection error would bury the one instruction that fixes it. A
+        # refused URL option (ADR-0109) is a configuration error raised before
+        # any connection was attempted, and its message is already safe.
         raise
     except Exception as cause:
         # The driver's own text goes through the primitive as well: a driver
         # that echoes its DSN must not undo the redaction of the target.
         raise ConnectionError(
-            f"Database: could not connect to {redact_url(path)}: {redact_url(str(cause))}"
+            f"Database: could not connect to {_display_target(path)}: {redact_url(str(cause))}"
         ) from cause
+
+
+def _display_target(path: str) -> str:
+    """The connect target for an error: redacted, and WITHOUT its query.
+
+    ``redact_url`` keeps a ``?key=value`` query, and since ADR-0109 the query
+    is driver options, some of which are secrets (libpq's ``sslpassword``).
+    ``DatabaseUrl.to_safe_string()`` renders no query. A sqlite file path is
+    not a URL and falls back to the primitive.
+    """
+    try:
+        return DatabaseUrl(path).to_safe_string()
+    except ValueError:
+        return redact_url(path)
 
 
 # ADR-0074: the pool lives in pool.py; re-exported here because callers import

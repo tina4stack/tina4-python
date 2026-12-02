@@ -15,7 +15,7 @@ Requires: pip install firebird-driver  (or pip install fdb for legacy)
 import os
 import re
 from urllib.parse import unquote, parse_qs
-from tina4_python.database.database_url import parse_url, url_credentials, url_query
+from tina4_python.database.database_url import check_options, parse_url, url_credentials, url_options, url_query
 from tina4_python.database.adapter import (
     DatabaseAdapter, DatabaseResult, SQLTranslator, SqlCrudMixin,
     call_with_deadline, connect_deadline,
@@ -161,7 +161,11 @@ class FirebirdAdapter(SqlCrudMixin, DatabaseAdapter):
 
         Connection string: firebird://user:pass@host:port/path/to/db.fdb
         Credentials priority: URL > username/password params > adapter defaults (SYSDBA/masterkey).
+
+        ``?charset=`` is the only URL option (ADR-0109); any other key is
+        refused before connecting.
         """
+        check_options("firebird", url_options(connection_string), {"charset": None})
         if _driver is None:
             raise ImportError(
                 "A Firebird driver is required. Install one of:\n"
