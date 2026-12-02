@@ -2188,30 +2188,57 @@ async def _invoke_handler_with_middleware(request: Request, response: Response, 
     return _coerce_handler_result(result, response)
 
 
+_REQUEST_ARG_NAMES = ("request", "req")
+_RESPONSE_ARG_NAMES = ("response", "res")
+
+
+def _handler_args(handler, request, response, params: dict) -> list:
+    """Bind a route handler's parameters, POSITION BY POSITION.
+
+    Each parameter is resolved by its own name and annotation:
+
+      1. ``request``/``req`` (or a ``Request`` annotation) gets the request and
+         ``response``/``res`` (or a ``Response`` annotation) gets the response,
+         even when a path parameter has the same name: a route
+         ``/items/{request}`` must not hand the URL segment to the handler's
+         request argument (parity with tina4-nodejs#233). That segment is still
+         in ``request.params``;
+      2. otherwise a path parameter of that name gets its value;
+      3. anything left is unclaimed: a single one gets the response, and with
+         two or more the first gets the request and the rest the response.
+
+    Each value lands at its parameter's own position, so a path parameter
+    declared between the two, ``(request, id, response)``, binds correctly.
+    """
+    import inspect
+    _params = list(inspect.signature(handler).parameters.values())
+
+    _args: list = [None] * len(_params)
+    _unclaimed: list[int] = []
+    for i, p in enumerate(_params):
+        _ann = p.annotation
+        if p.name in _REQUEST_ARG_NAMES or _ann is Request or _ann in ("Request", "request"):
+            _args[i] = request
+        elif p.name in _RESPONSE_ARG_NAMES or _ann is Response or _ann == "Response":
+            _args[i] = response
+        elif p.name in params:
+            _args[i] = params[p.name]
+        else:
+            _unclaimed.append(i)
+
+    if len(_unclaimed) == 1:
+        _args[_unclaimed[0]] = response
+    elif _unclaimed:
+        _args[_unclaimed[0]] = request
+        for i in _unclaimed[1:]:
+            _args[i] = response
+    return _args
+
+
 async def _invoke_handler(request: Request, response: Response, route: dict, params: dict) -> Response:
     """Call the route handler with the correct arguments."""
     import inspect
-    _sig = inspect.signature(route["handler"])
-    _params = list(_sig.parameters.values())
-    _pcount = len(_params)
-
-    _args = []
-    _remaining = []
-    for p in _params:
-        if p.name in params:
-            _args.append(params[p.name])
-        else:
-            _remaining.append(p)
-
-    if len(_remaining) == 1:
-        _ann = _remaining[0].annotation
-        if _ann is Request or (isinstance(_ann, str) and _ann in ("Request", "request")):
-            _args.append(request)
-        else:
-            _args.append(response)
-    elif len(_remaining) >= 2:
-        _args.append(request)
-        _args.append(response)
+    _args = _handler_args(route["handler"], request, response, params)
 
     # A SYNC HANDLER RUNS IN A THREAD, AN ASYNC ONE RUNS ON THE LOOP.
     #
@@ -2248,9 +2275,7 @@ async def _invoke_handler(request: Request, response: Response, route: dict, par
     current_route.set(f"{route.get('method', request.method)} {route.get('path', request.path)}")
 
     if _is_async:
-        result = await (_handler() if _pcount == 0 else _handler(*_args))
-    elif _pcount == 0:
-        result = await asyncio.to_thread(_handler)
+        result = await _handler(*_args)
     else:
         result = await asyncio.to_thread(_handler, *_args)
 
