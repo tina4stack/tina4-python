@@ -801,7 +801,9 @@ def _init(args):
         root_dockerfile.write_text(
             'FROM python:3.13-alpine3.23 AS build\nWORKDIR /app\n'
             'COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv\n'
-            'COPY pyproject.toml uv.lock* ./\nRUN uv sync --frozen --no-dev\nCOPY . .\n\n'
+            'COPY pyproject.toml uv.lock* ./\n'
+            '# Locked install when uv.lock exists, plain resolve when it does not.\n'
+            'RUN if [ -f uv.lock ]; then uv sync --frozen --no-dev; else uv sync --no-dev; fi\nCOPY . .\n\n'
             'FROM python:3.13-alpine3.23\nWORKDIR /app\n'
             'COPY --from=build /app .\nCOPY --from=build /usr/local/bin/uv /usr/local/bin/uv\n'
             'ENV PATH="/app/.venv/bin:$PATH"\nENV HOST=0.0.0.0\nENV PORT=7146\n'
@@ -809,6 +811,17 @@ def _init(args):
             'EXPOSE 7146\nCMD ["tina4python", "serve", "--production"]\n',
             encoding="utf-8",
         )
+
+    # uv.lock: the generated Dockerfile installs from it when present. Write it
+    # now when uv is available so the first `docker build` is reproducible; without
+    # uv the Dockerfile falls back to an unlocked `uv sync`.
+    if shutil.which("uv") and not (target / "uv.lock").exists():
+        try:
+            subprocess.run(["uv", "lock"], cwd=str(target), check=True,
+                           capture_output=True, timeout=180)
+            print("  Created uv.lock")
+        except (subprocess.SubprocessError, OSError):
+            print("  Skipped uv.lock (uv lock failed; the Dockerfile will resolve at build time)")
 
     # .dockerignore
     root_dockerignore = target / ".dockerignore"

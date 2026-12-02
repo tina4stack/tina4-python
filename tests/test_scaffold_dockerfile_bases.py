@@ -38,3 +38,21 @@ def test_every_scaffolded_dockerfile_uses_the_pinned_bases(tmp_path):
         assert froms, f"{f} has no FROM"
         for image in froms:
             assert image in ALLOWED, f"{f.relative_to(target)} uses {image}, not one of {sorted(ALLOWED)}"
+
+
+def test_root_dockerfile_builds_with_or_without_a_lock(tmp_path):
+    """The generated image must build as generated: a locked install when uv.lock
+    exists, a plain `uv sync` when it does not (a bare --frozen fails without one)."""
+    target = _scaffold(tmp_path)
+    text = (target / "Dockerfile").read_text(encoding="utf-8")
+    assert "if [ -f uv.lock ]; then uv sync --frozen --no-dev; else uv sync --no-dev; fi" in text
+    assert "uv sync --frozen --no-dev\n" not in text.replace("then uv sync --frozen --no-dev;", "")
+    uv_variant = (target / "docker" / "uv" / "Dockerfile").read_text(encoding="utf-8")
+    assert "if [ -f uv.lock ]; then uv sync --no-dev --frozen; else uv sync --no-dev; fi" in uv_variant
+
+
+def test_init_writes_uv_lock_when_uv_is_available(tmp_path):
+    import shutil
+    target = _scaffold(tmp_path)
+    if shutil.which("uv"):
+        assert (target / "uv.lock").is_file(), "uv is on PATH but init did not write uv.lock"

@@ -15,7 +15,7 @@ RUN sh /uv-installer.sh && rm /uv-installer.sh
 ENV PATH="/root/.local/bin:$PATH"
 WORKDIR /app
 COPY . .
-RUN uv sync --no-dev --frozen
+RUN if [ -f uv.lock ]; then uv sync --no-dev --frozen; else uv sync --no-dev; fi
 
 # Strip unused stdlib
 RUN set -e; \
