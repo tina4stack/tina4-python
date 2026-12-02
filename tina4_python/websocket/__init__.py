@@ -158,10 +158,32 @@ def build_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
     return bytes(frame)
 
 
-async def _read_frame(reader: asyncio.StreamReader, max_size: int = 1048576) -> tuple:
+#: Default for TINA4_WS_MAX_FRAME_SIZE: 1 MiB, the same in all four frameworks.
+DEFAULT_MAX_FRAME_SIZE = 1048576
+
+
+def max_frame_size() -> int:
+    """The largest frame payload a server accepts, TINA4_WS_MAX_FRAME_SIZE bytes.
+
+    A value that is not a positive whole number uses the default.
+    """
+    raw = os.environ.get("TINA4_WS_MAX_FRAME_SIZE", "").strip()
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_MAX_FRAME_SIZE
+
+
+class FrameLengthError(ConnectionError):
+    """A frame's declared payload length was refused on its header."""
+
+
+async def _read_frame(reader: asyncio.StreamReader, max_size: int = DEFAULT_MAX_FRAME_SIZE) -> tuple:
     """Read one WebSocket frame. Returns (fin, opcode, payload).
 
-    Raises ConnectionError on EOF or protocol violation.
+    The declared length is checked on the header, before the payload is read:
+    a 64-bit length with its most significant bit set (forbidden by RFC 6455
+    section 5.2) or a length past ``max_size`` raises FrameLengthError.
+    Raises ConnectionError on EOF or another protocol violation.
     """
     header = await reader.readexactly(2)
     fin = (header[0] >> 7) & 1
@@ -174,8 +196,11 @@ async def _read_frame(reader: asyncio.StreamReader, max_size: int = 1048576) -> 
     elif payload_len == 127:
         payload_len = struct.unpack(">Q", await reader.readexactly(8))[0]
 
+    if payload_len >= 1 << 63:
+        raise FrameLengthError("WebSocket frame length has its most significant bit set")
     if payload_len > max_size:
-        raise ConnectionError(f"Frame too large: {payload_len} > {max_size}")
+        raise FrameLengthError(
+            f"WebSocket frame payload of {payload_len} bytes is past the {max_size}-byte limit")
 
     mask_key = await reader.readexactly(4) if masked else None
     payload = await reader.readexactly(payload_len)
@@ -407,12 +432,18 @@ class WebSocketConnection(RoomMemberMixin):
 
     async def _run(self):
         """Main frame loop."""
-        max_size = int(os.environ.get("TINA4_WS_MAX_FRAME_SIZE", 1048576))
+        max_size = max_frame_size()
         try:
             while not self._closed:
                 fin, opcode, payload = await _read_frame(self.reader, max_size)
                 self._last_activity = time.time()  # mark activity for idle reaper
                 await self._handle_frame(fin, opcode, payload)
+        except FrameLengthError as exc:
+            # Refused on the header (same wording as PHP/Ruby/Node); the payload
+            # is never read or logged. Returning ends the connection: both
+            # servers close the socket once the frame loop exits.
+            from tina4_python.debug import Log
+            Log.warning(f"WebSocket connection closed: {exc}")
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         finally:
@@ -897,10 +928,13 @@ class WebSocketServer:
         handler = handler_config.get("handler")
         try:
             if handler:
+                # The handler registers its callbacks (@conn.on_message /
+                # @conn.on_close); the frame loop then delivers to them. It used
+                # to return here, so the connection closed right after the 101.
                 result = handler(ws)
                 if asyncio.iscoroutine(result):
                     await result
-            else:
+            if not ws._closed:
                 await ws._run()
         except Exception:
             pass
@@ -911,12 +945,15 @@ class WebSocketServer:
                 if asyncio.iscoroutine(result):
                     await result
             self.manager.remove(ws)
-            if not ws._closed:
-                ws._closed = True
-                try:
-                    ws.writer.close()
-                except Exception:
-                    pass
+            # Always release the socket. _run() marks the connection closed when
+            # the peer leaves, so a "close only if still open" check here never
+            # fired and every disconnected client kept its transport - which
+            # also left stop() waiting on it forever (Server.wait_closed).
+            ws._closed = True
+            try:
+                ws.writer.close()
+            except Exception:
+                pass
 
     async def start(self):
         """Start the WebSocket server (and the idle reaper if configured)."""
@@ -985,6 +1022,7 @@ class WebSocketServer:
 __all__ = [
     "WebSocketServer", "WebSocketConnection", "WebSocketManager", "RoomMemberMixin",
     "compute_accept_key", "build_frame", "origin_allowed",
+    "max_frame_size", "DEFAULT_MAX_FRAME_SIZE", "FrameLengthError",
     "OP_TEXT", "OP_BINARY", "OP_CLOSE", "OP_PING", "OP_PONG",
     "CLOSE_NORMAL", "CLOSE_GOING_AWAY", "CLOSE_PROTOCOL_ERROR", "CLOSE_TOO_LARGE",
 ]
