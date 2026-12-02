@@ -19,6 +19,7 @@ import signal
 import asyncio
 import contextvars
 import importlib
+import inspect
 import threading
 import time
 import uuid
@@ -422,7 +423,38 @@ def _cascade_reload_dependents(reloaded: str, root_pkg: str, visited: set[str]) 
             Log.error(f"Cascade reload failed for {other_name}: {exc}")
 
 
-def _auto_discover(root_dir: str = "src"):
+class DiscoveryError(RuntimeError):
+    """A module under ``src/`` failed to import during a STRICT discovery pass.
+
+    Raised by the boot pass outside debug (ADR-0109, #336). ``file`` is the
+    module's path; the original exception is chained as ``__cause__``.
+    """
+
+    def __init__(self, file: Path, error: BaseException):
+        self.file = str(file)
+        super().__init__(
+            f"Refusing to start: {file} failed to import "
+            f"({type(error).__name__}: {error}). A production boot stops on a module "
+            f"that cannot load, so the app never serves without it. Fix the module, "
+            f"or set TINA4_STRICT_DISCOVER=false to serve without it (ADR-0109)."
+        )
+
+
+def _strict_discover() -> bool:
+    """Whether the BOOT discovery pass stops on the first module that fails.
+
+    ADR-0109: strict outside debug, lenient in debug (a typo must not kill the
+    dev server). ``TINA4_STRICT_DISCOVER`` set to any value overrides that
+    default in either direction.
+    """
+    raw = os.environ.get("TINA4_STRICT_DISCOVER", "").strip()
+    if raw:
+        from tina4_python.dotenv import is_truthy
+        return is_truthy(raw)
+    return not _is_dev_mode()
+
+
+def _auto_discover(root_dir: str = "src", strict: bool = False):
     """Auto-import all .py files in ``root_dir`` to trigger route decorators.
 
     Idempotent and re-runnable so re-discovery on /__dev/api/reload is cheap:
@@ -439,8 +471,12 @@ def _auto_discover(root_dir: str = "src"):
     (``tina4_python.*``) and third-party modules are never deleted/re-imported,
     which would be catastrophic for shared singletons and class identity.
 
-    Import failures are recorded to ``data/.broken/`` so /health surfaces them
-    instead of swallowing them into a console line nobody reads.
+    An import failure is logged and recorded as a ``data/.broken/discover_*``
+    marker. ``/health`` does NOT read those markers: it is a liveness probe and
+    a restart cannot fix a module that fails to import (ADR-0016). With
+    ``strict=True`` - the boot pass outside debug, ADR-0109 - the first failure
+    also raises :class:`DiscoveryError`, so a production start stops instead of
+    serving without the module. Re-discovery passes (dev reload) stay lenient.
     """
     root = Path(root_dir).resolve()
     if not root.is_dir():
@@ -566,6 +602,8 @@ def _auto_discover(root_dir: str = "src"):
         except Exception as e:
             Log.error(f"Failed to load {py_file}: {e}")
             _record_broken_import(py_file, e)
+            if strict:
+                raise DiscoveryError(py_file, e) from e
 
     # User-friendly hint: routes folder has Python files but the router is
     # still empty. They almost certainly forgot the @get/@post decorator.
@@ -590,8 +628,10 @@ def discover_routes(root_dir: str = "src/routes"):
 
 
 def _record_broken_import(py_file: Path, error: Exception) -> None:
-    """Write a .broken sentinel so /health and the dev dashboard surface
-    auto-discover failures instead of burying them in the console."""
+    """Write a ``data/.broken/discover_*.broken`` marker for a module that
+    failed to import. A diagnostic record only: ``/health`` does not read it
+    (ADR-0016), and outside debug the boot pass refuses to start instead
+    (ADR-0109)."""
     try:
         broken_dir = Path("data/.broken")
         broken_dir.mkdir(parents=True, exist_ok=True)
@@ -2026,7 +2066,91 @@ def _effective_middleware(route: dict, include_globals: bool = True) -> list:
     return resolved
 
 
-def _run_before_middleware(request: Request, response: Response, route: dict, include_globals: bool = True) -> tuple[Request, Response, bool]:
+def _is_async_callable(fn) -> bool:
+    """True for an ``async def`` function, or a callable object whose
+    ``__call__`` is one (``iscoroutinefunction`` reports False for those)."""
+    return inspect.iscoroutinefunction(fn) or (
+        not inspect.isfunction(fn)
+        and not inspect.ismethod(fn)
+        and inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+    )
+
+
+async def _run_sync_off_loop(fn, *args):
+    """Run a sync callable in a worker thread, KEEPING its ContextVar writes.
+
+    ``asyncio.to_thread`` runs the call in a COPY of the context and throws the
+    copy away, so a ContextVar a hook sets (a tenant id, a current user) would
+    vanish before the handler runs. Hooks used to run on the loop, in the
+    request task's own context, where such a write reached the handler and the
+    after hooks - so the writes made in the copy are applied back here.
+    """
+    ctx = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(None, ctx.run, fn, *args)
+    for var, value in ctx.items():
+        try:
+            if var.get() is value:
+                continue
+        except LookupError:
+            pass
+        var.set(value)
+    return result
+
+
+async def _call_hook_off_loop(method, request, response):
+    """Call one before_/after_ hook the way a route handler is called (#338).
+
+    * ``async def`` hook -> awaited on the loop. It was never awaited before:
+      the coroutine object was read as "continue", so its result was lost.
+    * a sync hook the APPLICATION registered -> a worker thread, exactly like a
+      plain ``def`` handler (#262 / ADR-0074), so a hook doing blocking I/O (a
+      DB lookup, a JWKS fetch) stalls its own request, not every request.
+    * the framework's own hooks (CORS, CSRF, security headers, rate limit, the
+      request log) -> inline. They never block, and a thread hop per built-in
+      hook would tax every request for nothing.
+    """
+    if _is_async_callable(method):
+        result = method(request, response)
+    elif getattr(method, "__module__", "").startswith("tina4_python."):
+        result = method(request, response)
+    else:
+        result = await _run_sync_off_loop(method, request, response)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _call_hook_inline(method, request, response):
+    """Call a hook on the calling thread - the synchronous entry points."""
+    result = method(request, response)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+def _drive_sync(coro):
+    """Run a middleware pass to completion without an event loop.
+
+    The synchronous ``_run_before_middleware`` / ``_run_after_middleware``
+    (generated middleware tests call them) share ONE implementation with the
+    dispatcher's async pass. With ``_call_hook_inline`` that pass only
+    suspends when an ``async def`` hook really awaits I/O, which needs a loop.
+    """
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return done.value
+    coro.close()
+    raise RuntimeError(
+        "An async middleware hook awaited I/O in a synchronous middleware call. "
+        "Run it through the server's dispatcher (or await "
+        "_run_before_middleware_async / _run_after_middleware_async)."
+    )
+
+
+async def _before_pass(request: Request, response: Response, route: dict,
+                       include_globals: bool, call) -> tuple[Request, Response, bool]:
     """Run class-based before_* middleware methods. Returns (request, response, skip_handler).
 
     Function-style ``async def mw(req, resp, next_handler)`` middleware is
@@ -2051,6 +2175,9 @@ def _run_before_middleware(request: Request, response: Response, route: dict, in
 
     Resilience (M2): each method call is wrapped — a method that THROWS is
     logged and converted to a clean 500, and the handler is skipped.
+
+    ``call`` decides WHERE each hook runs (#338): ``_call_hook_off_loop`` for
+    the dispatcher, ``_call_hook_inline`` for the synchronous entry point.
     """
     from tina4_python.core.middleware import Middleware
     skip = False
@@ -2061,7 +2188,7 @@ def _run_before_middleware(request: Request, response: Response, route: dict, in
         for _attr_name in _middleware_method_names(_mw_inst, "before_"):
             _mw_method = getattr(_mw_inst, _attr_name)
             try:
-                _mw_result = _mw_method(request, response)
+                _mw_result = await call(_mw_method, request, response)
             except Exception as _err:
                 response = Middleware.middleware_500(response, _mw_inst, _attr_name, _err, request)
                 skip = True
@@ -2078,7 +2205,8 @@ def _run_before_middleware(request: Request, response: Response, route: dict, in
     return request, response, skip
 
 
-def _run_after_middleware(request: Request, response: Response, route: dict, include_globals: bool = True) -> tuple[Request, Response]:
+async def _after_pass(request: Request, response: Response, route: dict,
+                      include_globals: bool, call) -> tuple[Request, Response]:
     """Run class-based after_* middleware methods.
 
     Function-style middleware that wraps the handler (with next_handler)
@@ -2109,7 +2237,7 @@ def _run_after_middleware(request: Request, response: Response, route: dict, inc
         for _attr_name in _middleware_method_names(_mw_inst, "after_"):
             _mw_method = getattr(_mw_inst, _attr_name)
             try:
-                _mw_result = _mw_method(request, response)
+                _mw_result = await call(_mw_method, request, response)
             except Exception as _err:
                 response = Middleware.middleware_500(response, _mw_inst, _attr_name, _err, request)
                 continue
@@ -2119,6 +2247,30 @@ def _run_after_middleware(request: Request, response: Response, route: dict, inc
             if _short_circuit:
                 return request, response
     return request, response
+
+
+async def _run_before_middleware_async(request: Request, response: Response, route: dict,
+                                       include_globals: bool = True) -> tuple[Request, Response, bool]:
+    """The dispatcher's before pass: blocking hooks run off the loop (#338)."""
+    return await _before_pass(request, response, route, include_globals, _call_hook_off_loop)
+
+
+async def _run_after_middleware_async(request: Request, response: Response, route: dict,
+                                      include_globals: bool = True) -> tuple[Request, Response]:
+    """The dispatcher's after pass: blocking hooks run off the loop (#338)."""
+    return await _after_pass(request, response, route, include_globals, _call_hook_off_loop)
+
+
+def _run_before_middleware(request: Request, response: Response, route: dict, include_globals: bool = True) -> tuple[Request, Response, bool]:
+    """Synchronous before pass, for callers without an event loop (generated
+    middleware tests). Same contract as ``_before_pass``; hooks run inline."""
+    return _drive_sync(_before_pass(request, response, route, include_globals, _call_hook_inline))
+
+
+def _run_after_middleware(request: Request, response: Response, route: dict, include_globals: bool = True) -> tuple[Request, Response]:
+    """Synchronous after pass, for callers without an event loop. Same
+    contract as ``_after_pass``; hooks run inline."""
+    return _drive_sync(_after_pass(request, response, route, include_globals, _call_hook_inline))
 
 
 def _make_mw_continuation(mw, inner_next):
@@ -2236,11 +2388,7 @@ async def _invoke_handler(request: Request, response: Response, route: dict, par
     # iscoroutinefunction(), so its __call__ is checked too - otherwise such a
     # handler would be sent to a thread and its coroutine never awaited.
     _handler = route["handler"]
-    _is_async = inspect.iscoroutinefunction(_handler) or (
-        not inspect.isfunction(_handler)
-        and not inspect.ismethod(_handler)
-        and inspect.iscoroutinefunction(getattr(_handler, "__call__", None))
-    )
+    _is_async = _is_async_callable(_handler)
 
     # tina4: ADR-0074 - name the route for the debug warning a sync DB call on
     # the event loop raises. Set per request in this task's own context.
@@ -2614,13 +2762,13 @@ async def _stage_global_middleware_pre(ctx: DispatchContext) -> Response | None:
         return None
 
     pre_route = {"middleware": pre, "handler": None}
-    ctx.request, ctx.response, skip = _run_before_middleware(
+    ctx.request, ctx.response, skip = await _run_before_middleware_async(
         ctx.request, ctx.response, pre_route, include_globals=False
     )
     if not skip:
         return None
 
-    _run_after_middleware(ctx.request, ctx.response, pre_route, include_globals=False)
+    await _run_after_middleware_async(ctx.request, ctx.response, pre_route, include_globals=False)
     # A pre-match refusal answers before the response stages run.
     _apply_security_headers(ctx.request, ctx.response)
     return ctx.response
@@ -2688,14 +2836,20 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
     # can read handler metadata such as _noauth.
     ctx.request._handler = route.get("handler")
 
+    # tina4: ADR-0074 - name the route BEFORE the first hook runs, so a sync DB
+    # call a middleware makes on the loop is reported against this request,
+    # not as "a coroutine outside a request" (#338).
+    from tina4_python.database.connection import current_route
+    current_route.set(f"{route.get('method', ctx.request.method)} {route.get('path', ctx.request.path)}")
+
     try:
-        ctx.request, ctx.response, skip = _run_before_middleware(
+        ctx.request, ctx.response, skip = await _run_before_middleware_async(
             ctx.request, ctx.response, {"middleware": [], "handler": route.get("handler")}
         )
         if not skip:
             skip = _check_auth(ctx.request, ctx.response, route)
         if not skip:
-            ctx.request, ctx.response, skip = _run_before_middleware(
+            ctx.request, ctx.response, skip = await _run_before_middleware_async(
                 ctx.request, ctx.response, route, include_globals=False
             )
         if not skip:
@@ -2730,7 +2884,7 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
             "middleware": list(_Mw_pre()) + list(route.get("middleware", [])),
             "handler": route.get("handler"),
         }
-        ctx.request, ctx.response = _run_after_middleware(ctx.request, ctx.response, _after_route)
+        ctx.request, ctx.response = await _run_after_middleware_async(ctx.request, ctx.response, _after_route)
     except Exception as e:
         ctx.response = _handle_route_error(
             e, ctx.request, ctx.response, ctx.request_id, ctx.is_dev
@@ -4446,8 +4600,16 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     # Auto-wire i18n → Frond global t() if locale files exist
     _auto_wire_i18n()
 
-    # Auto-discover routes
-    _auto_discover(root_dir)
+    # Auto-discover routes. Outside debug this pass is strict (ADR-0109,
+    # #336): a module that fails to import stops the boot, exactly like the
+    # insecure-secret refusal above, instead of serving without it - an
+    # import-time guard or the middleware it registers would otherwise be
+    # silently missing while /health answers 200.
+    try:
+        _auto_discover(root_dir, strict=_strict_discover())
+    except DiscoveryError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
     # Configuration-first OIDC: canonical routes appear only when configured,
     # after app discovery so collisions fail loudly rather than overwrite.
     from tina4_python.sso import Sso as _Sso

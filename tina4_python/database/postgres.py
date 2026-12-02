@@ -161,6 +161,12 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
                 # statement is not retried on its own; the caller sees the error.
                 self._on_query_error(e, sql, params)
                 raise
+            if not self._reconnect_retry_enabled():
+                # TINA4_DB_RECONNECT_RETRY=false (ADR-0110): the link is healed
+                # but the statement is not re-run, so an app whose session
+                # state went down with the old connection hears about it.
+                self._on_query_error(e, sql, params)
+                raise
             self._log_reconnect_retry(e, sql)
         cursor = self._conn.cursor(cursor_factory=type(cursor))
         try:
@@ -189,7 +195,9 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
     def _reconnect(self):
         """Replace a dropped connection with a new one, opened from the
         arguments the original :meth:`connect` received. Session state set with
-        ``SET`` after connecting does not carry over; connect ``options`` do.
+        ``SET`` after connecting does not carry over; connect ``options`` do,
+        and so does anything a pool connect hook sets: the hooks run again on
+        the new connection before any statement does (ADR-0110, #337).
         """
         try:
             self._conn.close()
@@ -202,6 +210,7 @@ class PostgreSQLAdapter(SqlCrudMixin, DatabaseAdapter):
             Log.warning("PostgreSQL connection was closed by the server - reconnected.")
         except Exception:
             pass
+        self._replay_connect_hooks()
 
     def _ensure_connection(self):
         """Rebuild a server-dropped connection BEFORE a cursor is opened on it.
