@@ -1274,7 +1274,7 @@ wheels = [
 
 [[package]]
 name = "tina4-python"
-version = "3.13.167"
+version = "3.13.169"
 source = { editable = "." }
 
 [package.optional-dependencies]
