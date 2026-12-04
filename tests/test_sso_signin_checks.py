@@ -14,6 +14,7 @@ auth gate and file Session.
 """
 import base64
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from tina4_python.auth import Auth
 from tina4_python.core.router import Router
+from tina4_python.session import FileSessionHandler, Session
 from tina4_python.sso import Sso, SsoError
 from tina4_python.test_client import TestClient
 
@@ -132,17 +134,17 @@ def provider():
 
 
 @pytest.fixture
-def app(provider, monkeypatch, tmp_path):
+def app(provider, tmp_path):
     """The SSO routes mounted from configuration, plus one secured route."""
+    saved = dict(os.environ)
     for name in ("TINA4_SSO_VERIFY", "TINA4_SSO_POST_LOGOUT_REDIRECT_URI", "TINA4_SSO_CLOCK_SKEW",
                  "TINA4_SSO_SCOPES", "TINA4_SSO_CLAIM_MAP", "TINA4_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("TINA4_SECRET", "k" * 48)
-    monkeypatch.setenv("TINA4_SESSION_PATH", str(tmp_path / "sessions"))
-    monkeypatch.setenv("TINA4_SSO_ISSUER", provider.issuer)
-    monkeypatch.setenv("TINA4_SSO_CLIENT_ID", CLIENT_ID)
-    monkeypatch.setenv("TINA4_SSO_CLIENT_SECRET", "s3cret")
-    monkeypatch.setenv("TINA4_SSO_REDIRECT_URI", "http://127.0.0.1:7145/auth/callback")
+        os.environ.pop(name, None)
+    os.environ.update(
+        TINA4_SECRET="k" * 48, TINA4_SESSION_PATH=str(tmp_path / "sessions"),
+        TINA4_SSO_ISSUER=provider.issuer, TINA4_SSO_CLIENT_ID=CLIENT_ID,
+        TINA4_SSO_CLIENT_SECRET="s3cret", TINA4_SSO_REDIRECT_URI="http://127.0.0.1:7145/auth/callback",
+    )
     Router.clear()
     Sso._mounted = False
 
@@ -154,6 +156,8 @@ def app(provider, monkeypatch, tmp_path):
     yield {"client": TestClient(), "sessions": tmp_path / "sessions"}
     Router.clear()
     Sso._mounted = False
+    os.environ.clear()
+    os.environ.update(saved)
 
 
 def cookie_of(response, old=None):
@@ -224,21 +228,16 @@ def test_an_unusual_state_is_refused_with_400(app, provider, state):
     assert response.json()["code"] == "SSO_CALLBACK_FAILED"
 
 
-def test_a_non_ascii_state_is_refused_by_callback():
+def test_a_non_ascii_state_is_refused_by_callback(tmp_path):
     sso = Sso(issuer="https://id.example", client_id=CLIENT_ID, client_secret="s3cret",
               redirect_uri="https://app.example/auth/callback")
-
-    class Session(dict):
-        def set(self, key, value):
-            self[key] = value
-
-        def delete(self, key):
-            self.pop(key, None)
-
-    session = Session({Sso.PENDING_KEY: {"state": "expected", "nonce": "n", "verifier": "v",
-                                         "created_at": int(time.time())}})
+    session = Session(FileSessionHandler(str(tmp_path)))
+    session.start()
+    pending = {"state": "expected", "nonce": "n", "verifier": "v", "created_at": int(time.time())}
+    session.set(Sso.PENDING_KEY, pending)
     with pytest.raises(SsoError, match="state is invalid"):
         sso.callback(session, {"state": "café", "code": "abc"})
+    assert session.get(Sso.PENDING_KEY) == pending, "a refused state leaves the sign-in in progress"
 
 
 # ── a token and a live SSO session on one request: the token decides ─────────
