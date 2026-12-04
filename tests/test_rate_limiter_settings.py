@@ -36,24 +36,6 @@ from tina4_python.core.router import get, middleware, noauth, post
 from tina4_python.test_client import TestClient
 
 
-@noauth()
-@post("/rl170/login")
-async def _login(request, response):
-    return response({"error": "wrong password"}, 401)
-
-
-@middleware(RateLimiterMiddleware)
-@noauth()
-@post("/rl170/registered")
-async def _registered(request, response):
-    return response({"error": "wrong password"}, 401)
-
-
-@get("/rl170/page")
-async def _page(request, response):
-    return response({"ok": True})
-
-
 class _RouteLimit:
     """A route's own limiter of 5, using the framework's hook name and RateLimiter."""
 
@@ -64,10 +46,33 @@ class _RouteLimit:
         return _RouteLimit.limiter.apply(request, response)
 
 
-@middleware(_RouteLimit)
-@post("/rl170/orders")
-async def _orders(request, response):
-    return response({"ok": True})
+def _register_routes():
+    """Register this file's routes for each test: other suites clear the router
+    between tests, so routes registered once at import can be gone by now."""
+    from tina4_python.core.router import Router
+
+    if Router.match("POST", "/rl170/login")[0] is not None:
+        return
+
+    @noauth()
+    @post("/rl170/login")
+    async def _login(request, response):
+        return response({"error": "wrong password"}, 401)
+
+    @middleware(RateLimiterMiddleware)
+    @noauth()
+    @post("/rl170/registered")
+    async def _registered(request, response):
+        return response({"error": "wrong password"}, 401)
+
+    @get("/rl170/page")
+    async def _page(request, response):
+        return response({"ok": True})
+
+    @middleware(_RouteLimit)
+    @post("/rl170/orders")
+    async def _orders(request, response):
+        return response({"ok": True})
 
 
 def _reset():
@@ -85,6 +90,7 @@ def _clean(monkeypatch):
     import tina4_python.core.server as server
     server._rate_limiter.reset()
     _reset()
+    _register_routes()
     yield
     server._rate_limiter.reset()
     _reset()
