@@ -216,7 +216,11 @@ every request: `TINA4_RATE_LIMIT=100` allows 100 requests per window per client 
   `RateLimiterMiddleware` you attached, and says so once in the log.
 - Any other value that is not a positive whole number stops startup with a message naming the
   setting (`RateLimitConfigError`).
-- Every request counts before route matching, so a 404 counts too. Health and readiness probes
+- Every request counts before route matching and before the auth gate, so a 404 and a failed
+  sign-in count too. To slow down sign-in guessing, rely on this global limiter (`TINA4_RATE_LIMIT`):
+  a `RateLimiterMiddleware` attached to one route runs after the auth gate and never sees a
+  refused token.
+- Health and readiness probes
   (`TINA4_HEALTH_PATH` or `/__health`, `/health`, `/__ready`, `/ready`) are never counted.
 - The client address is `request.ip`, which honours `X-Forwarded-For` only from proxies listed in
   `TINA4_TRUSTED_PROXIES`. Behind a proxy or load balancer, list it there, or every client shares

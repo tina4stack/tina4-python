@@ -15,7 +15,8 @@ limiter is already on by default):
 * A limit or window that is not a positive whole number stops startup with a
   message naming the setting. The policy is read once, at startup.
 * Health and readiness probes are never counted; every other request is,
-  before route matching (a 404 counts).
+  before route matching (a 404 counts) and before the auth gate (a failed
+  sign-in counts). A route's own limiter runs after the gate.
 * Addresses whose window has passed are swept once a window, and a flood of
   other addresses never resets a client's count.
 
@@ -190,6 +191,13 @@ def test_health_and_readiness_probes_are_never_counted(monkeypatch):
 def test_a_request_with_no_route_is_counted(monkeypatch):
     monkeypatch.setenv("TINA4_RATE_LIMIT", "3")
     assert _statuses(5, "/rl170/nowhere", method="get") == {404: 3, 429: 2}
+
+
+def test_the_global_limiter_counts_failed_sign_ins(monkeypatch):
+    monkeypatch.setenv("TINA4_RATE_LIMIT", "5")
+    _RouteLimit.limiter = RateLimiter(1000, 60)  # the route's own limiter is not what counts
+    seen = _statuses(8, "/rl170/orders", headers={"Authorization": "Bearer wrong-token"})
+    assert seen == {401: 5, 429: 3}
 
 
 def test_a_route_limiter_counts_once_per_request_that_passes_auth(monkeypatch):
