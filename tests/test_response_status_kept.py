@@ -13,35 +13,38 @@ argument still wins. ADR-0019 decision 3 states the rule for the helpers.
 Real dispatch through ``core.server.app``. Case names match tina4-php,
 tina4-ruby and tina4-nodejs.
 """
+import pytest
+
 from tina4_python.core.router import get, noauth
 from tina4_python.test_client import TestClient
 
 
-@get("/rsk/call")
-@noauth()
-async def _rsk_call(request, response):
-    response.status(404)
-    return response({"missing": True})
+@pytest.fixture(autouse=True)
+def _routes():
+    """Registered per test: other suites clear the shared route table."""
 
+    @get("/rsk/call")
+    @noauth()
+    async def _rsk_call(request, response):
+        response.status(404)
+        return response({"missing": True})
 
-@get("/rsk/call-explicit")
-@noauth()
-async def _rsk_call_explicit(request, response):
-    response.status(404)
-    return response({"created": True}, 201)
+    @get("/rsk/call-explicit")
+    @noauth()
+    async def _rsk_call_explicit(request, response):
+        response.status(404)
+        return response({"created": True}, 201)
 
+    @get("/rsk/call-default")
+    @noauth()
+    async def _rsk_call_default(request, response):
+        return response({"ok": True})
 
-@get("/rsk/call-default")
-@noauth()
-async def _rsk_call_default(request, response):
-    return response({"ok": True})
-
-
-@get("/rsk/json")
-@noauth()
-async def _rsk_json(request, response):
-    response.status(404)
-    return response.json({"missing": True})
+    @get("/rsk/json")
+    @noauth()
+    async def _rsk_json(request, response):
+        response.status(404)
+        return response.json({"missing": True})
 
 
 def test_a_status_set_before_calling_the_response_is_kept():

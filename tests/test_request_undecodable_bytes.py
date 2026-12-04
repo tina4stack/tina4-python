@@ -14,18 +14,24 @@ ASGI server hands over carries these bytes as they arrived). No test doubles.
 """
 import asyncio
 
+import pytest
+
 from tina4_python.core.router import noauth, post
 from tina4_python.core.server import app
 
 
-@post("/rub/echo")
-@noauth()
-async def _rub_echo(request, response):
-    return response.json({
-        "header": request.headers.get("x-thing"),
-        "query": request.query.get("a"),
-        "body": (request.body or {}).get("a") if isinstance(request.body, dict) else None,
-    })
+@pytest.fixture(autouse=True)
+def _routes():
+    """Registered per test: other suites clear the shared route table."""
+
+    @post("/rub/echo")
+    @noauth()
+    async def _rub_echo(request, response):
+        return response.json({
+            "header": request.headers.get("x-thing"),
+            "query": request.query.get("a"),
+            "body": (request.body or {}).get("a") if isinstance(request.body, dict) else None,
+        })
 
 
 def _send(headers=(), query=b"", body=b""):

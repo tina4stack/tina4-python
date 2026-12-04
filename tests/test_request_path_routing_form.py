@@ -40,24 +40,27 @@ class AreaGuard:
         return request, response
 
 
-@get("/rpf-admin/report")
-@noauth()
-async def _rpf_admin_report(request, response):
-    SERVED.append(request.path)
-    return response.json({"report": "admin"})
+def _register_routes():
+    """Registered per test: other suites clear the shared route table."""
 
+    @get("/rpf-admin/report")
+    @noauth()
+    async def _rpf_admin_report(request, response):
+        SERVED.append(request.path)
+        return response.json({"report": "admin"})
 
-@get("/rpf-open/{name}")
-@noauth()
-async def _rpf_open(request, response):
-    SERVED.append(request.path)
-    return response.json({"name": request.params["name"], "path": request.path, "raw": request.raw_path})
+    @get("/rpf-open/{name}")
+    @noauth()
+    async def _rpf_open(request, response):
+        SERVED.append(request.path)
+        return response.json({"name": request.params["name"], "path": request.path, "raw": request.raw_path})
 
 
 @pytest.fixture
 def guarded():
     SEEN.clear()
     SERVED.clear()
+    _register_routes()
     Middleware.use(AreaGuard)
     try:
         yield TestClient()

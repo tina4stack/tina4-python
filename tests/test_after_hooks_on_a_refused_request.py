@@ -52,17 +52,21 @@ class RoutePair:
         return request, response
 
 
-@get("/ahr/guarded")
-@secured()
-@middleware(RoutePair)
-async def _ahr_guarded(request, response):
-    TRACE.append("handler")
-    return response.json({"ok": True})
+def _register_routes():
+    """Registered per test: other suites clear the shared route table."""
+
+    @get("/ahr/guarded")
+    @secured()
+    @middleware(RoutePair)
+    async def _ahr_guarded(request, response):
+        TRACE.append("handler")
+        return response.json({"ok": True})
 
 
 @pytest.fixture
 def client():
     TRACE.clear()
+    _register_routes()
     Middleware.use(AppWidePair)
     try:
         yield TestClient()
