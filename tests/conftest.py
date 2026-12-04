@@ -445,6 +445,55 @@ needs_symlinks = pytest.mark.skipif(
 )
 
 
+def _odbc_driver_missing_reason(environ=None):
+    """Why the live ODBC cases cannot run on this host, or None when they can.
+
+    TINA4_TEST_ODBC_DSN names its driver (``DRIVER={PostgreSQL Unicode(x64)}``).
+    The driver is a HOST install, not a lab service: the Windows maintainer box
+    has only the SQL Server drivers, so every ODBC case failed there with
+    IM002 "Data source name not found". On such a host the cases skip with
+    ``[needs:odbc-driver]``. Never under CI: CI installs the driver, so a missing
+    one there is a broken job and must fail, not skip.
+    """
+    environ = os.environ if environ is None else environ
+    dsn = (environ.get("TINA4_TEST_ODBC_DSN") or "").strip()
+    if not dsn or _truthy(environ.get("CI")) or _truthy(environ.get("GITHUB_ACTIONS")):
+        return None
+    match = _re.search(r"DRIVER\s*=\s*\{([^}]*)\}", dsn, _re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        import pyodbc
+    except ImportError:
+        return None  # the ODBC tests report a missing pyodbc themselves
+    installed = pyodbc.drivers()
+    if match.group(1) in installed:
+        return None
+    return (f"[needs:odbc-driver] TINA4_TEST_ODBC_DSN names the ODBC driver {{{match.group(1)}}}, "
+            f"which is not installed on this host (installed: {', '.join(installed) or 'none'})")
+
+
+_ODBC_LIVE_MODULES = {"test_odbcprovider_contract.py"}
+
+
+def _runs_live_odbc(item) -> bool:
+    """A live ODBC case: the ODBC provider contract, or an engine-matrix case
+    whose parameter id names the odbc engine (``odbc``, ``odbc-builtin``, ...)."""
+    if item.path.name in _ODBC_LIVE_MODULES:
+        return True
+    callspec = getattr(item, "callspec", None)
+    return bool(callspec) and "odbc" in _re.split(r"[-\[\]]", callspec.id)
+
+
+def pytest_collection_modifyitems(config, items):
+    reason = _odbc_driver_missing_reason()
+    if reason:
+        skip = pytest.mark.skip(reason=reason)
+        for item in items:
+            if _runs_live_odbc(item):
+                item.add_marker(skip)
+
+
 def anchor_pytest_project(project) -> None:
     """Give a throwaway project its OWN pytest config before a nested pytest run.
 
