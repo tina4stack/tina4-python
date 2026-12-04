@@ -11,6 +11,7 @@ The same cases exist in the other three frameworks. Through the real dispatch
 (HSTS) and a real Request (same-origin); no mocks.
 """
 import asyncio
+import os
 
 import pytest
 
@@ -22,10 +23,39 @@ from tina4_python.core.router import Router, get as route_get
 HSTS = "31536000"
 
 
+class _Env:
+    """Real environment variables, set for one test and put back after it."""
+
+    def __init__(self):
+        self._saved = {}
+
+    def set(self, name, value):
+        self._saved.setdefault(name, os.environ.get(name))
+        os.environ[name] = value
+
+    def unset(self, name):
+        self._saved.setdefault(name, os.environ.get(name))
+        os.environ.pop(name, None)
+
+    def restore(self):
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+@pytest.fixture
+def env():
+    variables = _Env()
+    yield variables
+    variables.restore()
+
+
 @pytest.fixture(autouse=True)
-def _app(monkeypatch):
+def _app(env):
     for name in ("TINA4_TRUSTED_PROXIES", "TINA4_HSTS", "TINA4_CORS_ORIGINS"):
-        monkeypatch.delenv(name, raising=False)
+        env.unset(name)
     Router.clear()
     Middleware.reset()
 
@@ -54,14 +84,14 @@ def _hsts(peer: str):
     return next((v for k, v in response._headers if k.lower() == "strict-transport-security"), None)
 
 
-def test_forwarded_proto_from_an_unlisted_peer_does_not_turn_on_hsts(monkeypatch):
-    monkeypatch.setenv("TINA4_HSTS", HSTS)
+def test_forwarded_proto_from_an_unlisted_peer_does_not_turn_on_hsts(env):
+    env.set("TINA4_HSTS", HSTS)
     assert _hsts("203.0.113.9") is None
 
 
-def test_forwarded_proto_from_a_listed_proxy_turns_on_hsts(monkeypatch):
-    monkeypatch.setenv("TINA4_HSTS", HSTS)
-    monkeypatch.setenv("TINA4_TRUSTED_PROXIES", "127.0.0.1")
+def test_forwarded_proto_from_a_listed_proxy_turns_on_hsts(env):
+    env.set("TINA4_HSTS", HSTS)
+    env.set("TINA4_TRUSTED_PROXIES", "127.0.0.1")
     assert _hsts("127.0.0.1") == f"max-age={HSTS}; includeSubDomains"
 
 
@@ -69,6 +99,6 @@ def test_forwarded_proto_from_an_unlisted_peer_does_not_make_an_https_origin_sam
     assert CorsMiddleware().is_same_origin(_request("203.0.113.9")) is False
 
 
-def test_forwarded_proto_from_a_listed_proxy_decides_the_same_origin_scheme(monkeypatch):
-    monkeypatch.setenv("TINA4_TRUSTED_PROXIES", "127.0.0.1")
+def test_forwarded_proto_from_a_listed_proxy_decides_the_same_origin_scheme(env):
+    env.set("TINA4_TRUSTED_PROXIES", "127.0.0.1")
     assert CorsMiddleware().is_same_origin(_request("127.0.0.1")) is True

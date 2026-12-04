@@ -18,19 +18,20 @@ The same cases, with the same names, exist in all four frameworks:
 * ending a session sends a cookie that tells the browser to drop it;
 * every response for a stored session sends the cookie again, so the browser's
   copy slides with the stored deadline;
-* a session id the client chose is never adopted when the store fails to answer
-  the read;
+* when the store fails to answer the read, the cookie's id is kept (not
+  rotated) but nothing is written under it and no cookie of any kind is sent
+  for that request;
 * the file store is swept whichever of its two names selected it;
 * two requests of one session that save at the same instant in one process
   keep both changes, and the record is never left unreadable.
 
 No mocks: requests go through TestClient (the real front controller) and the
-stores are real files. The one handler written here is a FileSessionHandler
-whose read can be made to fail, through the documented Session(handler=...)
-extension point.
+stores are real files. A failing read is a real one: a directory where the
+record's file should be.
 """
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -75,14 +76,43 @@ def _register_routes():
         return response({"ok": True})
 
 
+class _Env:
+    """Real environment variables, set for one test and put back after it."""
+
+    def __init__(self):
+        self._saved = {}
+
+    def set(self, name, value):
+        self._saved.setdefault(name, os.environ.get(name))
+        os.environ[name] = value
+
+    def unset(self, name):
+        self._saved.setdefault(name, os.environ.get(name))
+        os.environ.pop(name, None)
+
+    def restore(self):
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+@pytest.fixture
+def env():
+    variables = _Env()
+    yield variables
+    variables.restore()
+
+
 @pytest.fixture(autouse=True)
-def _session_env(tmp_path, monkeypatch):
+def _session_env(tmp_path, env):
     _register_routes()
-    monkeypatch.setenv("TINA4_SESSION_PATH", str(tmp_path / "sessions"))
+    env.set("TINA4_SESSION_PATH", str(tmp_path / "sessions"))
     for name in ("TINA4_TRUSTED_PROXIES", "TINA4_SESSION_SECURE", "TINA4_SESSION_SAMESITE",
                  "TINA4_SESSION_TTL", "TINA4_SESSION_BACKEND", "TINA4_SESSION_NAME",
                  "TINA4_SESSION_STRICT"):
-        monkeypatch.delenv(name, raising=False)
+        env.unset(name)
     return tmp_path / "sessions"
 
 
@@ -129,16 +159,16 @@ def test_forwarded_proto_from_an_unlisted_peer_does_not_take_secure_off_a_real_h
     assert "Secure" in _attrs(cookie), cookie
 
 
-def test_forwarded_proto_from_a_listed_proxy_makes_the_cookie_secure(monkeypatch):
-    monkeypatch.setenv("TINA4_TRUSTED_PROXIES", "127.0.0.1")
+def test_forwarded_proto_from_a_listed_proxy_makes_the_cookie_secure(env):
+    env.set("TINA4_TRUSTED_PROXIES", "127.0.0.1")
     cookie = _session_cookie(_send("/session-handling/touch", peer="127.0.0.1",
                                    headers={"X-Forwarded-Proto": "https"}))
     assert cookie is not None
     assert "Secure" in _attrs(cookie), cookie
 
 
-def test_session_secure_setting_forces_secure_behind_an_unlisted_proxy(monkeypatch):
-    monkeypatch.setenv("TINA4_SESSION_SECURE", "true")
+def test_session_secure_setting_forces_secure_behind_an_unlisted_proxy(env):
+    env.set("TINA4_SESSION_SECURE", "true")
     cookie = _session_cookie(_send("/session-handling/touch", peer="127.0.0.1",
                                    headers={"X-Forwarded-Proto": "https"}))
     assert cookie is not None
@@ -147,8 +177,8 @@ def test_session_secure_setting_forces_secure_behind_an_unlisted_proxy(monkeypat
 
 # ── TINA4_SESSION_TTL values ─────────────────────────────────────────────────
 
-def test_ttl_zero_keeps_the_record_and_sends_a_cookie_the_browser_keeps(monkeypatch, _session_env):
-    monkeypatch.setenv("TINA4_SESSION_TTL", "0")
+def test_ttl_zero_keeps_the_record_and_sends_a_cookie_the_browser_keeps(env, _session_env):
+    env.set("TINA4_SESSION_TTL", "0")
     first = _send("/session-handling/touch")
     cookie = _session_cookie(first)
     assert cookie is not None
@@ -160,8 +190,8 @@ def test_ttl_zero_keeps_the_record_and_sends_a_cookie_the_browser_keeps(monkeypa
 
 
 @pytest.mark.parametrize("value", ["-1", "abc", "1e3", "12.5", " "])
-def test_ttl_that_is_not_a_whole_number_uses_the_default(monkeypatch, value):
-    monkeypatch.setenv("TINA4_SESSION_TTL", value)
+def test_ttl_that_is_not_a_whole_number_uses_the_default(env, value):
+    env.set("TINA4_SESSION_TTL", value)
     first = _send("/session-handling/touch")
     assert first.json() == {"seen": 1}
     cookie = _session_cookie(first)
@@ -205,53 +235,41 @@ def test_every_response_for_a_stored_session_sends_the_cookie_again():
 
 # ── A store whose read fails ─────────────────────────────────────────────────
 
-class _ReadFailsStore(FileSessionHandler):
-    failing = False
-
-    def read(self, session_id):
-        if _ReadFailsStore.failing:
-            raise OSError("store did not answer")
-        return super().read(session_id)
-
+# A real failing read: a directory where the record's file should be. Taking
+# it away again is the store answering.
 
 def test_a_failed_read_keeps_the_cookie_id_and_writes_nothing_under_it(_session_env):
     chosen = "ClientChosenSessionId0001"
-    _ReadFailsStore.failing = True
-    try:
-        session = Session(handler=_ReadFailsStore(str(_session_env)))
-        assert session.start(chosen) == chosen      # not rotated (ADR-0021 s6)
-        assert session.is_unconfirmed()
-        session.set("user", "alice")
-        _ReadFailsStore.failing = False             # the store answers again
-        assert session.save() is False              # ...and still nothing is written
-        assert not session.is_stored()              # so no cookie goes out
-    finally:
-        _ReadFailsStore.failing = False
-
+    _session_env.mkdir(parents=True, exist_ok=True)
+    recover = _block(_session_env, chosen)
+    session = Session(handler=FileSessionHandler(str(_session_env)))
+    assert session.start(chosen) == chosen          # not rotated (ADR-0021 s6)
+    assert session.is_unconfirmed()
+    session.set("user", "alice")
+    recover()                                       # the store answers again
+    assert session.save() is False                  # ...and still nothing is written
+    assert not session.is_stored()                  # so no cookie goes out
     assert not _record(_session_env, chosen).exists()
-    later = Session(handler=_ReadFailsStore(str(_session_env)))
+    later = Session(handler=FileSessionHandler(str(_session_env)))
     assert later.start(chosen) != chosen            # the store never issued it
 
 
 def test_a_failed_read_leaves_the_users_real_session_untouched(_session_env):
-    real = Session(handler=_ReadFailsStore(str(_session_env)))
+    real = Session(handler=FileSessionHandler(str(_session_env)))
     sid = real.start()
     real.set("user", "alice")
     real.save()
 
-    _ReadFailsStore.failing = True
-    try:
-        blip = Session(handler=_ReadFailsStore(str(_session_env)))
-        assert blip.start(sid) == sid
-        blip.set("theme", "dark")
-        _ReadFailsStore.failing = False
-        assert blip.save() is False
-        # The browser's cookie is unchanged: no Set-Cookie for this session.
-        assert not blip.is_stored() and blip.is_unconfirmed()
-    finally:
-        _ReadFailsStore.failing = False
+    recover = _block(_session_env, sid)
+    blip = Session(handler=FileSessionHandler(str(_session_env)))
+    assert blip.start(sid) == sid
+    blip.set("theme", "dark")
+    recover()
+    assert blip.save() is False
+    # The browser's cookie is unchanged: no Set-Cookie for this session.
+    assert not blip.is_stored() and blip.is_unconfirmed()
 
-    after = Session(handler=_ReadFailsStore(str(_session_env)))
+    after = Session(handler=FileSessionHandler(str(_session_env)))
     assert after.start(sid) == sid
     assert after.all() == {"user": "alice"}
 
@@ -349,9 +367,9 @@ def test_a_logout_during_a_failed_read_sends_no_cookie(_session_env):
 # ── The file store's two names ───────────────────────────────────────────────
 
 @pytest.mark.parametrize("name", ["file", "filesystem"])
-def test_expired_file_records_are_swept_whichever_name_selected_the_store(monkeypatch, _session_env, name):
-    monkeypatch.setenv("TINA4_SESSION_BACKEND", name)
-    monkeypatch.setenv("TINA4_SESSION_TTL", "1")
+def test_expired_file_records_are_swept_whichever_name_selected_the_store(env, _session_env, name):
+    env.set("TINA4_SESSION_BACKEND", name)
+    env.set("TINA4_SESSION_TTL", "1")
     for n in range(5):
         session = Session()
         session.start()
