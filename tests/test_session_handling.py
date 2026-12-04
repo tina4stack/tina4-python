@@ -11,10 +11,8 @@ The same cases, with the same names, exist in all four frameworks:
 * the cookie's Secure flag follows X-Forwarded-Proto only when the header comes
   from a proxy listed in TINA4_TRUSTED_PROXIES; TINA4_SESSION_SECURE=true forces
   it on for a TLS proxy that is not listed;
-* TINA4_SESSION_TTL=0 means never expires on both sides: the record keeps no
-  deadline and the cookie carries no Max-Age, so the browser keeps it until it
-  closes; a value that is not a whole number of zero or more is replaced by the
-  default 3600;
+* a TINA4_SESSION_TTL that is not a whole number above zero (0 included) is
+  replaced by the default 3600, for the stored deadline and the cookie alike;
 * ending a session sends a cookie that tells the browser to drop it;
 * every response for a stored session sends the cookie again, so the browser's
   copy slides with the stored deadline;
@@ -138,26 +136,16 @@ def test_session_secure_setting_forces_secure_behind_an_unlisted_proxy(monkeypat
 
 # ── TINA4_SESSION_TTL values ─────────────────────────────────────────────────
 
-def test_ttl_zero_keeps_the_record_and_sends_a_cookie_the_browser_keeps(monkeypatch, _session_env):
-    monkeypatch.setenv("TINA4_SESSION_TTL", "0")
-    first = _send("/session-handling/touch")
-    cookie = _session_cookie(first)
-    assert cookie is not None
-    assert not any(a.lower().startswith(("max-age", "expires")) for a in _attrs(cookie)), cookie
-    stored = [json.loads(f.read_text()) for f in _session_env.glob("*.json")]
-    assert [record["_expires"] for record in stored] == [0]
-    again = _send("/session-handling/read", headers={"Cookie": _pair(cookie)})
-    assert again.json() == {"seen": 1}
-
-
-@pytest.mark.parametrize("value", ["-1", "abc", "1e3", "12.5", " "])
-def test_ttl_that_is_not_a_whole_number_uses_the_default(monkeypatch, value):
+@pytest.mark.parametrize("value", ["0", "-1", "abc", "1e3", "12.5", " "])
+def test_ttl_that_is_not_a_whole_number_above_zero_uses_the_default(monkeypatch, value, _session_env):
     monkeypatch.setenv("TINA4_SESSION_TTL", value)
     first = _send("/session-handling/touch")
     assert first.json() == {"seen": 1}
     cookie = _session_cookie(first)
     assert cookie is not None
     assert "Max-Age=3600" in _attrs(cookie), cookie
+    stored = [json.loads(f.read_text())["_expires"] for f in _session_env.glob("*.json")]
+    assert len(stored) == 1 and 3590 < stored[0] - time.time() <= 3600, stored
     again = _send("/session-handling/read", headers={"Cookie": _pair(cookie)})
     assert again.json() == {"seen": 1}
 

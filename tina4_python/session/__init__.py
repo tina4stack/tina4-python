@@ -99,24 +99,23 @@ def session_ttl() -> int:
     never disagree about it:
 
     * unset or blank: 3600;
-    * a whole number of zero or more: that many seconds. ``0`` means the session
-      never expires: the record keeps no deadline and the cookie carries no
-      Max-Age, so the browser keeps it until it closes;
-    * anything else (``-1``, ``abc``, ``1e3``, ``12.5``): 3600, with one warning
-      naming the setting. A negative lifetime would hand the browser a cookie it
-      deletes at once, and text used to break every request.
+    * a whole number above zero: that many seconds;
+    * anything else (``0``, ``-1``, ``abc``, ``1e3``, ``12.5``): 3600, with one
+      warning naming the setting. ``0`` used to keep the record for ever while
+      the cookie went out with ``Max-Age=0`` (deleted at once); a negative
+      lifetime did the same, and text broke every request.
     """
     raw = os.environ.get("TINA4_SESSION_TTL")
     if raw is None or raw.strip() == "":
         return DEFAULT_SESSION_TTL
     value = raw.strip()
-    if value.isascii() and value.isdigit():
+    if value.isascii() and value.isdigit() and int(value) > 0:
         return int(value)
     if raw not in _ttl_warned:
         _ttl_warned.add(raw)
         from tina4_python.debug import Log
         Log.warning(
-            f"TINA4_SESSION_TTL={raw!r} is not a whole number of seconds (0 or more); "
+            f"TINA4_SESSION_TTL={raw!r} is not a whole number of seconds above 0; "
             f"using {DEFAULT_SESSION_TTL}"
         )
     return DEFAULT_SESSION_TTL
@@ -736,8 +735,7 @@ class Session:
         change. The re-write is the same re-read, MERGED record the
         concurrent-save contract computes, so sliding never clobbers a
         concurrent change and never re-creates an ended record. A request with
-        no stored session has no deadline to move and writes nothing;
-        ``TINA4_SESSION_TTL=0`` still means never-expires (ADR-0027). PHP is the
+        no stored session has no deadline to move and writes nothing. PHP is the
         reference for this behaviour; Python, Ruby and Node adopt it.
 
         Returns True on a successful persist (or when there is nothing to
@@ -905,10 +903,7 @@ class Session:
             TINA4_SESSION_SECURE    Secure flag (default: false). Forces
                                     Secure on regardless of request scheme.
             TINA4_SESSION_SAMESITE  SameSite attribute (default: Lax)
-            TINA4_SESSION_TTL       Max-Age (default: 3600). 0 sends no
-                                    Max-Age: the browser keeps the cookie
-                                    until it closes, and the record never
-                                    expires.
+            TINA4_SESSION_TTL       Max-Age (default: 3600; see session_ttl())
 
         The Secure attribute is set when ANY of the following holds:
 
@@ -926,7 +921,7 @@ class Session:
         session. Pass ``request`` so the scheme can be detected; omit it and
         only the env/SameSite signals apply.
         """
-        return self._cookie(self._session_id, self._ttl if self._ttl > 0 else None, cookie_name, request)
+        return self._cookie(self._session_id, self._ttl, cookie_name, request)
 
     def clear_cookie_header(self, cookie_name: str = None, request=None) -> str:
         """A Set-Cookie header value that tells the browser to drop the session
@@ -935,7 +930,7 @@ class Session:
         session it brought, so the browser stops presenting the dead id."""
         return self._cookie("", 0, cookie_name, request)
 
-    def _cookie(self, value: str, max_age, cookie_name: str = None, request=None) -> str:
+    def _cookie(self, value: str, max_age: int, cookie_name: str = None, request=None) -> str:
         if cookie_name is None:
             cookie_name = session_cookie_name()
         samesite = os.environ.get("TINA4_SESSION_SAMESITE", "Lax")
@@ -955,8 +950,7 @@ class Session:
         if secure:
             parts.append("Secure")
         parts.append(f"SameSite={samesite}")
-        if max_age is not None:
-            parts.append(f"Max-Age={max_age}")
+        parts.append(f"Max-Age={max_age}")
         return "; ".join(parts)
 
     def gc(self):
