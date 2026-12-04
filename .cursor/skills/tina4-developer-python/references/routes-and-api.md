@@ -223,8 +223,7 @@ every request: `TINA4_RATE_LIMIT=100` allows 100 requests per window per client 
   one limit.
 - Addresses whose window has passed are swept once a window.
 - The `RateLimiter` class lives in `tina4_python/core/rate_limiter.py`; a `RateLimiterMiddleware`
-  attached to a route gives that route its own count; it runs ahead of the auth gate, so
-  requests with a wrong token are counted too.
+  attached to a route gives that route its own count.
 - Known limitation until Feature 35 (ADR-0049): counts are kept per process, so each
   `uvicorn --workers` process counts on its own.
 
