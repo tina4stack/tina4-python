@@ -1727,11 +1727,14 @@ def _init_session(request: Request) -> None:
 
 
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
-    """Check rate limit. Returns an error Response if blocked, else None."""
-    rate_enabled = os.environ.get("TINA4_RATE_LIMIT", "")
-    if not rate_enabled:
-        return None
+    """Check rate limit. Returns an error Response if blocked, else None.
+
+    Runs when TINA4_RATE_LIMIT is set (to anything but ``off``, ``false`` or
+    ``0``); TINA4_RATE_WINDOW sets the window. See core/rate_limiter.py.
+    """
     _rate_limiter.configure_from_env()
+    if not _rate_limiter.enabled:
+        return None
     allowed, info = _rate_limiter.check(request.ip)
     _rate_limiter.apply_headers(response, info)
     if not allowed:
@@ -2158,8 +2161,14 @@ def _drive_sync(coro):
     )
 
 
+#: Route-middleware hooks that run AHEAD of the auth gate, so a limiter attached
+#: to one route also counts the requests the gate refuses. Without this a
+#: per-route limiter on a protected route never saw a wrong token.
+PRE_AUTH_HOOKS = ("before_rate_limit",)
+
+
 async def _before_pass(request: Request, response: Response, route: dict,
-                       include_globals: bool, call) -> tuple[Request, Response, bool]:
+                       include_globals: bool, call, hooks=None) -> tuple[Request, Response, bool]:
     """Run class-based before_* middleware methods. Returns (request, response, skip_handler).
 
     Function-style ``async def mw(req, resp, next_handler)`` middleware is
@@ -2187,14 +2196,22 @@ async def _before_pass(request: Request, response: Response, route: dict,
 
     ``call`` decides WHERE each hook runs (#338): ``_call_hook_off_loop`` for
     the dispatcher, ``_call_hook_inline`` for the synchronous entry point.
+
+    ``hooks`` narrows the pass: ``("only", names)`` runs just those hooks,
+    ``("skip", names)`` runs every hook but those. The dispatcher uses it to
+    run ``PRE_AUTH_HOOKS`` before the auth gate and the rest after it.
     """
     from tina4_python.core.middleware import Middleware
     skip = False
     for _mw_cls in _effective_middleware(route, include_globals):
         if _is_function_middleware(_mw_cls):
             continue  # Handled by the continuation wrapper instead
+        if hooks is not None and hooks[0] == "only" and not any(hasattr(_mw_cls, n) for n in hooks[1]):
+            continue  # nothing to run here - do not build the instance for it
         _mw_inst = _mw_cls() if isinstance(_mw_cls, type) else _mw_cls
         for _attr_name in _middleware_method_names(_mw_inst, "before_"):
+            if hooks is not None and (_attr_name in hooks[1]) != (hooks[0] == "only"):
+                continue
             _mw_method = getattr(_mw_inst, _attr_name)
             try:
                 _mw_result = await call(_mw_method, request, response)
@@ -2259,9 +2276,9 @@ async def _after_pass(request: Request, response: Response, route: dict,
 
 
 async def _run_before_middleware_async(request: Request, response: Response, route: dict,
-                                       include_globals: bool = True) -> tuple[Request, Response, bool]:
+                                       include_globals: bool = True, hooks=None) -> tuple[Request, Response, bool]:
     """The dispatcher's before pass: blocking hooks run off the loop (#338)."""
-    return await _before_pass(request, response, route, include_globals, _call_hook_off_loop)
+    return await _before_pass(request, response, route, include_globals, _call_hook_off_loop, hooks)
 
 
 async def _run_after_middleware_async(request: Request, response: Response, route: dict,
@@ -2907,10 +2924,15 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
             ctx.request, ctx.response, {"middleware": [], "handler": route.get("handler")}
         )
         if not skip:
+            # The route's own rate limiter counts BEFORE the gate (PRE_AUTH_HOOKS).
+            ctx.request, ctx.response, skip = await _run_before_middleware_async(
+                ctx.request, ctx.response, route, include_globals=False, hooks=("only", PRE_AUTH_HOOKS)
+            )
+        if not skip:
             skip = _check_auth(ctx.request, ctx.response, route)
         if not skip:
             ctx.request, ctx.response, skip = await _run_before_middleware_async(
-                ctx.request, ctx.response, route, include_globals=False
+                ctx.request, ctx.response, route, include_globals=False, hooks=("skip", PRE_AUTH_HOOKS)
             )
         if not skip:
             ctx.response = await _invoke_handler_with_middleware(

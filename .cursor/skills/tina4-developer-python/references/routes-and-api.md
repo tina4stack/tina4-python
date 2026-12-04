@@ -208,9 +208,22 @@ credentials and warns). The other keys are `TINA4_CORS_METHODS`, `TINA4_CORS_HEA
 
 ## Rate Limiting
 
-Built-in. No configuration needed for sensible defaults. Override in `.env` if needed. The
-`RateLimiter` class lives in `tina4_python/core/rate_limiter.py`; a `RateLimiterMiddleware` is
-available for route-level limiting.
+Built-in, and off until you set `TINA4_RATE_LIMIT`. Setting it alone switches the limiter on for
+every request: `TINA4_RATE_LIMIT=100` allows 100 requests per window per client address, and
+`TINA4_RATE_WINDOW` sets the window in seconds (default 60). `TINA4_RATE_LIMIT=off` (or `false`,
+or `0`) switches limiting off, including any `RateLimiterMiddleware` you attached, and says so
+once in the log. Any other value that is not a positive whole number is logged once and the
+default (100 requests, 60 seconds) is used, so a typing mistake never locks everyone out.
+
+- The client address is `request.ip`, which honours `X-Forwarded-For` only from proxies listed in
+  `TINA4_TRUSTED_PROXIES`. Behind a proxy or load balancer, list it there, or every client shares
+  one limit.
+- Counts are kept per process. Under `uvicorn --workers N` each worker counts on its own, so the
+  effective limit is the limit times the number of workers.
+- The `RateLimiter` class lives in `tina4_python/core/rate_limiter.py`. A `RateLimiterMiddleware`
+  attached to a route gives that route its own count; it runs ahead of the auth gate, so requests
+  with a wrong token are counted too.
+- At most 10,000 client addresses are tracked; addresses whose window has passed are dropped.
 
 **Hooks:**
 - `before_rate_limit(request, response)` — called before the rate-limit check; returns modified

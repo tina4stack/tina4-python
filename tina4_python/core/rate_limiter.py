@@ -8,21 +8,87 @@
 """
 In-memory sliding window rate limiter.
 
-Thread-safe. Automatically cleans up expired entries.
-Reads configuration from environment variables:
-    TINA4_RATE_LIMIT  — max requests per window (default: 100)
+Thread-safe. Bounded: at most ``RateLimiter.MAX_TRACKED`` client addresses are
+held, and addresses whose window has passed are dropped.
+
+Reads its numbers from the environment:
+    TINA4_RATE_LIMIT  — max requests per window (default: 100). Setting it
+                        switches the server's limiter on; ``off``, ``false`` or
+                        ``0`` switches every limiter that reads it off.
     TINA4_RATE_WINDOW — window duration in seconds (default: 60)
+
+Any other value that is not a positive whole number is logged once and the
+default is used instead: a typing mistake never refuses every request and never
+switches limiting off. The client address is ``request.ip``, which honours
+forwarding headers only from ``TINA4_TRUSTED_PROXIES`` - list your proxy there,
+or every client behind it shares one limit. Counts are per process: under
+``uvicorn --workers N`` each worker counts on its own, so the effective limit is
+the limit times the number of workers.
 """
 import os
 import time
 import threading
 
+DEFAULT_LIMIT = 100
+DEFAULT_WINDOW = 60
+OFF_VALUES = ("off", "false", "0")
+#: Whether the server's limiter runs when TINA4_RATE_LIMIT is not set at all.
+ON_BY_DEFAULT = False
+
+#: (setting, value) pairs already logged, so each is logged once per process.
+_WARNED: set = set()
+
+
+def _log_once(key: tuple, message: str) -> None:
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    try:
+        from tina4_python.debug import Log
+        Log.warning(message)
+    except Exception:  # pragma: no cover - logging must never break a request
+        import logging
+        logging.getLogger("tina4").warning(message)
+
+
+def _positive_int(name: str, raw: str, default: int) -> int:
+    value = raw.strip()
+    if value == "":
+        return default
+    if value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    _log_once((name, raw), f"{name}={raw!r} is not a positive whole number; using the default of {default}.")
+    return default
+
+
+def read_settings() -> tuple[str, int, int]:
+    """(switch, limit, window) from TINA4_RATE_LIMIT and TINA4_RATE_WINDOW.
+
+    ``switch`` is ``"on"`` (set to anything but an off value), ``"off"`` (set to
+    ``off``, ``false`` or ``0``) or ``"unset"`` (absent or empty).
+    """
+    raw_limit = os.environ.get("TINA4_RATE_LIMIT", "")
+    raw_window = os.environ.get("TINA4_RATE_WINDOW", "")
+    value = raw_limit.strip()
+    if value == "":
+        switch, limit = "unset", DEFAULT_LIMIT
+    elif value.lower() in OFF_VALUES:
+        _log_once(("TINA4_RATE_LIMIT", "off"), f"TINA4_RATE_LIMIT={raw_limit}: rate limiting disabled.")
+        switch, limit = "off", DEFAULT_LIMIT
+    else:
+        switch, limit = "on", _positive_int("TINA4_RATE_LIMIT", raw_limit, DEFAULT_LIMIT)
+    return switch, limit, _positive_int("TINA4_RATE_WINDOW", raw_window, DEFAULT_WINDOW)
+
 
 class RateLimiter:
     """Sliding window rate limiter — per-IP, in-memory.
 
-    Thread-safe. Automatically cleans up expired entries.
+    Thread-safe and bounded: holds at most ``MAX_TRACKED`` addresses, sweeps
+    addresses whose window has passed, and when full drops the address seen
+    longest ago.
     """
+
+    MAX_TRACKED = 10_000
 
     _shared_instance = None
     _shared_lock = threading.Lock()
@@ -37,10 +103,18 @@ class RateLimiter:
     @staticmethod
     def before_rate_limit(request, response):
         """Class-based middleware entry point — enforces the shared rate limit."""
-        return RateLimiter._shared().apply(request, response)
+        limiter = RateLimiter._shared()
+        limiter.configure_from_env()
+        if limiter.switched_off:
+            return request, response
+        return limiter.apply(request, response)
 
-    def __init__(self):
+    def __init__(self, limit: int | None = None, window: int | None = None):
+        """Numbers given here are used as they are; the ones left out come from the environment."""
         self._env_snapshot: tuple = ()
+        self._fixed = (limit, window)
+        self.enabled = ON_BY_DEFAULT
+        self.switched_off = False
         self.configure_from_env()
         self._requests: dict[str, list[float]] = {}
         self._lock = threading.Lock()
@@ -51,25 +125,24 @@ class RateLimiter:
 
         The shared limiter is built when the module is imported, but ``.env``
         is loaded AFTER that. Snapshotting at construction meant an app that
-        set TINA4_RATE_LIMIT in ``.env`` opened the dispatch gate (which reads
-        the variable per request) while the limiter kept the 100/60 defaults -
-        the documented setting silently did nothing. Cheap: two env reads and
-        a tuple compare, and it only assigns when something actually changed.
+        set TINA4_RATE_LIMIT in ``.env`` kept the 100/60 defaults - the
+        documented setting silently did nothing. Cheap: two env reads and a
+        tuple compare, and it only assigns when something actually changed.
         """
         raw = (
-            os.environ.get("TINA4_RATE_LIMIT", "100"),
-            os.environ.get("TINA4_RATE_WINDOW", "60"),
+            os.environ.get("TINA4_RATE_LIMIT", ""),
+            os.environ.get("TINA4_RATE_WINDOW", ""),
         )
         if raw == self._env_snapshot:
             return
-        try:
-            self.limit = int(raw[0])
-        except ValueError:
-            self.limit = 100
-        try:
-            self.window = int(raw[1])
-        except ValueError:
-            self.window = 60
+        switch, limit, window = read_settings()
+        # ``enabled``: the server's own limiter runs. ``switched_off``: the
+        # operator turned limiting off, so a registered limiter stands down too.
+        self.enabled = switch == "on" or (switch == "unset" and ON_BY_DEFAULT)
+        self.switched_off = switch == "off"
+        fixed_limit, fixed_window = getattr(self, "_fixed", (None, None))
+        self.limit = fixed_limit if fixed_limit is not None else limit
+        self.window = fixed_window if fixed_window is not None else window
         self._env_snapshot = raw
 
     def check(self, ip: str) -> tuple[bool, dict]:
@@ -80,19 +153,21 @@ class RateLimiter:
         now = time.monotonic()
 
         with self._lock:
-            # Periodic cleanup every 60 seconds
-            if now - self._last_cleanup > 60:
+            # Sweep addresses whose window has passed - at least once a window,
+            # and never less often than once a minute.
+            if now - self._last_cleanup > min(self.window, 60):
                 self._cleanup(now)
                 self._last_cleanup = now
 
-            if ip not in self._requests:
-                self._requests[ip] = []
-
-            # Remove expired timestamps
+            # Re-inserted on every request, so the dict stays in last-seen order
+            # and the address seen longest ago is first when the table is full.
             cutoff = now - self.window
-            timestamps = self._requests[ip]
-            self._requests[ip] = [t for t in timestamps if t > cutoff]
-            timestamps = self._requests[ip]
+            timestamps = [t for t in self._requests.pop(ip, ()) if t > cutoff]
+            if len(self._requests) >= self.MAX_TRACKED:
+                self._cleanup(now)
+                while len(self._requests) >= self.MAX_TRACKED:
+                    del self._requests[next(iter(self._requests))]
+            self._requests[ip] = timestamps
 
             remaining = max(0, self.limit - len(timestamps))
             reset = int(self.window - (now - timestamps[0])) if timestamps else self.window
@@ -116,7 +191,7 @@ class RateLimiter:
     def _cleanup(self, now: float):
         """Remove IPs with no recent requests."""
         cutoff = now - self.window
-        expired = [ip for ip, ts in self._requests.items() if not ts or ts[-1] < cutoff]
+        expired = [ip for ip, ts in self._requests.items() if not ts or ts[-1] <= cutoff]
         for ip in expired:
             del self._requests[ip]
 
