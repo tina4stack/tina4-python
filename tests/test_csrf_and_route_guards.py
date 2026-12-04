@@ -102,6 +102,30 @@ def test_a_well_formed_bearer_token_still_skips_the_form_token_check():
     assert r.json()["done_as"]["sub"] == "api-client"
 
 
+@pytest.mark.parametrize("scheme", ["bearer", "BEARER", "BeArEr"])
+def test_the_bearer_scheme_in_any_case_skips_the_form_token_check(scheme):
+    # The scheme name is case-insensitive (RFC 9110 s11.1): the CSRF check
+    # reads it with the same helper as the route gate.
+    client = TestClient()
+    token = Auth.get_token_static({"sub": "api-client"})
+
+    r = client.post("/transfer", json={"amount": 1}, headers={"Authorization": f"{scheme} {token}"})
+    assert r.status == 200, (r.status, r.text())
+    assert r.json()["done_as"]["sub"] == "api-client"
+
+    r = client.post("/public-write", json={}, headers={"Authorization": f"{scheme} {API_KEY}"})
+    assert r.status == 200, (r.status, r.text())
+
+
+def test_a_padded_value_after_a_lower_case_scheme_still_does_not_skip():
+    client = TestClient()
+    cookie = _victim_cookie(client)
+    other = Auth.get_token_static({"sub": "someone-else"})
+    r = client.post("/transfer", json={"amount": 100},
+                    headers={**cookie, "Authorization": f"bearer {other} "})
+    assert r.status == 403, (r.status, r.text())
+
+
 def test_a_session_cookie_alone_still_needs_a_form_token():
     client = TestClient()
     r = client.post("/transfer", json={"amount": 100}, headers=_victim_cookie(client))
