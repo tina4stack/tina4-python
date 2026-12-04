@@ -1,0 +1,280 @@
+# Copyright (c) 2026 Code Infinity
+# SPDX-License-Identifier: MPL-2.0
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Token handling, driven through the real dispatch (TestClient) where a route
+# is involved. One rule per block, the same rule in all four frameworks:
+#
+#   * TINA4_API_KEY sent as Bearer opens a secured route with no user attached;
+#     a role guard still refuses it.
+#   * A token that is presented and fails verification is a 401, even when a
+#     later slot (body formToken, session) holds a valid one.
+#   * Every token the framework mints carries exp; a lifetime of 0 or less
+#     expires at once.
+#   * One lifetime rule for every helper: the argument (minutes), else
+#     TINA4_TOKEN_EXPIRES_IN, else TINA4_TOKEN_LIMIT, else 60. A setting that is
+#     not a positive whole number falls back to 60 instead of raising.
+#   * Only a JSON object is a token payload.
+#   * The FreshToken the gate returns for a body token never outlives the
+#     token that was presented.
+#   * The Bearer scheme is matched without regard to case or extra blanks.
+#   * The API-key check compares bytes, so any text is refused, never raised.
+#   * The gallery Auth demo signs with its own demo key, not the app secret.
+import base64
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+
+import pytest
+
+from tina4_python import auth as auth_module
+from tina4_python.auth import Auth, AuthMiddleware
+from tina4_python.core.router import Router
+from tina4_python.test_client import TestClient
+
+SECRET = "token-handling-secret-0123456789abcdef"
+API_KEY = "A" * 40
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.setenv("TINA4_SECRET", SECRET)
+    monkeypatch.setenv("TINA4_API_KEY", API_KEY)
+    monkeypatch.delenv("TINA4_TOKEN_LIMIT", raising=False)
+    monkeypatch.delenv("TINA4_TOKEN_EXPIRES_IN", raising=False)
+    monkeypatch.delenv("TINA4_JWT_ALGORITHM", raising=False)
+    yield
+
+
+async def _echo(request, response):
+    return response({"user": getattr(request, "user", None)})
+
+
+async def _login(request, response):
+    request.session.set("token", Auth.get_token_static({"sub": "u1"}))
+    return response({"ok": True})
+
+
+@pytest.fixture(autouse=True)
+def _routes():
+    Router.add("GET", "/__tok/secure", _echo).secure()
+    Router.add("POST", "/__tok/write", _echo)
+    Router.add("GET", "/__tok/admin", _echo).role("admin")
+    Router.add("GET", "/__tok/login", _login)
+    yield
+
+
+def _claims(token):
+    part = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def _lifetime(token):
+    c = _claims(token)
+    return c["exp"] - c["iat"] if "exp" in c else None
+
+
+def _sign(payload_json: str) -> str:
+    def b64(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    signing_input = b64(b'{"alg":"HS256","typ":"JWT"}') + "." + b64(payload_json.encode())
+    sig = hmac.new(SECRET.encode(), signing_input.encode(), hashlib.sha256).digest()
+    return signing_input + "." + b64(sig)
+
+
+def _bearer(token):
+    return {"Authorization": "Bearer " + token}
+
+
+def _session_cookie(client):
+    return client.get("/__tok/login").get_all("set-cookie")[0].split(";")[0]
+
+
+# ── API key as Bearer ──────────────────────────────────────────
+
+def test_api_key_as_bearer_opens_a_secured_route_with_no_user():
+    r = TestClient().get("/__tok/secure", headers=_bearer(API_KEY))
+    assert r.status == 200
+    assert r.json() == {"user": None}
+
+
+def test_api_key_as_bearer_is_forbidden_on_a_role_guarded_route():
+    assert TestClient().get("/__tok/admin", headers=_bearer(API_KEY)).status == 403
+
+
+# ── A failed credential is a failure ──────────────────────────
+
+def test_invalid_bearer_is_401_even_with_a_valid_body_token():
+    token = Auth.get_token_static({"sub": "u1"})
+    r = TestClient().post("/__tok/write", json={"formToken": token}, headers=_bearer("not-a-token"))
+    assert r.status == 401
+
+
+def test_invalid_bearer_is_401_even_with_a_valid_session():
+    client = TestClient()
+    cookie = _session_cookie(client)
+    assert client.post("/__tok/write", json={}, headers={"Cookie": cookie}).status == 200
+    r = client.post("/__tok/write", json={}, headers={**_bearer("not-a-token"), "Cookie": cookie})
+    assert r.status == 401
+
+
+def test_invalid_body_token_is_401_even_with_a_valid_session():
+    client = TestClient()
+    cookie = _session_cookie(client)
+    r = client.post("/__tok/write", json={"formToken": "not-a-token"}, headers={"Cookie": cookie})
+    assert r.status == 401
+
+
+def test_form_token_in_the_body_still_falls_through_to_the_session():
+    # A form token is not a credential: it is skipped, not failed (ADR-0079).
+    client = TestClient()
+    cookie = _session_cookie(client)
+    form = Auth.get_token_static({"type": "form", "nonce": "n"})
+    r = client.post("/__tok/write", json={"formToken": form}, headers={"Cookie": cookie})
+    assert r.status == 200
+
+
+# ── Every minted token expires ─────────────────────────────────
+
+@pytest.mark.parametrize("lifetime", [0, -1])
+def test_lifetime_of_zero_or_less_expires_at_once(lifetime):
+    token = Auth().get_token({"sub": "u1"}, expires_in=lifetime)
+    assert "exp" in _claims(token)
+    assert Auth.valid_token_static(token) is None
+    assert TestClient().get("/__tok/secure", headers=_bearer(token)).status == 401
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "1.5", " "])
+def test_a_lifetime_setting_that_is_not_a_positive_number_falls_back_to_60(monkeypatch, value):
+    monkeypatch.setenv("TINA4_TOKEN_LIMIT", value)
+    assert _lifetime(Auth().get_token({"sub": "u1"})) == 3600
+    assert _lifetime(Auth.get_token_static({"sub": "u1"})) == 3600
+    from tina4_python.frond.engine import Frond
+    assert _lifetime(Frond().render_string("{{ form_token_value() }}", {})) == 3600
+    # Verification no longer raises on a bad setting.
+    assert Auth.valid_token_static("a.b.c") is None
+
+
+# ── One lifetime rule for every helper ─────────────────────────
+
+@pytest.mark.parametrize("name", ["TINA4_TOKEN_EXPIRES_IN", "TINA4_TOKEN_LIMIT"])
+def test_every_mint_helper_honours_the_lifetime_setting(monkeypatch, name):
+    monkeypatch.setenv(name, "5")
+    p = {"sub": "u1"}
+    from tina4_python.frond.engine import Frond
+    assert _lifetime(Auth().get_token(p)) == 300
+    assert _lifetime(Auth.get_token(p)) == 300
+    assert _lifetime(Auth.get_token_static(p)) == 300
+    assert _lifetime(auth_module.get_token(p)) == 300
+    assert _lifetime(auth_module.refresh_token(Auth.get_token_static(p))) == 300
+    assert _lifetime(Auth.refresh_token_static(Auth.get_token_static(p))) == 300
+    assert _lifetime(Frond().render_string("{{ form_token_value() }}", {})) == 300
+
+
+def test_expires_in_wins_over_token_limit(monkeypatch):
+    monkeypatch.setenv("TINA4_TOKEN_EXPIRES_IN", "5")
+    monkeypatch.setenv("TINA4_TOKEN_LIMIT", "7")
+    assert _lifetime(Auth.get_token_static({"sub": "u1"})) == 300
+
+
+def test_the_same_lifetime_argument_means_the_same_thing_everywhere():
+    p = {"sub": "u1"}
+    t = Auth.get_token_static(p)
+    assert {
+        _lifetime(Auth().get_token(p, expires_in=2)),
+        _lifetime(Auth.get_token_static(p, expires_in=2)),
+        _lifetime(auth_module.get_token(p, expires_in=2)),
+        _lifetime(auth_module.refresh_token(t, expires_in=2)),
+        _lifetime(Auth(expires_in=2).get_token(p)),
+    } == {120}
+    for token in (Auth.get_token_static(p, expires_in=0), auth_module.get_token(p, expires_in=0),
+                  auth_module.refresh_token(t, expires_in=0)):
+        assert Auth.valid_token_static(token) is None
+
+
+# ── Only a JSON object is a payload ────────────────────────────
+
+@pytest.mark.parametrize("payload_json", ["[1,2]", "[]", '"x"', "5", "null", "true"])
+def test_a_payload_that_is_not_an_object_is_refused(payload_json):
+    token = _sign(payload_json)
+    assert Auth.valid_token_static(token) is None
+    assert auth_module.refresh_token(token) is None
+    assert TestClient().get("/__tok/secure", headers=_bearer(token)).status == 401
+
+
+def test_an_object_payload_still_verifies():
+    assert Auth.valid_token_static(_sign('{"sub":"u1"}')) == {"sub": "u1"}
+
+
+# ── FreshToken never outlives the presented token ──────────────
+
+def test_fresh_token_keeps_the_expiry_of_the_token_it_replaces():
+    token = Auth().get_token({"sub": "u1", "role": "admin"}, expires_in=1)
+    original_exp = _claims(token)["exp"]
+    client = TestClient()
+    for _ in range(3):
+        r = client.post("/__tok/write", json={"formToken": token})
+        assert r.status == 200
+        token = r.headers.get("FreshToken")
+        assert token
+        assert _claims(token)["exp"] <= original_exp
+
+
+# ── Bearer scheme ──────────────────────────────────────────────
+
+@pytest.mark.parametrize("scheme", ["Bearer ", "bearer ", "BEARER ", "Bearer  ", "bearer\t"])
+def test_bearer_scheme_is_matched_without_regard_to_case_or_blanks(scheme):
+    token = Auth.get_token_static({"sub": "u1"})
+    header = {"Authorization": scheme + token + " "}
+    assert TestClient().get("/__tok/secure", headers=header).status == 200
+    assert Auth.authenticate_request_static({"authorization": scheme + token}) is not None
+
+
+def test_auth_middleware_reads_a_lower_case_scheme():
+    from tina4_python.core.response import Response
+
+    class _Req:
+        def __init__(self, headers):
+            self.headers = headers
+            self.user = None
+
+    token = Auth.get_token_static({"sub": "u1"})
+    req, res = AuthMiddleware.before_request(_Req({"authorization": "bearer " + token}), Response())
+    assert res.status_code != 401
+    assert req.user["sub"] == "u1"
+
+
+# ── API key comparison ─────────────────────────────────────────
+
+@pytest.mark.parametrize("value", ["café", "A" * 39 + "é", "", "\x00"])
+def test_api_key_check_refuses_any_text_without_raising(value):
+    assert Auth.validate_api_key(value) is False
+    assert Auth.authenticate_request_static({"authorization": "Bearer " + value}) is None
+
+
+def test_api_key_check_still_accepts_the_key():
+    assert Auth.validate_api_key(API_KEY) is True
+    assert Auth.validate_api_key("clé-ü", expected="clé-ü") is True
+
+
+# ── Gallery Auth demo ──────────────────────────────────────────
+
+def test_gallery_auth_demo_token_does_not_open_application_routes(monkeypatch):
+    monkeypatch.setenv("TINA4_DEBUG", "false")
+    path = os.path.join(os.path.dirname(auth_module.__file__), "..", "gallery", "auth", "src",
+                        "routes", "api", "gallery_auth.py")
+    spec = importlib.util.spec_from_file_location("gallery_auth_demo", os.path.abspath(path))
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    client = TestClient()
+    login = client.post("/api/gallery/auth/login", json={"username": "anyone", "password": "x"})
+    assert login.status == 200
+    token = login.json()["token"]
+    assert Auth.valid_token_static(token) is None
+    assert client.post("/__tok/write", json={}, headers=_bearer(token)).status == 401
+    assert client.get("/__tok/secure", headers=_bearer(token)).status == 401
+    # The demo's own verify endpoint still accepts its own token.
+    assert client.get("/api/gallery/auth/verify?token=" + token).json()["valid"]
