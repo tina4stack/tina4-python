@@ -57,6 +57,11 @@ def live_session_identity(stored) -> "dict | None":
 class Sso:
     PENDING_KEY = "_tina4_sso_pending"
     SESSION_KEY = "_tina4_sso"
+    # Ceilings for the two time settings: a larger leeway would switch the ID
+    # token's expiry check off, and keys trusted longer than a day would keep a
+    # key the provider removed working long after it was withdrawn.
+    MAX_CLOCK_SKEW = 300
+    MAX_JWKS_MAX_AGE = 86400
     _mounted = False
 
     def __init__(self, issuer=None, client_id=None, client_secret=None,
@@ -72,8 +77,8 @@ class Sso:
         self.post_logout_redirect_uri = post_logout_redirect_uri or os.environ.get("TINA4_SSO_POST_LOGOUT_REDIRECT_URI")
         self.claim_map = claim_map or self._json_env("TINA4_SSO_CLAIM_MAP", {})
         self.timeout = timeout
-        self.clock_skew = self._seconds(clock_skew, "TINA4_SSO_CLOCK_SKEW", 60)
-        self.jwks_max_age = self._seconds(jwks_max_age, "TINA4_SSO_JWKS_MAX_AGE", 3600)
+        self.clock_skew = self._seconds(clock_skew, "TINA4_SSO_CLOCK_SKEW", 60, self.MAX_CLOCK_SKEW)
+        self.jwks_max_age = self._seconds(jwks_max_age, "TINA4_SSO_JWKS_MAX_AGE", 3600, self.MAX_JWKS_MAX_AGE)
         self.metadata = {}
         self._jwks_verifier = None
         self._validate_config()
@@ -101,17 +106,19 @@ class Sso:
             raise SsoError(f"{name} must be valid JSON") from exc
 
     @staticmethod
-    def _seconds(value, name, default):
-        """A non-negative integer number of seconds: argument, else env, else default.
+    def _seconds(value, name, default, ceiling):
+        """A whole number of seconds from 0 to ceiling: argument, else env, else default.
 
-        TINA4_SSO_CLOCK_SKEW (default 60) is the leeway on ID-token exp/nbf;
-        TINA4_SSO_JWKS_MAX_AGE (default 3600) is how long fetched signing keys are trusted.
+        TINA4_SSO_CLOCK_SKEW (default 60, at most 300) is the leeway on ID-token
+        exp/nbf; TINA4_SSO_JWKS_MAX_AGE (default 3600, at most 86400) is how long
+        fetched signing keys are trusted. Text must be plain ASCII digits.
         """
         raw = value if value is not None else os.environ.get(name, default)
-        if isinstance(raw, str) and raw.strip().isdigit():
-            raw = int(raw.strip())
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-            raise SsoError(f"{name} must be a non-negative integer")
+        if isinstance(raw, str):
+            text = raw.strip()
+            raw = int(text) if text.isascii() and text.isdigit() else None
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= ceiling:
+            raise SsoError(f"{name} must be a whole number of seconds from 0 to {ceiling}")
         return raw
 
     @staticmethod
