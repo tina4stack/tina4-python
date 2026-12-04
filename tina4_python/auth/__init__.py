@@ -219,6 +219,70 @@ class InsecureSecretError(ValueError):
     """The HMAC signing key is blank or shorter than MIN_SECRET_BYTES."""
 
 
+# Token lifetime, in MINUTES, when a caller passes none. One rule for every
+# helper that mints a token (get_token, refresh_token, their static and module
+# forms, and Frond's form tokens): TINA4_TOKEN_EXPIRES_IN, else the older name
+# TINA4_TOKEN_LIMIT, else 60. A setting that is not a positive whole number is
+# reported once and the default is used, so a typo can never make tokens
+# immortal or make token verification raise.
+DEFAULT_TOKEN_LIFETIME_MINUTES = 60
+_reported_bad_lifetimes: set = set()
+
+
+def token_lifetime_minutes() -> int:
+    """The configured default token lifetime in minutes (see above)."""
+    for name in ("TINA4_TOKEN_EXPIRES_IN", "TINA4_TOKEN_LIMIT"):
+        raw = os.environ.get(name)
+        if raw is None or raw.strip() == "":
+            continue
+        value = raw.strip()
+        if value.isdigit() and int(value) > 0:
+            return int(value)
+        if (name, raw) not in _reported_bad_lifetimes:
+            _reported_bad_lifetimes.add((name, raw))
+            _log_warning(
+                f"Auth: {name}={raw!r} is not a positive whole number of minutes; "
+                f"tokens use the default lifetime of {DEFAULT_TOKEN_LIFETIME_MINUTES} minutes."
+            )
+        return DEFAULT_TOKEN_LIFETIME_MINUTES
+    return DEFAULT_TOKEN_LIFETIME_MINUTES
+
+
+def _effective_lifetime(minutes) -> int:
+    """A requested lifetime in minutes, or the configured default.
+
+    0 (or None) means "the configured default" (token_lifetime_minutes()). A
+    negative lifetime falls back to the default too, reported once. So a token
+    is never minted without exp and never minted already expired by accident.
+    """
+    if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
+        return minutes
+    if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes < 0:
+        if ("expires_in", minutes) not in _reported_bad_lifetimes:
+            _reported_bad_lifetimes.add(("expires_in", minutes))
+            _log_warning(
+                f"Auth: a token lifetime of {minutes} minutes is not positive; "
+                f"the configured default lifetime is used instead."
+            )
+    return token_lifetime_minutes()
+
+
+def bearer_token_from_header(value) -> "str | None":
+    """The token from an ``Authorization: Bearer <token>`` value, or None.
+
+    The scheme name is matched without regard to case (RFC 9110 s11.1) and
+    blanks around the scheme and the token are ignored, so ``bearer x``,
+    ``BEARER x`` and ``Bearer  x`` all yield ``x``.
+    """
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
 def is_identity_payload(payload) -> bool:
     """True when a VERIFIED payload may stand for a caller's identity.
 
@@ -434,6 +498,40 @@ def _numeric_date(value) -> "int | None":
     return int(value)
 
 
+def _claims_hold(payload) -> bool:
+    """True when a VERIFIED payload is a JSON object whose exp/nbf claims hold.
+
+    Only a JSON object is a token payload: a list or a string has no claims to
+    check, and a caller's ``if valid_token(t):`` would read a non-empty one as
+    a login.
+    """
+    if not isinstance(payload, dict):
+        return False
+
+    # Integer seconds, so all four frameworks compare the SAME number.
+    # PHP/Ruby read an integer clock and Python/Node a float one; with a
+    # float clock "now > exp" and "now >= exp" differ only on an exactly
+    # integral instant, so truncating here is what makes the boundary
+    # identical everywhere rather than merely close.
+    now = int(time.time())
+
+    # RFC 7519 s4.1.4: "The processing of the 'exp' claim requires that
+    # the current date/time MUST be before the expiration date/time".
+    # now == exp is therefore ALREADY expired, so the test is >=.
+    if "exp" in payload:
+        exp = _numeric_date(payload["exp"])
+        if exp is None or now >= exp:
+            return False
+
+    # "nbf" (not-before): a post-dated token is not valid yet. Tolerates
+    # _JWT_LEEWAY_SECONDS of clock skew, which RFC 7519 s4.1.5 permits.
+    if "nbf" in payload:
+        nbf = _numeric_date(payload["nbf"])
+        if nbf is None or now + _JWT_LEEWAY_SECONDS < nbf:
+            return False
+    return True
+
+
 def _resolve_algorithm_name() -> str:
     return (os.environ.get("TINA4_JWT_ALGORITHM") or "HS256").strip()
 
@@ -472,19 +570,16 @@ class Auth:
         Args:
             secret:     Signing secret (falls back to the TINA4_SECRET env var).
             algorithm:  JWT algorithm (falls back to TINA4_JWT_ALGORITHM, then HS256).
-            expires_in: Token lifetime in seconds (default 3600).
+            expires_in: Default token lifetime in MINUTES for this instance
+                        (falls back to TINA4_TOKEN_EXPIRES_IN, then
+                        TINA4_TOKEN_LIMIT, then 60). Minutes, like every other
+                        lifetime argument in all four frameworks.
         """
         self.secret = secret if secret is not None else _resolve_secret()
         self.algorithm = _resolve_algorithm(algorithm)
-        # JWT expiry env var:
-        # - TINA4_TOKEN_EXPIRES_IN (preferred — matches docs and the
-        #   form-token expiry env var used by Frond)
-        # - TINA4_TOKEN_LIMIT (legacy — accepted for backward compat)
-        # Constructor arg wins over both env vars.
-        self.expires_in = expires_in or int(
-            os.environ.get("TINA4_TOKEN_EXPIRES_IN")
-            or os.environ.get("TINA4_TOKEN_LIMIT", "60")
-        )
+        # The constructor argument wins (0 included); otherwise the one shared
+        # setting rule, which never raises on a bad value.
+        self.expires_in = expires_in if expires_in is not None else token_lifetime_minutes()
 
     # ── JWT ────────────────────────────────────────────────────────
 
@@ -493,7 +588,11 @@ class Auth:
         """Create a signed JWT token.
 
         Args:
-            expires_in: Lifetime in minutes (default: self.expires_in).
+            expires_in: Lifetime in minutes (default: self.expires_in). Every
+                        token carries an ``exp`` claim. 0 means the configured
+                        default (TINA4_TOKEN_EXPIRES_IN, then TINA4_TOKEN_LIMIT,
+                        then 60); a negative lifetime also falls back to the
+                        default, with one warning.
             secret:     Override signing secret (default: self.secret / TINA4_SECRET env var).
 
         Returns: header.payload.signature
@@ -501,15 +600,15 @@ class Auth:
         if secret is not None:
             return Auth(secret=secret, algorithm=self.algorithm,
                         expires_in=self.expires_in).get_token(payload, expires_in=expires_in)
-        exp_minutes = expires_in if expires_in is not None else self.expires_in
+        exp_minutes = _effective_lifetime(expires_in if expires_in is not None else self.expires_in)
         exp_seconds = exp_minutes * 60
 
         header = {"alg": self.algorithm, "typ": "JWT"}
 
         claims = dict(payload)
         claims["iat"] = int(time.time())
-        if exp_seconds > 0:
-            claims["exp"] = claims["iat"] + exp_seconds
+        # Always stamped: a token without exp would never expire.
+        claims["exp"] = claims["iat"] + exp_seconds
 
         h = _b64url_encode(json.dumps(header).encode())
         p = _b64url_encode(json.dumps(claims, default=str).encode())
@@ -569,30 +668,7 @@ class Auth:
                 return None
 
             payload = json.loads(_b64url_decode(p))
-
-            # Integer seconds, so all four frameworks compare the SAME number.
-            # PHP/Ruby read an integer clock and Python/Node a float one; with a
-            # float clock "now > exp" and "now >= exp" differ only on an exactly
-            # integral instant, so truncating here is what makes the boundary
-            # identical everywhere rather than merely close.
-            now = int(time.time())
-
-            # RFC 7519 s4.1.4: "The processing of the 'exp' claim requires that
-            # the current date/time MUST be before the expiration date/time".
-            # now == exp is therefore ALREADY expired, so the test is >=.
-            if "exp" in payload:
-                exp = _numeric_date(payload["exp"])
-                if exp is None or now >= exp:
-                    return None
-
-            # "nbf" (not-before): a post-dated token is not valid yet. Tolerates
-            # _JWT_LEEWAY_SECONDS of clock skew, which RFC 7519 s4.1.5 permits.
-            if "nbf" in payload:
-                nbf = _numeric_date(payload["nbf"])
-                if nbf is None or now + _JWT_LEEWAY_SECONDS < nbf:
-                    return None
-
-            return payload
+            return payload if _claims_hold(payload) else None
         except RS256UnavailableError:
             # A missing RSA backend is a DEPLOYMENT fault, not an invalid token.
             # Swallowing it into the None below would report "authentication
@@ -666,11 +742,14 @@ class Auth:
     # ── Class-level convenience methods (read TINA4_SECRET from env) ────
 
     @classmethod
-    def get_token_static(cls, payload: dict, expires_in: int = 60) -> str:
-        """Create a JWT without instantiating Auth — reads TINA4_SECRET from env."""
+    def get_token_static(cls, payload: dict, expires_in: int = None) -> str:
+        """Create a JWT without instantiating Auth — reads TINA4_SECRET from env.
+
+        ``expires_in`` is minutes; None uses the configured default lifetime.
+        """
         secret = _resolve_secret()
-        auth = cls(secret=secret, expires_in=expires_in)
-        return auth.get_token(payload)
+        auth = cls(secret=secret)
+        return auth.get_token(payload, expires_in=expires_in)
 
     @classmethod
     def valid_token_static(cls, token: str) -> "dict | None":
@@ -690,11 +769,14 @@ class Auth:
         return auth.get_payload(token)
 
     @classmethod
-    def refresh_token_static(cls, token: str, expires_in: int = 60) -> str | None:
-        """Refresh a JWT without instantiating Auth — reads TINA4_SECRET from env."""
+    def refresh_token_static(cls, token: str, expires_in: int = None) -> str | None:
+        """Refresh a JWT without instantiating Auth — reads TINA4_SECRET from env.
+
+        ``expires_in`` is minutes; None uses the configured default lifetime.
+        """
         secret = _resolve_secret()
-        auth = cls(secret=secret, expires_in=expires_in)
-        return auth.refresh_token(token)
+        auth = cls(secret=secret)
+        return auth.refresh_token(token, expires_in=expires_in)
 
     @classmethod
     def authenticate_request_static(cls, headers: dict) -> dict | None:
@@ -758,9 +840,11 @@ class Auth:
         """
         if expected is None:
             expected = os.environ.get("TINA4_API_KEY", "")
-        if not expected:
+        if not expected or not isinstance(provided, str) or not isinstance(expected, str):
             return False
-        return hmac.compare_digest(provided, expected)
+        # Compare the UTF-8 bytes: compare_digest refuses two str values that
+        # hold non-ASCII text, which turned a wrong key into an exception.
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
     # ── Request Auth Helper ───────────────────────────────────────
 
@@ -792,10 +876,9 @@ class Auth:
                         algorithm=algorithm or self.algorithm,
                         expires_in=self.expires_in).authenticate_request(headers)
 
-        auth_header = headers.get("authorization", "")
+        token = bearer_token_from_header(headers.get("authorization", ""))
 
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:]
+        if token:
             payload = self.valid_token(token)
             if payload is not None:
                 # A form token is not an identity (ADR-0079 s1).
@@ -825,7 +908,7 @@ def _b64url_decode(s: str) -> bytes:
 
 # ── Module-level convenience functions (use static methods) ────
 
-def get_token(payload: dict, expires_in: int = 60, secret: str = None) -> str:
+def get_token(payload: dict, expires_in: int = None, secret: str = None) -> str:
     """Create a JWT — reads TINA4_SECRET from env. Shortcut for Auth.get_token_static()."""
     if secret is not None:
         return Auth(secret=secret).get_token(payload, expires_in=expires_in)
@@ -847,7 +930,7 @@ def get_payload(token: str) -> dict | None:
     return Auth.get_payload_static(token)
 
 
-def refresh_token(token: str, expires_in: int = 60) -> str | None:
+def refresh_token(token: str, expires_in: int = None) -> str | None:
     """Refresh a JWT — reads TINA4_SECRET from env. Shortcut for Auth.refresh_token_static()."""
     return Auth.refresh_token_static(token, expires_in=expires_in)
 
@@ -870,10 +953,9 @@ class AuthMiddleware:
     @staticmethod
     def before_request(request, response):
         """Check Authorization header for valid JWT token."""
-        auth_header = request.headers.get("authorization", "")
-        if not auth_header.startswith("Bearer "):
+        token = bearer_token_from_header(request.headers.get("authorization", ""))
+        if not token:
             return request, response({"error": "Unauthorized"}, 401)
-        token = auth_header[7:]
         if not is_identity_payload(Auth.valid_token_static(token)):
             return request, response({"error": "Invalid token"}, 401)
         # Stash the payload on request.user (REQ-PY-NO-USER, 3.13.99 — the
@@ -889,5 +971,6 @@ __all__ = [
     "get_payload", "refresh_token", "authenticate_request", "validate_api_key",
     "ensure_dev_secret", "InsecureSecretError", "NON_IDENTITY_TOKEN_TYPES",
     "MIN_SECRET_BYTES", "is_identity_payload", "insecure_secret_message",
-    "require_boot_secret",
+    "require_boot_secret", "token_lifetime_minutes", "bearer_token_from_header",
+    "DEFAULT_TOKEN_LIFETIME_MINUTES",
 ]

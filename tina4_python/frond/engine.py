@@ -1834,12 +1834,11 @@ def _generate_form_jwt(descriptor: str = "", session_id: str = "") -> str:
         payload["session_id"] = sid
 
     secret = _resolve_secret()
-    # Minutes, from the SAME variables Auth reads (TINA4_TOKEN_EXPIRES_IN, then
-    # TINA4_TOKEN_LIMIT), so a form token lives exactly as long as configured in
-    # every framework (ADR-0079 s5).
-    ttl = int(os.environ.get("TINA4_TOKEN_EXPIRES_IN")
-              or os.environ.get("TINA4_TOKEN_LIMIT", "60"))
-    auth = _FrondAuth(secret=secret, expires_in=ttl)
+    # Minutes, through the SAME rule Auth uses (TINA4_TOKEN_EXPIRES_IN, then
+    # TINA4_TOKEN_LIMIT, then 60; a bad value falls back to 60), so a form token
+    # lives exactly as long as configured in every framework (ADR-0079 s5).
+    from tina4_python.auth import token_lifetime_minutes
+    auth = _FrondAuth(secret=secret, expires_in=token_lifetime_minutes())
     return auth.get_token(payload)
 
 
