@@ -183,21 +183,25 @@ def test_token_without_nbf_is_unaffected():
 def test_expiry_is_still_enforced_alongside_nbf():
     """NEGATIVE: adding nbf must not have displaced the exp check.
 
-    expires_in=0 means "do not stamp an exp", which lets the payload's own exp
-    survive - that is how we get a token that is already expired.
+    get_token always stamps its own exp, so the already-expired token is
+    signed here with the real HS256 key.
     """
     auth = Auth(secret=SECRET)
-    token = auth.get_token({"user_id": 1, "exp": int(time.time()) - 600}, expires_in=0)
+    now = int(time.time())
+    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()  # noqa: E731
+    signing_input = b64(b'{"alg":"HS256","typ":"JWT"}') + "." + b64(
+        json.dumps({"user_id": 1, "iat": now - 660, "exp": now - 600}).encode())
+    token = signing_input + "." + b64(hmac.new(SECRET.encode(), signing_input.encode(), hashlib.sha256).digest())
     assert auth.valid_token(token) is None
 
 
-def test_non_positive_expires_in_stamps_no_exp_claim():
-    """Documents a real footgun: expires_in <= 0 does NOT mean "expire now", it
-    means "no exp claim", i.e. a token that never expires on its own."""
+def test_non_positive_expires_in_uses_the_default_lifetime():
+    """expires_in <= 0 means the configured default lifetime. It used to stamp
+    no exp at all, which made a token that never expired."""
     auth = Auth(secret=SECRET)
     for expiry in (0, -1):
         claims = _parts(auth.get_token({"user_id": 1}, expires_in=expiry))[1]
-        assert "exp" not in claims
+        assert claims["exp"] - claims["iat"] == auth.expires_in * 60
         assert auth.valid_token(auth.get_token({"user_id": 1}, expires_in=expiry)) is not None
 
 

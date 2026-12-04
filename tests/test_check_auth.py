@@ -277,8 +277,9 @@ class TestPriorityChain:
         assert skipped is True
         assert res.status_code == 401
 
-    def test_only_session_valid_passes(self):
-        """When header and body fail, valid session token saves the day."""
+    def test_failed_header_is_401_even_with_a_valid_session(self):
+        """A token that is presented and fails is a failure: a valid session
+        behind it does not rescue the request."""
         token = _make_token({"customer_id": 1})
         session = _MockSession({"token": token})
         req = _MockRequest(
@@ -288,10 +289,12 @@ class TestPriorityChain:
         )
         res = Response()
         skipped = _check_auth(req, res, _auth_required_route())
-        assert skipped is False
+        assert skipped is True
+        assert res.status_code == 401
 
-    def test_only_body_valid_passes(self):
-        """When header fails, a valid auth token in the body saves the day."""
+    def test_failed_header_is_401_even_with_a_valid_body_token(self):
+        """A token that is presented and fails is a failure: a valid body token
+        behind it does not rescue the request."""
         form_token = _make_token({"user_id": 1})
         req = _MockRequest(
             headers={"authorization": "Bearer bad"},
@@ -299,7 +302,8 @@ class TestPriorityChain:
         )
         res = Response()
         skipped = _check_auth(req, res, _auth_required_route())
-        assert skipped is False
+        assert skipped is True
+        assert res.status_code == 401
         # FreshToken header is on the response instance, no cleanup needed
 
     def test_401_response_body_is_json(self):

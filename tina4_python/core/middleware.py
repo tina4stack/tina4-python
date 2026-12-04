@@ -783,22 +783,22 @@ class CsrfMiddleware:
         elif hasattr(headers, "get"):
             auth_header = headers.get("authorization", "")
 
-        if auth_header.startswith("Bearer "):
-            # Read the value exactly as the route gate reads it: no trimming.
-            # A value with whitespace around it is one the gate refuses, so it
-            # must not excuse the request from the form-token check either:
-            # the request could then be carried out on the session cookie.
-            bearer_token = auth_header[7:]
-            if bearer_token and bearer_token == bearer_token.strip():
-                # Only an IDENTITY token marks an API client; a form token in the
-                # Bearer slot is not one and does not skip the check (ADR-0079 s1).
-                from tina4_python.auth import is_identity_payload
-                if is_identity_payload(auth.valid_token(bearer_token)):
-                    return request, response
-                # The TINA4_API_KEY authenticates a client, not a browser: no
-                # form token is asked of it either.
-                if _csrf_api_key_matches(_CsrfAuth, bearer_token):
-                    return request, response
+        # The scheme is read with the shared helper, so "bearer" and "BEARER"
+        # count like "Bearer" (RFC 9110 s11.1). A value with whitespace around
+        # it still does not excuse the request from the form-token check: only
+        # "<scheme> <token>" with exactly one space and no padding skips it.
+        from tina4_python.auth import bearer_token_from_header
+        bearer_token = bearer_token_from_header(auth_header)
+        if bearer_token and isinstance(auth_header, str) and auth_header == auth_header[:6] + " " + bearer_token:
+            # Only an IDENTITY token marks an API client; a form token in the
+            # Bearer slot is not one and does not skip the check (ADR-0079 s1).
+            from tina4_python.auth import is_identity_payload
+            if is_identity_payload(auth.valid_token(bearer_token)):
+                return request, response
+            # The TINA4_API_KEY authenticates a client, not a browser: no
+            # form token is asked of it either.
+            if _csrf_api_key_matches(_CsrfAuth, bearer_token):
+                return request, response
 
         # Reject if token is in query string (security risk — log warning).
         # Read the QUERY STRING only, never request.params: params is

@@ -1929,56 +1929,68 @@ def _route_needs_auth(route: dict, request: Request) -> bool:
 def _check_auth(request: Request, response: Response, route: dict) -> bool:
     """Validate auth on a route. Returns True if handler should be skipped.
 
-    Token slots in order: Bearer header, body formToken, session token. Each
-    slot is accepted only when it carries an IDENTITY token: a Frond form token
-    ("type": "form") proves where a write came from, not who sent it, so it is
-    skipped and the search moves on to the next slot (ADR-0079 s1).
+    Token slots in order: Bearer header, body formToken, session (a live SSO
+    identity, then the session token). A Bearer token that fails verification
+    is always a 401, even when the body, the session or a live SSO session
+    would authenticate the request: a credential that is presented and fails
+    is never skipped in favour of another. The body slot is the one carve-out
+    (ADR-0079 s1.3): it carries Frond form tokens, so a body token that is a
+    valid form token, or that fails verification (an expired or invalid form
+    token), does not end the search; the gate moves on as if no body token
+    had been sent.
+
+    TINA4_API_KEY is accepted in the Bearer slot only. It attaches no user, so
+    a route with a role or permission guard still refuses it.
     """
     if not _route_needs_auth(route, request):
         return False
-    from tina4_python.auth import Auth, is_identity_payload
-    _auth_header = request.headers.get("authorization", "")
+    from tina4_python.auth import Auth, is_identity_payload, bearer_token_from_header
     _auth_ok = False
-    if _auth_header and _auth_header.startswith("Bearer "):
-        _token = _auth_header[7:]
+    _failed = False
+
+    def _judge(token):
+        """'ok' (identity, request.user set), 'skip' (valid form token) or 'fail'."""
         try:
-            # The API-key bypass goes through validate_api_key, which compares
-            # with hmac.compare_digest. A plain `==` on a secret returns as soon
-            # as two bytes differ, so response timing leaks the key prefix and
-            # the key can be recovered a character at a time.
-            if Auth.validate_api_key(_token):
-                _auth_ok = True
-            else:
-                _payload = Auth.valid_token_static(_token)
-                if is_identity_payload(_payload):
-                    _auth_ok = True
-                    # Stash the authenticated payload on the request
-                    # (REQ-PY-NO-USER, 3.13.99) — a handler/downstream
-                    # middleware reads it back via request.user.
-                    request.user = _payload
+            _payload = Auth.valid_token_static(token)
         except Exception:
-            pass
-    # Fall back to formToken in request body (frond.js puts the auth token
-    # it received as a FreshToken here; a Frond form token is not accepted)
-    if not _auth_ok:
+            return "fail"
+        if _payload is None:
+            return "fail"
+        if not is_identity_payload(_payload):
+            return "skip"
+        # Stash the authenticated payload on the request (REQ-PY-NO-USER,
+        # 3.13.99) — a handler/downstream middleware reads it back via
+        # request.user.
+        request.user = _payload
+        return "ok"
+
+    _token = bearer_token_from_header(request.headers.get("authorization", ""))
+    if _token:
+        # The API-key check goes through validate_api_key, which compares
+        # bytes with hmac.compare_digest. A plain `==` on a secret returns as
+        # soon as two bytes differ, so response timing leaks the key prefix.
+        if Auth.validate_api_key(_token):
+            _auth_ok = True
+        else:
+            _verdict = _judge(_token)
+            _auth_ok = _verdict == "ok"
+            _failed = _verdict == "fail"
+    # Then formToken in the request body (frond.js puts the auth token it
+    # received as a FreshToken here; a Frond form token is skipped)
+    if not _auth_ok and not _failed:
         _body = getattr(request, "body", None) or {}
         _form_token = _body.get("formToken", "") if isinstance(_body, dict) else ""
-        if _form_token:
-            try:
-                _payload = Auth.valid_token_static(_form_token)
-                if is_identity_payload(_payload):
-                    _auth_ok = True
-                    request.user = _payload
-                    # Return a FreshToken header so frond.js can use
-                    # the Authorization header on subsequent requests
-                    from tina4_python.auth import refresh_token as _refresh
-                    _fresh = _refresh(_form_token)
-                    if _fresh:
-                        response.add_header("FreshToken", _fresh)
-            except Exception:
-                pass
+        if _form_token and isinstance(_form_token, str):
+            # A failed body token is skipped, not refused (ADR-0079 s1.3).
+            _auth_ok = _judge(_form_token) == "ok"
+            if _auth_ok:
+                # Hand the same token back as FreshToken so frond.js can send it
+                # in the Authorization header from now on. It is NOT re-signed
+                # with a new lifetime: renewal here would let one token be kept
+                # alive for ever, so it keeps the expiry it arrived with.
+                response.add_header("FreshToken", _form_token)
     # Fall back to session token (for @secured() GET routes after login)
-    if not _auth_ok:
+    if not _auth_ok and not _failed:
         _session = getattr(request, "session", None)
         if _session:
             # A provider-verified OIDC identity is handed into the SAME auth
