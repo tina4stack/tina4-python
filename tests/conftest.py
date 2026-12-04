@@ -53,6 +53,9 @@ if _loaded_tina4 is not None and not os.path.realpath(_loaded_tina4.__file__).st
 # any test or child server reads it; a test that needs the browser path removes
 # it from its own child's environment explicitly.
 os.environ.setdefault("TINA4_NO_BROWSER", "true")
+# The rate limiter is on by default (100 requests a minute per client), and the
+# whole session shares one client address. Tests that need it set it themselves.
+os.environ.setdefault("TINA4_RATE_LIMIT", "off")
 
 
 # ── The TINA4_REQUIRE_SERVICES gate (ADR-0069 addendum F) ────────────────

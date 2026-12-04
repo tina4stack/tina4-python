@@ -9,8 +9,8 @@ auth gate, and its size.
 
 The rules, the same in tina4-php, tina4-ruby and tina4-nodejs:
 
-* Setting ``TINA4_RATE_LIMIT`` alone switches the limiter on (default 100
-  requests per 60 seconds per client address); unset or empty means off.
+* The limiter is on by default: 100 requests per 60 seconds per client address.
+  ``TINA4_RATE_LIMIT`` and ``TINA4_RATE_WINDOW`` only change the numbers.
 * ``TINA4_RATE_LIMIT=off`` (or ``false``, or ``0``) switches it off, and that is
   logged once as "rate limiting disabled".
 * Any other limit that is not a positive whole number, or a window that is not a
@@ -20,7 +20,8 @@ The rules, the same in tina4-php, tina4-ruby and tina4-nodejs:
 * The table of client addresses is bounded, and addresses whose window has
   passed are dropped.
 
-Every test here sets the variables it needs. Real requests through the real front
+The test session runs with ``TINA4_RATE_LIMIT=off`` (conftest.py); every test
+here sets the variables it needs. Real requests through the real front
 controller (TestClient), no doubles.
 """
 import time
@@ -89,15 +90,15 @@ def _logged(capfd, needle):
     return (output.out + output.err).count(needle)
 
 
-# -- the switch ------------------------------------------------------------------
+# -- on by default, off only when asked ----------------------------------------
 
-def test_with_no_setting_there_is_no_limiting():
-    assert 429 not in _statuses(150)
+def test_with_no_setting_the_default_limit_applies():
+    assert _statuses(105) == {401: 100, 429: 5}
 
 
-def test_an_empty_setting_is_no_setting(monkeypatch, capfd):
+def test_an_empty_setting_is_the_default(monkeypatch, capfd):
     monkeypatch.setenv("TINA4_RATE_LIMIT", "")
-    assert 429 not in _statuses(150)
+    assert _statuses(105) == {401: 100, 429: 5}
     assert _logged(capfd, "TINA4_RATE_LIMIT") == 0
 
 
