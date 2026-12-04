@@ -192,6 +192,12 @@ def test_a_request_with_no_route_is_counted(monkeypatch):
     assert _statuses(5, "/rl170/nowhere", method="get") == {404: 3, 429: 2}
 
 
+def test_a_route_limiter_counts_requests_that_fail_auth():
+    _RouteLimit.limiter = RateLimiter(5, 60)
+    seen = _statuses(8, "/rl170/orders", headers={"Authorization": "Bearer wrong-token"})
+    assert seen == {401: 5, 429: 3}
+
+
 def test_a_route_limiter_counts_once_per_request_that_passes_auth(monkeypatch):
     _RouteLimit.limiter = RateLimiter(5, 60)
     from tina4_python.auth import get_token

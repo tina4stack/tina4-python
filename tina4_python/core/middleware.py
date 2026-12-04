@@ -542,7 +542,8 @@ class RateLimiterMiddleware:
     Config via env: TINA4_RATE_LIMIT (default 100; false, 0, no or off switches
     it off), TINA4_RATE_WINDOW (default 60s). A value that cannot work raises
     RateLimitConfigError. Delegates to the RateLimiter class for the actual
-    sliding window logic.
+    sliding window logic. Attached to a route, its ``before_rate_limit`` hook
+    runs ahead of the auth gate, so refused credentials are counted too.
     """
 
     _limiter = None
