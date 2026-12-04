@@ -51,21 +51,24 @@ def _log_once(key: tuple, message: str) -> None:
         logging.getLogger("tina4").warning(message)
 
 
-def _positive_int(name: str, raw: str, default: int) -> int:
+def _positive_int(name: str, raw: str, default: int, log: bool = True) -> int:
     value = raw.strip()
     if value == "":
         return default
     if value.isascii() and value.isdigit() and int(value) > 0:
         return int(value)
-    _log_once((name, raw), f"{name}={raw!r} is not a positive whole number; using the default of {default}.")
+    if log:
+        _log_once((name, raw), f"{name}={raw!r} is not a positive whole number; using the default of {default}.")
     return default
 
 
-def read_settings() -> tuple[str, int, int]:
+def read_settings(log: bool = True) -> tuple[str, int, int]:
     """(switch, limit, window) from TINA4_RATE_LIMIT and TINA4_RATE_WINDOW.
 
     ``switch`` is ``"on"`` (set to anything but an off value), ``"off"`` (set to
-    ``off``, ``false`` or ``0``) or ``"unset"`` (absent or empty).
+    ``off``, ``false`` or ``0``) or ``"unset"`` (absent or empty). ``log=False``
+    reads quietly: the server's limiter is built at import, and a CLI command
+    that prints JSON must not get a log line on its stdout.
     """
     raw_limit = os.environ.get("TINA4_RATE_LIMIT", "")
     raw_window = os.environ.get("TINA4_RATE_WINDOW", "")
@@ -73,11 +76,12 @@ def read_settings() -> tuple[str, int, int]:
     if value == "":
         switch, limit = "unset", DEFAULT_LIMIT
     elif value.lower() in OFF_VALUES:
-        _log_once(("TINA4_RATE_LIMIT", "off"), f"TINA4_RATE_LIMIT={raw_limit}: rate limiting disabled.")
+        if log:
+            _log_once(("TINA4_RATE_LIMIT", "off"), f"TINA4_RATE_LIMIT={raw_limit}: rate limiting disabled.")
         switch, limit = "off", DEFAULT_LIMIT
     else:
-        switch, limit = "on", _positive_int("TINA4_RATE_LIMIT", raw_limit, DEFAULT_LIMIT)
-    return switch, limit, _positive_int("TINA4_RATE_WINDOW", raw_window, DEFAULT_WINDOW)
+        switch, limit = "on", _positive_int("TINA4_RATE_LIMIT", raw_limit, DEFAULT_LIMIT, log)
+    return switch, limit, _positive_int("TINA4_RATE_WINDOW", raw_window, DEFAULT_WINDOW, log)
 
 
 class RateLimiter:
@@ -115,7 +119,9 @@ class RateLimiter:
         self._fixed = (limit, window)
         self.enabled = ON_BY_DEFAULT
         self.switched_off = False
-        self.configure_from_env()
+        # Numbers are available at once; a bad value is logged on first use
+        # (configure_from_env), not when the module is imported.
+        self._apply(read_settings(log=False))
         self._requests: dict[str, list[float]] = {}
         self._lock = threading.Lock()
         self._last_cleanup = time.monotonic()
@@ -135,15 +141,18 @@ class RateLimiter:
         )
         if raw == self._env_snapshot:
             return
-        switch, limit, window = read_settings()
+        self._apply(read_settings())
+        self._env_snapshot = raw
+
+    def _apply(self, settings: tuple[str, int, int]) -> None:
+        switch, limit, window = settings
         # ``enabled``: the server's own limiter runs. ``switched_off``: the
         # operator turned limiting off, so a registered limiter stands down too.
         self.enabled = switch == "on" or (switch == "unset" and ON_BY_DEFAULT)
         self.switched_off = switch == "off"
-        fixed_limit, fixed_window = getattr(self, "_fixed", (None, None))
+        fixed_limit, fixed_window = self._fixed
         self.limit = fixed_limit if fixed_limit is not None else limit
         self.window = fixed_window if fixed_window is not None else window
-        self._env_snapshot = raw
 
     def check(self, ip: str) -> tuple[bool, dict]:
         """Check if request is allowed.

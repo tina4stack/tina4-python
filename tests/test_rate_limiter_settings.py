@@ -183,3 +183,22 @@ def test_the_table_of_addresses_has_an_upper_bound():
     for i in range(cap + 50):
         limiter.check(f"2001:db8::{i >> 16:x}:{i & 0xffff:x}")
     assert len(limiter._requests) <= cap
+
+
+# -- importing the framework prints nothing ------------------------------------
+
+@pytest.mark.parametrize("value", ["off", "abc"])
+def test_importing_the_server_prints_nothing_for_a_logged_setting(value):
+    """The server's limiter is built at import. A CLI command that prints JSON
+    (``tina4python commands --json``) must not find a log line on its stdout:
+    the setting is logged when the limiter is first used, not at import."""
+    import os
+    import subprocess
+    import sys
+    env = {**os.environ, "TINA4_RATE_LIMIT": value}
+    result = subprocess.run(
+        [sys.executable, "-c", "import tina4_python.core.server"],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "TINA4_RATE_LIMIT" not in result.stdout, result.stdout
