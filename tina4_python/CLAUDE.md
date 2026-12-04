@@ -1661,8 +1661,8 @@ Key `.env` settings:
 ```bash
 # Authentication
 TINA4_SECRET=your-jwt-secret      # JWT signing. In DEV (TINA4_DEBUG truthy, not CI/prod) a blank value auto-generates a per-machine secret saved to gitignored .env.local; in CI/prod a blank value warns actionably (set it with `openssl rand -hex 32`)
-TINA4_API_KEY=your-api-key        # Static bearer token for API auth (API_KEY fallback supported)
-TINA4_TOKEN_LIMIT=60              # Token lifetime in minutes (default: 60)
+TINA4_API_KEY=your-api-key        # Static bearer token for API auth: opens a secured route with no user attached, so role/permission guards refuse it
+TINA4_TOKEN_EXPIRES_IN=60         # Token lifetime in minutes (default: 60; TINA4_TOKEN_LIMIT is the older name). Not a positive whole number -> 60
 
 # Database
 TINA4_DATABASE_URL=sqlite:///app.db     # Connection URL (driver://host:port/database)
