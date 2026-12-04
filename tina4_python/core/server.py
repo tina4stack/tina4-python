@@ -4175,22 +4175,23 @@ def _kill_port(port: int) -> None:
     # NOTHING / SKIPPED_CONTAINER: nothing to reclaim -- let the real bind decide.
 
 
-def _find_available_port(start: int, max_tries: int = 10) -> int:
-    """Check if *start* is available; if not, kill the process on it and return *start*.
+def _find_available_port(start: int, host: str = "127.0.0.1") -> int:
+    """Check if *start* is available on *host*; if not, reclaim it and return *start*.
 
     The auto-increment behaviour is intentionally removed — the server always
     claims the requested port.  If killing fails a RuntimeError is raised.
+
+    The probe binds the address the server is about to bind, with the server's
+    own socket options (port_takeover._bindable). It used to bind 127.0.0.1
+    with SO_REUSEADDR whatever the host, so a stale server on TINA4_HOST went
+    unseen and the real bind died with "address already in use"; on Windows,
+    where a specific-address bind succeeds beside a wildcard listener, every
+    0.0.0.0 server missed its takeover that way.
     """
-    import socket
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", start))
-        s.close()
-        return start
-    except OSError:
+    from tina4_python.core.port_takeover import _bindable
+    if not _bindable(host, start):
         _kill_port(start)
-        return start
+    return start
 
 
 #: ADR-0070: a CI runner sets one of these. It counts as set when its value,
@@ -4746,7 +4747,7 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
     host, port = resolve_config(cli_host=host, cli_port=port)
 
     # Claim the requested port — reclaim it only from a stale Tina4 dev server
-    port = _find_available_port(port)
+    port = _find_available_port(port, host)
 
     # Record THIS process as the Tina4 dev server on this port, so a later
     # `tina4 serve` can identify it as reclaimable (the identity signal behind

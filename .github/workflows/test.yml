@@ -135,6 +135,8 @@ jobs:
       TINA4_TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672
       TINA4_TEST_KAFKA_URL: localhost:9092
       TINA4_KAFKA_BROKERS: localhost:9092
+      # MinIO (S3) started by the "Build and start MinIO" step below.
+      TINA4_TEST_S3_URL: http://localhost:9100
       # MQTT 3.1.1 brokers started by the "Start MQTT brokers" step below;
       # TINA4_TEST_MQTT_CA_FILE is injected there once the certs are generated.
       TINA4_TEST_MQTT_URL: mqtt://127.0.0.1:1883
@@ -205,7 +207,7 @@ jobs:
         run: docker run -d --name tina4-cache-redis-auth -p 6381:6379 redis:7-alpine redis-server --requirepass s3cret
 
       # MinIO for the live S3 storage tests (tests/test_realtime_files.py dials
-      # localhost:9100). S3 is an always-provisioned service under the ADR-0069
+      # TINA4_TEST_S3_URL = localhost:9100). S3 is an always-provisioned service under the ADR-0069
       # gate, so an unreachable MinIO fails the run instead of skipping green.
       # GHA services can't pass `server /data`, so run it as a plain container.
       # The official community image is no longer published. Build the official

@@ -251,11 +251,13 @@ def _port_holders(port: int) -> list[str]:
 
 
 def _bindable(host: str, port: int) -> bool:
-    """True when a plain TCP listener on *host*:*port* binds right now.
+    """True when a TCP socket on *host*:*port* binds right now.
 
     SO_REUSEADDR off Windows only, as the server's own bind does: on POSIX it
     lets a TIME_WAIT leftover pass but still fails against a live listener;
-    on Windows it would let the probe bind over a live listener.
+    on Windows it would let the probe bind over a live listener. Bind only, no
+    listen(): a listening probe accepts, then drops, any client that connects
+    in that window.
     """
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     try:
@@ -263,7 +265,6 @@ def _bindable(host: str, port: int) -> bool:
             if sys.platform != "win32":
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((host.strip("[]"), port))
-            probe.listen(1)
     except (OSError, ValueError, OverflowError):
         return False
     return True

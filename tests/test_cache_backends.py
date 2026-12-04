@@ -19,19 +19,48 @@ SQLite backend.
 import os
 import socket
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
 from tina4_python.cache import _create_backend, _RedisBackend
 
+# The live services come from the canonical TINA4_TEST_* names (ADR-0038); the
+# CI ports are only the fallback. A host that runs them elsewhere (the lab on
+# 241xx) sets the names: hard-coded ports here dialled nothing there.
+REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL") or "redis://localhost:6379"
+VALKEY_URL = os.environ.get("TINA4_TEST_VALKEY_URL") or "valkey://localhost:6380"
+MEMCACHED_URL = os.environ.get("TINA4_TEST_MEMCACHED_URL") or "memcached://localhost:11211"
+MONGO_URI = os.environ.get("TINA4_TEST_MONGO_URI") or "mongodb://localhost:27017"
+REDIS_AUTH_URL = os.environ.get("TINA4_TEST_REDIS_AUTH_URL") or "redis://:s3cret@localhost:6381"
 
-def _reachable(host: str, port: int) -> bool:
+
+def _address(url: str) -> tuple:
+    parts = urlsplit(url)
+    return parts.hostname or "localhost", parts.port
+
+
+def _with_scheme(url: str, scheme: str) -> str:
+    """The same server under the backend's own scheme (valkey speaks RESP)."""
+    return urlunsplit((scheme,) + tuple(urlsplit(url))[1:])
+
+
+def _with_password(url: str, password: str) -> str:
+    parts = urlsplit(url)
+    netloc = f":{password}@{parts.hostname}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _reachable(url: str) -> bool:
     try:
-        s = socket.create_connection((host, port), timeout=1)
+        s = socket.create_connection(_address(url), timeout=1)
         s.close()
         return True
     except OSError:
         return False
+
+
+MEMCACHED = _address(MEMCACHED_URL)
 
 
 def _roundtrip(b, expect_name: str):
@@ -185,32 +214,32 @@ class TestCredentials:
         assert b._username is None and b._password is None
 
 
-@pytest.mark.skipif(not _reachable("localhost", 6379), reason="redis not running")
+@pytest.mark.skipif(not _reachable(REDIS_URL), reason=f"[needs:redis] redis not reachable at {REDIS_URL}")
 def test_redis_backend():
-    b = _create_backend(backend="redis", url="redis://localhost:6379")
+    b = _create_backend(backend="redis", url=REDIS_URL)
     # Must really connect (not silently fall back to file).
     assert b.name() == "redis"
     _roundtrip(b, "redis")
     _ttl_expiry(b)
 
 
-@pytest.mark.skipif(not _reachable("localhost", 6380), reason="valkey not running")
+@pytest.mark.skipif(not _reachable(VALKEY_URL), reason=f"[needs:valkey] valkey not reachable at {VALKEY_URL}")
 def test_valkey_backend():
-    b = _create_backend(backend="valkey", url="valkey://localhost:6380")
+    b = _create_backend(backend="valkey", url=_with_scheme(VALKEY_URL, "valkey"))
     assert b.name() == "valkey"
     _roundtrip(b, "valkey")
     _ttl_expiry(b)
 
 
-@pytest.mark.skipif(not _reachable("localhost", 11211), reason="memcached not running")
+@pytest.mark.skipif(not _reachable(MEMCACHED_URL), reason=f"[needs:memcached] memcached not reachable at {MEMCACHED_URL}")
 def test_memcached_backend():
-    b = _create_backend(backend="memcached", url="memcached://localhost:11211")
+    b = _create_backend(backend="memcached", url=MEMCACHED_URL)
     assert b.name() == "memcached"
     _roundtrip(b, "memcached")
     _ttl_expiry(b)
 
 
-@pytest.mark.skipif(not _reachable("localhost", 11211), reason="memcached not running")
+@pytest.mark.skipif(not _reachable(MEMCACHED_URL), reason=f"[needs:memcached] memcached not reachable at {MEMCACHED_URL}")
 def test_negative_memcached_size_ignores_another_tenants_keys():
     """Regression: `size` reported the WHOLE SERVER's item count.
 
@@ -228,12 +257,12 @@ def test_negative_memcached_size_ignores_another_tenants_keys():
     NO MOCK: a second REAL client writes to the same REAL server, which is
     exactly the shared-tenant situation being asserted about.
     """
-    b = _create_backend(backend="memcached", url="memcached://localhost:11211")
+    b = _create_backend(backend="memcached", url=MEMCACHED_URL)
     b.clear()
     assert b.stats()["size"] == 0
 
     # A DIFFERENT tenant writes to the same server, outside this backend.
-    sock = socket.create_connection(("localhost", 11211), timeout=3)
+    sock = socket.create_connection(MEMCACHED, timeout=3)
     try:
         for i in range(6):
             sock.sendall(b"set other:tenant:%d 0 60 5\r\nhello\r\n" % i)
@@ -257,7 +286,7 @@ def test_negative_memcached_size_ignores_another_tenants_keys():
     assert b.stats()["size"] == 0
 
 
-@pytest.mark.skipif(not _reachable("localhost", 11211), reason="memcached not running")
+@pytest.mark.skipif(not _reachable(MEMCACHED_URL), reason=f"[needs:memcached] memcached not reachable at {MEMCACHED_URL}")
 def test_negative_memcached_clear_does_not_wipe_another_tenants_keys():
     """Regression: `clear()` sent `flush_all` and wiped the WHOLE server.
 
@@ -269,12 +298,12 @@ def test_negative_memcached_clear_does_not_wipe_another_tenants_keys():
     NO MOCK: a second REAL client writes to the same REAL server, and the
     assertion is that its keys SURVIVE our clear().
     """
-    b = _create_backend(backend="memcached", url="memcached://localhost:11211")
+    b = _create_backend(backend="memcached", url=MEMCACHED_URL)
     b.clear()
     b.set("ours", {"a": 1}, 60)
 
     # A DIFFERENT tenant's key, written outside this backend.
-    sock = socket.create_connection(("localhost", 11211), timeout=3)
+    sock = socket.create_connection(MEMCACHED, timeout=3)
     try:
         sock.sendall(b"set other:survivor 0 60 5\r\nhello\r\n")
         sock.recv(100)
@@ -288,7 +317,7 @@ def test_negative_memcached_clear_does_not_wipe_another_tenants_keys():
     assert b.stats()["size"] == 0
 
     # ...and theirs is untouched.
-    sock = socket.create_connection(("localhost", 11211), timeout=3)
+    sock = socket.create_connection(MEMCACHED, timeout=3)
     try:
         sock.sendall(b"get other:survivor\r\n")
         resp = b""
@@ -302,7 +331,7 @@ def test_negative_memcached_clear_does_not_wipe_another_tenants_keys():
     assert b"hello" in resp, "clear() destroyed another tenant's key"
 
     # tidy up after ourselves
-    sock = socket.create_connection(("localhost", 11211), timeout=3)
+    sock = socket.create_connection(MEMCACHED, timeout=3)
     try:
         sock.sendall(b"delete other:survivor\r\n")
         sock.recv(100)
@@ -310,43 +339,43 @@ def test_negative_memcached_clear_does_not_wipe_another_tenants_keys():
         sock.close()
 
 
-@pytest.mark.skipif(not _reachable("localhost", 27017), reason="mongodb not running")
+@pytest.mark.skipif(not _reachable(MONGO_URI), reason=f"[needs:mongo] mongodb not reachable at {MONGO_URI}")
 def test_mongodb_backend():
     pytest.importorskip("pymongo")
-    b = _create_backend(backend="mongodb", url="mongodb://localhost:27017/tina4_cache")
+    b = _create_backend(backend="mongodb", url=MONGO_URI.rstrip("/") + "/tina4_cache")
     assert b.name() == "mongodb"
     _roundtrip(b, "mongodb")
     _ttl_expiry(b)
 
 
-@pytest.mark.skipif(not _reachable("localhost", 6379), reason="redis not running")
+@pytest.mark.skipif(not _reachable(REDIS_URL), reason=f"[needs:redis] redis not reachable at {REDIS_URL}")
 def test_redis_cross_instance_visibility():
     """A value written by one backend instance is visible to a second instance
     pointed at the same server — proof the data lives in Redis, not in-process."""
-    writer = _create_backend(backend="redis", url="redis://localhost:6379")
+    writer = _create_backend(backend="redis", url=REDIS_URL)
     writer.clear()
     writer.set("shared", {"from": "writer"}, 60)
 
-    reader = _create_backend(backend="redis", url="redis://localhost:6379")
+    reader = _create_backend(backend="redis", url=REDIS_URL)
     assert reader.get("shared") == {"from": "writer"}
     writer.clear()
 
 
 # Password-protected Redis from the docker harness (redis-auth, port 6381).
-@pytest.mark.skipif(not _reachable("localhost", 6381), reason="auth redis not running")
+@pytest.mark.skipif(not _reachable(REDIS_AUTH_URL), reason="[needs:redis] the password redis (TINA4_TEST_REDIS_AUTH_URL) is not reachable")
 def test_redis_auth_roundtrip():
     # Real authenticated round-trip — must connect (not fall back to file).
-    b = _create_backend(backend="redis", url="redis://:s3cret@localhost:6381")
+    b = _create_backend(backend="redis", url=REDIS_AUTH_URL)
     assert b.name() == "redis"
     _roundtrip(b, "redis")
     _ttl_expiry(b)
 
 
-@pytest.mark.skipif(not _reachable("localhost", 6381), reason="auth redis not running")
+@pytest.mark.skipif(not _reachable(REDIS_AUTH_URL), reason="[needs:redis] the password redis (TINA4_TEST_REDIS_AUTH_URL) is not reachable")
 def test_redis_wrong_password_falls_back_to_file(tmp_path):
     os.environ["TINA4_CACHE_DIR"] = str(tmp_path)
     try:
-        b = _create_backend(backend="redis", url="redis://:wrongpass@localhost:6381")
+        b = _create_backend(backend="redis", url=_with_password(REDIS_AUTH_URL, "wrongpass"))
         assert b.name() == "file"  # bad auth → graceful fallback, not a no-op
         b.set("k", {"v": 1}, 60)
         assert b.get("k") == {"v": 1}
