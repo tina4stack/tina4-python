@@ -51,7 +51,17 @@ def is_valid_session_id(session_id) -> bool:
     Callers pass UNTRUSTED input here (the session cookie is attacker-chosen),
     so anything that is not a string of the opaque alphabet is rejected.
     """
-    return isinstance(session_id, str) and bool(_SESSION_ID_PATTERN.match(session_id))
+    # fullmatch, not match: "$" also matches before a trailing newline, so
+    # match() let "abc\n" through.
+    return isinstance(session_id, str) and bool(_SESSION_ID_PATTERN.fullmatch(session_id))
+
+
+#: A cookie name must be an HTTP token (RFC 9110 ``tchar``), the same rule the
+#: response cookie API applies (ADR-0068).
+_COOKIE_NAME_PATTERN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+#: Names already logged, so a bad setting is logged once, not on every request.
+_logged_cookie_names: set = set()
 
 
 def session_cookie_name() -> str:
@@ -65,8 +75,25 @@ def session_cookie_name() -> str:
     Keeping this in one place means the default can never drift between the two
     sides: an operator who sets ``TINA4_SESSION_NAME`` renames the cookie on both
     the emit and the parse paths at once.
+
+    A blank value means the default. A value that is not an HTTP token (an
+    ``=``, ``;``, space, line break or any other separator) could never be read
+    back, so it is ignored: the error is logged once and ``tina4_session`` is
+    used instead.
     """
-    return os.environ.get("TINA4_SESSION_NAME", "tina4_session")
+    name = os.environ.get("TINA4_SESSION_NAME", "")
+    if not name:
+        return "tina4_session"
+    if _COOKIE_NAME_PATTERN.fullmatch(name):
+        return name
+    if name not in _logged_cookie_names:
+        _logged_cookie_names.add(name)
+        from tina4_python.debug import Log
+        Log.error(
+            f"Cookie name must be a valid HTTP token [{json.dumps(name)}]: "
+            "TINA4_SESSION_NAME is ignored and the session cookie is named tina4_session"
+        )
+    return "tina4_session"
 
 
 def session_strict_mode() -> bool:
