@@ -21,7 +21,7 @@ import json
 import os
 import socket
 
-from tina4_python.session import SessionHandler
+from tina4_python.session import SessionHandler, session_ttl
 
 
 class RedisSessionHandler(SessionHandler):
@@ -44,7 +44,7 @@ class RedisSessionHandler(SessionHandler):
         self._port = int(config.get("port", os.environ.get(f"TINA4_SESSION_{env}_PORT", "6379")))
         self._password = config.get("password") or os.environ.get(f"TINA4_SESSION_{env}_PASSWORD") or None
         self._db = int(config.get("db", os.environ.get(f"TINA4_SESSION_{env}_DB", "0")))
-        self._ttl = int(config.get("ttl", os.environ.get("TINA4_SESSION_TTL", "3600")))
+        self._ttl = int(config["ttl"]) if "ttl" in config else session_ttl()
         self._prefix = config.get(
             "prefix", os.environ.get(f"TINA4_SESSION_{env}_PREFIX", "tina4:session:")
         )

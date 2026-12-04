@@ -405,7 +405,10 @@ def test_write_failure_logs_and_is_best_effort(log_sink, unreachable_redis):
     flag for a later retry, and is logged."""
     log_sink.mark()
     session = Session(handler=unreachable_redis)
-    session.start("sess-2")
+    # A fresh session: an id kept through a failed read is never written at all
+    # (ADR-0021 s6), so the write path is driven with a session this process
+    # minted.
+    session.start()
     session.set("user_id", 7)
 
     assert session.save() is False

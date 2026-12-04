@@ -24,7 +24,7 @@ import struct
 import threading
 import time
 
-from tina4_python.session import SessionHandler
+from tina4_python.session import SessionHandler, session_ttl
 
 #: One pymongo client per URI for the whole process (#136). Every request builds
 #: a Session and every Session a handler, so a client per handler meant a new
@@ -66,7 +66,7 @@ class MongoDBSessionHandler(SessionHandler):
                      or "mongodb://localhost:27017")
         self._database = config.get("database", os.environ.get("TINA4_SESSION_MONGO_DB", "tina4"))
         self._collection_name = config.get("collection", os.environ.get("TINA4_SESSION_MONGO_COLLECTION", "sessions"))
-        self._ttl = int(config.get("ttl", os.environ.get("TINA4_SESSION_TTL", "3600")))
+        self._ttl = int(config["ttl"]) if "ttl" in config else session_ttl()
 
         self._pymongo_client = None
         self._collection_cache = None
