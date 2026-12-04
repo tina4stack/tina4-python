@@ -43,7 +43,20 @@ from tina4_python import __version__
 
 # Middleware singletons — created once on import
 _cors = CorsMiddleware()
-_rate_limiter = RateLimiter()
+# Built with fixed numbers so importing never reads (or rejects) the environment;
+# _refresh_rate_limit_from_env() applies the policy at startup.
+_rate_limiter = RateLimiter(100, 60)
+
+
+def _refresh_rate_limit_from_env() -> None:
+    """Read the rate-limit policy once, at startup (run(), asgi(), TestClient).
+
+    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT or
+    TINA4_RATE_WINDOW holds a value that cannot work.
+    """
+    from tina4_python.core.rate_limiter import load_policy
+    policy = load_policy()
+    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
 
 
 def _refresh_cors_from_env() -> None:
@@ -1729,12 +1742,15 @@ def _init_session(request: Request) -> None:
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
     """Check rate limit. Returns an error Response if blocked, else None.
 
-    Runs when TINA4_RATE_LIMIT is set (to anything but ``off``, ``false`` or
-    ``0``); TINA4_RATE_WINDOW sets the window. See core/rate_limiter.py.
+    Runs when TINA4_RATE_LIMIT is set (to anything but false, 0, no or off).
+    The policy is read once at startup; health and readiness probes are never
+    counted. See core/rate_limiter.py.
     """
-    _rate_limiter.configure_from_env()
-    if not _rate_limiter.enabled:
+    from tina4_python.core.rate_limiter import current_policy, is_probe
+    policy = current_policy()
+    if not policy.enabled or is_probe(request):
         return None
+    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
     allowed, info = _rate_limiter.check(request.ip)
     _rate_limiter.apply_headers(response, info)
     if not allowed:
@@ -2161,30 +2177,8 @@ def _drive_sync(coro):
     )
 
 
-#: Route-middleware hooks that run AHEAD of the auth gate, so a limiter attached
-#: to one route also counts the requests the gate refuses. Without this a
-#: per-route limiter on a protected route never saw a wrong token.
-PRE_AUTH_HOOKS = ("before_rate_limit",)
-
-
-def _selected_hooks(names: list, hooks) -> list:
-    """The hook names a ``hooks`` filter keeps (see ``_before_pass``)."""
-    if hooks is None:
-        return names
-    keep_listed = hooks[0] == "only"
-    return [name for name in names if (name in hooks[1]) == keep_listed]
-
-
-def _has_selected_hooks(mw_cls, hooks) -> bool:
-    """False when an ``("only", names)`` pass has nothing to run on this class,
-    so the class is not instantiated just to find that out."""
-    if hooks is None or hooks[0] != "only":
-        return True
-    return any(hasattr(mw_cls, name) for name in hooks[1])
-
-
 async def _before_pass(request: Request, response: Response, route: dict,
-                       include_globals: bool, call, hooks=None) -> tuple[Request, Response, bool]:
+                       include_globals: bool, call) -> tuple[Request, Response, bool]:
     """Run class-based before_* middleware methods. Returns (request, response, skip_handler).
 
     Function-style ``async def mw(req, resp, next_handler)`` middleware is
@@ -2212,19 +2206,14 @@ async def _before_pass(request: Request, response: Response, route: dict,
 
     ``call`` decides WHERE each hook runs (#338): ``_call_hook_off_loop`` for
     the dispatcher, ``_call_hook_inline`` for the synchronous entry point.
-
-    ``hooks`` narrows the pass: ``("only", names)`` runs just those hooks,
-    ``("skip", names)`` runs every hook but those. The dispatcher uses it to
-    run ``PRE_AUTH_HOOKS`` before the auth gate and the rest after it.
     """
     from tina4_python.core.middleware import Middleware
     skip = False
     for _mw_cls in _effective_middleware(route, include_globals):
-        # Function middleware is handled by the continuation wrapper instead.
-        if _is_function_middleware(_mw_cls) or not _has_selected_hooks(_mw_cls, hooks):
-            continue
+        if _is_function_middleware(_mw_cls):
+            continue  # Handled by the continuation wrapper instead
         _mw_inst = _mw_cls() if isinstance(_mw_cls, type) else _mw_cls
-        for _attr_name in _selected_hooks(_middleware_method_names(_mw_inst, "before_"), hooks):
+        for _attr_name in _middleware_method_names(_mw_inst, "before_"):
             _mw_method = getattr(_mw_inst, _attr_name)
             try:
                 _mw_result = await call(_mw_method, request, response)
@@ -2289,9 +2278,9 @@ async def _after_pass(request: Request, response: Response, route: dict,
 
 
 async def _run_before_middleware_async(request: Request, response: Response, route: dict,
-                                       include_globals: bool = True, hooks=None) -> tuple[Request, Response, bool]:
+                                       include_globals: bool = True) -> tuple[Request, Response, bool]:
     """The dispatcher's before pass: blocking hooks run off the loop (#338)."""
-    return await _before_pass(request, response, route, include_globals, _call_hook_off_loop, hooks)
+    return await _before_pass(request, response, route, include_globals, _call_hook_off_loop)
 
 
 async def _run_after_middleware_async(request: Request, response: Response, route: dict,
@@ -2937,15 +2926,10 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
             ctx.request, ctx.response, {"middleware": [], "handler": route.get("handler")}
         )
         if not skip:
-            # The route's own rate limiter counts BEFORE the gate (PRE_AUTH_HOOKS).
-            ctx.request, ctx.response, skip = await _run_before_middleware_async(
-                ctx.request, ctx.response, route, include_globals=False, hooks=("only", PRE_AUTH_HOOKS)
-            )
-        if not skip:
             skip = _check_auth(ctx.request, ctx.response, route)
         if not skip:
             ctx.request, ctx.response, skip = await _run_before_middleware_async(
-                ctx.request, ctx.response, route, include_globals=False, hooks=("skip", PRE_AUTH_HOOKS)
+                ctx.request, ctx.response, route, include_globals=False
             )
         if not skip:
             ctx.response = await _invoke_handler_with_middleware(
@@ -4652,6 +4636,15 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     # explicit arguments would leak them into the "argument" precedence tier
     # and make an operator's env unable to override the framework's own guess.
     Log.configure()
+
+    # The rate-limit policy is read once, here. A value that cannot work stops
+    # the boot with a message naming the setting, like the secret check above.
+    from tina4_python.core.rate_limiter import RateLimitConfigError
+    try:
+        _refresh_rate_limit_from_env()
+    except RateLimitConfigError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
 
     # Install a top-level exception hook so uncaught exceptions bubbling
     # out of anything (a route handler, a background task, the event

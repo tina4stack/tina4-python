@@ -539,10 +539,10 @@ class CorsMiddleware:
 class RateLimiterMiddleware:
     """Static rate limiter middleware — tracks requests per IP, returns 429 when exceeded.
 
-    Config via env: TINA4_RATE_LIMIT (default 100; ``off`` switches it off),
-    TINA4_RATE_WINDOW (default 60s). Delegates to the RateLimiter class for the
-    actual sliding window logic. Attached to a route, its ``before_rate_limit``
-    hook runs ahead of the auth gate, so refused credentials are counted too.
+    Config via env: TINA4_RATE_LIMIT (default 100; false, 0, no or off switches
+    it off), TINA4_RATE_WINDOW (default 60s). A value that cannot work raises
+    RateLimitConfigError. Delegates to the RateLimiter class for the actual
+    sliding window logic.
     """
 
     _limiter = None
@@ -558,11 +558,10 @@ class RateLimiterMiddleware:
     @staticmethod
     def before_rate_limit(request, response):
         """Middleware hook — enforces rate limiting before the route handler."""
-        limiter = RateLimiterMiddleware._get_limiter()
-        limiter.configure_from_env()
-        if limiter.switched_off:
+        from tina4_python.core.rate_limiter import current_policy
+        if current_policy().off:
             return request, response
-        return limiter.apply(request, response)
+        return RateLimiterMiddleware._get_limiter().apply(request, response)
 
     @staticmethod
     def check(ip: str):

@@ -4,33 +4,34 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""The rate limiter's default, its off switch, its settings, its place before the
-auth gate, and its size.
+"""The rate limiter's switch, its settings, what it counts, and its size.
 
-The rules, the same in tina4-php, tina4-ruby and tina4-nodejs:
+The rules, the same in tina4-php, tina4-ruby and tina4-nodejs (where the
+limiter is already on by default):
 
-* Setting ``TINA4_RATE_LIMIT`` alone switches the limiter on (default 100
-  requests per 60 seconds per client address); unset or empty means off.
-* ``TINA4_RATE_LIMIT=off`` (or ``false``, or ``0``) switches it off, and that is
-  logged once as "rate limiting disabled".
-* Any other limit that is not a positive whole number, or a window that is not a
-  positive whole number of seconds, is logged once and replaced by the default.
-  It never refuses every request and never switches limiting off.
-* A limiter attached to one route counts the requests the auth gate refuses.
-* The table of client addresses is bounded, and addresses whose window has
-  passed are dropped.
+* Setting ``TINA4_RATE_LIMIT`` alone switches the limiter on; unset or empty
+  means off. ``false``, ``0``, ``no`` or ``off`` switches every limiter that
+  reads it off, and that is logged once (ADR-0101's off list).
+* A limit or window that is not a positive whole number stops startup with a
+  message naming the setting. The policy is read once, at startup.
+* Health and readiness probes are never counted; every other request is,
+  before route matching (a 404 counts).
+* Addresses whose window has passed are swept once a window, and a flood of
+  other addresses never resets a client's count.
 
-Every test here sets the variables it needs. Real requests through the real front
-controller (TestClient), no doubles.
+Real requests through the real front controller (TestClient), no doubles.
 """
+import os
+import subprocess
+import sys
 import time
 
 import pytest
 
 import tina4_python.core.rate_limiter as rate_limiter_module
-import tina4_python.core.server as server
-from tina4_python.core.rate_limiter import RateLimiter
-from tina4_python.core.router import middleware, noauth, post
+from tina4_python.core.middleware import RateLimiterMiddleware
+from tina4_python.core.rate_limiter import RateLimitConfigError, RateLimiter
+from tina4_python.core.router import get, middleware, noauth, post
 from tina4_python.test_client import TestClient
 
 
@@ -40,10 +41,20 @@ async def _login(request, response):
     return response({"error": "wrong password"}, 401)
 
 
-class _RouteLimit:
-    """A route's own limiter, using the framework's hook name and RateLimiter class.
+@middleware(RateLimiterMiddleware)
+@noauth()
+@post("/rl170/registered")
+async def _registered(request, response):
+    return response({"error": "wrong password"}, 401)
 
-    The global limiter is switched off in the route tests, so this one does the counting."""
+
+@get("/rl170/page")
+async def _page(request, response):
+    return response({"ok": True})
+
+
+class _RouteLimit:
+    """A route's own limiter of 5, using the framework's hook name and RateLimiter."""
 
     limiter = None
 
@@ -58,28 +69,34 @@ async def _orders(request, response):
     return response({"ok": True})
 
 
-def _reset_warnings():
-    # getattr: the suite must import against code that has no ledger yet, so a
-    # red is an assertion failure, not an ImportError.
+def _reset():
+    # getattr: the suite must import against code without these, so a red is an
+    # assertion failure, not an ImportError.
+    getattr(rate_limiter_module, "reset_policy", lambda: None)()
     getattr(rate_limiter_module, "_WARNED", set()).clear()
+    RateLimiterMiddleware._limiter = None
 
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv("TINA4_RATE_LIMIT", raising=False)
     monkeypatch.delenv("TINA4_RATE_WINDOW", raising=False)
+    import tina4_python.core.server as server
     server._rate_limiter.reset()
-    _reset_warnings()
+    _reset()
     yield
     server._rate_limiter.reset()
-    _reset_warnings()
+    _reset()
 
 
-def _statuses(count, path="/rl170/login", headers=None):
+def _statuses(count, path="/rl170/login", headers=None, method="post"):
     client = TestClient()
     seen = {}
     for i in range(count):
-        status = client.post(path, json={"password": str(i)}, headers=headers).status
+        if method == "post":
+            status = client.post(path, json={"password": str(i)}, headers=headers).status
+        else:
+            status = client.get(path, headers=headers).status
         seen[status] = seen.get(status, 0) + 1
     return seen
 
@@ -95,81 +112,98 @@ def test_with_no_setting_there_is_no_limiting():
     assert 429 not in _statuses(150)
 
 
-def test_an_empty_setting_is_no_setting(monkeypatch, capfd):
+def test_an_empty_setting_is_no_setting(monkeypatch):
     monkeypatch.setenv("TINA4_RATE_LIMIT", "")
     assert 429 not in _statuses(150)
-    assert _logged(capfd, "TINA4_RATE_LIMIT") == 0
 
 
-def test_the_limit_setting_changes_the_number(monkeypatch):
+def test_the_limit_setting_alone_switches_limiting_on(monkeypatch):
     monkeypatch.setenv("TINA4_RATE_LIMIT", "5")
     assert _statuses(8) == {401: 5, 429: 3}
 
 
-@pytest.mark.parametrize("value", ["off", "false", "0", "OFF"])
-def test_the_off_switch_turns_limiting_off_and_says_so_once(monkeypatch, capfd, value):
+@pytest.mark.parametrize("value", ["false", "0", "no", "off", "OFF", " No "])
+def test_the_off_switch_turns_a_registered_limiter_off_and_says_so_once(monkeypatch, capfd, value):
     monkeypatch.setenv("TINA4_RATE_LIMIT", value)
-    assert 429 not in _statuses(150)
+    assert 429 not in _statuses(150, "/rl170/registered")
     assert _logged(capfd, "rate limiting disabled") == 1
 
 
-# -- values that cannot work fall back to the default and are logged once ------
+# -- values that cannot work stop startup ----------------------------------------
 
-@pytest.mark.parametrize("value", ["-1", "abc", "2.5"])
-def test_a_limit_that_is_not_a_positive_number_uses_the_default(monkeypatch, capfd, value):
+@pytest.mark.parametrize("value", ["-1", "abc", "2.5", "5x"])
+def test_a_limit_that_is_not_a_positive_number_stops_startup(monkeypatch, value):
     monkeypatch.setenv("TINA4_RATE_LIMIT", value)
-    client = TestClient()
-    first = client.post("/rl170/login", json={})
-    assert first.status == 401, f"TINA4_RATE_LIMIT={value!r} refused the first request"
-    assert first.headers.get("x-ratelimit-limit") == "100"
-    assert _statuses(100) == {401: 99, 429: 1}
-    assert _logged(capfd, "TINA4_RATE_LIMIT") == 1, f"TINA4_RATE_LIMIT={value!r} must be logged exactly once"
+    with pytest.raises(RateLimitConfigError, match="TINA4_RATE_LIMIT"):
+        TestClient()
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "abc", ""])
-def test_a_window_that_is_not_a_positive_number_uses_the_default(monkeypatch, capfd, value):
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_a_window_that_is_not_a_positive_number_stops_startup(monkeypatch, value):
     monkeypatch.setenv("TINA4_RATE_LIMIT", "3")
     monkeypatch.setenv("TINA4_RATE_WINDOW", value)
-    assert _statuses(5) == {401: 3, 429: 2}, f"TINA4_RATE_WINDOW={value!r} switched limiting off"
-    assert _logged(capfd, "TINA4_RATE_WINDOW") == (0 if value == "" else 1)
+    with pytest.raises(RateLimitConfigError, match="TINA4_RATE_WINDOW"):
+        TestClient()
 
 
-def test_the_limiter_class_applies_the_same_rule(monkeypatch):
+def test_the_limiter_class_refuses_the_same_values(monkeypatch):
     monkeypatch.setenv("TINA4_RATE_LIMIT", "-1")
-    monkeypatch.setenv("TINA4_RATE_WINDOW", "-5")
-    limiter = RateLimiter()
-    assert (limiter.limit, limiter.window) == (100, 60)
+    with pytest.raises(RateLimitConfigError, match="TINA4_RATE_LIMIT"):
+        RateLimiter()
 
 
-# -- a route limiter counts the requests the auth gate refuses ------------------
-
-@pytest.fixture
-def route_limit_of_five(monkeypatch):
-    monkeypatch.setenv("TINA4_RATE_LIMIT", "off")  # the global limiter is not what counts here
-    limiter = RateLimiter()
-    limiter.limit = 5
-    _RouteLimit.limiter = limiter
-    yield
-    _RouteLimit.limiter = None
+def test_a_real_boot_with_a_bad_limit_exits_naming_the_setting(tmp_path):
+    env = {**os.environ, "TINA4_RATE_LIMIT": "banana", "TINA4_SECRET": "k" * 48, "TINA4_DEBUG": "false"}
+    result = subprocess.run(
+        [sys.executable, "-c", "from tina4_python.core.server import _bootstrap_application; _bootstrap_application()"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TINA4_RATE_LIMIT='banana'" in result.stderr
 
 
-def test_a_route_limiter_counts_requests_that_fail_auth(route_limit_of_five):
-    seen = _statuses(8, "/rl170/orders", headers={"Authorization": "Bearer wrong-token"})
+def test_the_policy_is_read_once_at_startup(monkeypatch):
+    monkeypatch.setenv("TINA4_RATE_LIMIT", "5")
+    client = TestClient()
+    monkeypatch.setenv("TINA4_RATE_LIMIT", "1000")  # not re-read per request
+    seen = {}
+    for i in range(8):
+        status = client.post("/rl170/login", json={}).status
+        seen[status] = seen.get(status, 0) + 1
     assert seen == {401: 5, 429: 3}
 
 
-def test_a_route_limiter_counts_once_per_request_that_passes_auth(route_limit_of_five):
+# -- what is counted -------------------------------------------------------------
+
+def test_health_and_readiness_probes_are_never_counted(monkeypatch):
+    monkeypatch.setenv("TINA4_RATE_LIMIT", "2")
+    client = TestClient()
+    for path in ("/__health", "/health", "/__health/", "/__ready", "/ready"):
+        for _ in range(4):
+            response = client.get(path)
+            assert response.status != 429, f"{path} was counted"
+            assert response.headers.get("x-ratelimit-limit") is None, f"{path} carried rate-limit headers"
+    # The probes left the client's budget untouched: two requests still pass.
+    assert [client.get("/rl170/page").status for _ in range(3)] == [200, 200, 429]
+
+
+def test_a_request_with_no_route_is_counted(monkeypatch):
+    monkeypatch.setenv("TINA4_RATE_LIMIT", "3")
+    assert _statuses(5, "/rl170/nowhere", method="get") == {404: 3, 429: 2}
+
+
+def test_a_route_limiter_counts_once_per_request_that_passes_auth(monkeypatch):
+    _RouteLimit.limiter = RateLimiter(5, 60)
     from tina4_python.auth import get_token
     token = get_token({"sub": "user-1"})
     seen = _statuses(8, "/rl170/orders", headers={"Authorization": f"Bearer {token}"})
     assert seen == {200: 5, 429: 3}
 
 
-# -- the table of addresses is bounded ----------------------------------------
+# -- the table of addresses ------------------------------------------------------
 
-def test_addresses_whose_window_has_passed_are_dropped(monkeypatch):
-    monkeypatch.setenv("TINA4_RATE_WINDOW", "1")
-    limiter = RateLimiter()
+def test_addresses_whose_window_has_passed_are_dropped():
+    limiter = RateLimiter(5, 1)
     for i in range(500):
         limiter.check(f"2001:db8::{i:x}")
     time.sleep(1.3)
@@ -177,24 +211,22 @@ def test_addresses_whose_window_has_passed_are_dropped(monkeypatch):
     assert len(limiter._requests) == 1
 
 
-def test_the_table_of_addresses_has_an_upper_bound():
-    limiter = RateLimiter()
-    cap = getattr(RateLimiter, "MAX_TRACKED", 10_000)
-    for i in range(cap + 50):
+def test_a_flood_of_other_addresses_never_resets_a_count():
+    limiter = RateLimiter(3, 60)
+    for _ in range(3):
+        assert limiter.check("203.0.113.9")[0]
+    for i in range(12_000):
         limiter.check(f"2001:db8::{i >> 16:x}:{i & 0xffff:x}")
-    assert len(limiter._requests) <= cap
+    assert limiter.check("203.0.113.9")[0] is False
 
 
 # -- importing the framework prints nothing ------------------------------------
 
 @pytest.mark.parametrize("value", ["off", "abc"])
-def test_importing_the_server_prints_nothing_for_a_logged_setting(value):
+def test_importing_the_server_prints_nothing_and_does_not_fail(value):
     """The server's limiter is built at import. A CLI command that prints JSON
-    (``tina4python commands --json``) must not find a log line on its stdout:
-    the setting is logged when the limiter is first used, not at import."""
-    import os
-    import subprocess
-    import sys
+    (``tina4python commands --json``) must not find a log line on its stdout,
+    and must not fail on a setting only the server reads."""
     env = {**os.environ, "TINA4_RATE_LIMIT": value}
     result = subprocess.run(
         [sys.executable, "-c", "import tina4_python.core.server"],
