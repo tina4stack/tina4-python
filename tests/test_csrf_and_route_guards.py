@@ -170,3 +170,16 @@ def test_the_sample_settings_file_states_the_csrf_default_the_code_uses(monkeypa
     Middleware._global_middleware = []
     assert attach_csrf_from_env() is False
     assert CsrfMiddleware not in Middleware._global_middleware
+
+
+# ── The Swagger document says what the gate does ──────────────────────────────
+
+def test_swagger_documents_a_guarded_public_route_as_needing_a_token():
+    from tina4_python.swagger import Swagger
+    _guarded_routes()
+    spec = Swagger().generate(Router.get_routes())
+    for path, method in (("/purge-a", "post"), ("/purge-b", "post"), ("/purge-c", "post"),
+                         ("/purge-p", "post"), ("/report-c", "get"), ("/purge-o", "post")):
+        operation = spec["paths"][path][method]
+        assert operation.get("security"), (path, operation.get("security"))
+        assert "401" in operation["responses"], path

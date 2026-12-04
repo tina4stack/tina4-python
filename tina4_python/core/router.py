@@ -404,15 +404,17 @@ class Router:
         # .secure()/.role()/.can() lock every method; .no_auth()/@noauth()
         # open every method.
         auth_write_methods = False
-        if "auth_required" in options:
-            auth_required = options["auth_required"]
-        elif hasattr(handler, "_required_roles") or hasattr(handler, "_required_perms"):
+        if getattr(handler, "_required_roles", None) or getattr(handler, "_required_perms", None):
             # A role/permission guard (Feature 138) implies auth — a guarded GET
             # still requires a token, and so does a guarded route also marked
-            # @noauth(). This branch only fires in the unusual innermost-order
+            # @noauth() or registered with auth_required=False: the gate asks
+            # for a token, so the route (and the Swagger document read from it)
+            # must say so. This branch only fires in the unusual innermost-order
             # case (guard BELOW @get); the documented order puts the guard
             # ABOVE, where it flips auth_required via the RouteRef.
             auth_required = True
+        elif "auth_required" in options:
+            auth_required = options["auth_required"]
         elif hasattr(handler, "_noauth"):
             auth_required = False
         elif hasattr(handler, "_secured"):
