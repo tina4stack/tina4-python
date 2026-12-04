@@ -9,6 +9,8 @@
 #
 # Every request here goes through the real dispatcher (TestClient), with the
 # CSRF middleware attached the way TINA4_CSRF=true attaches it at boot.
+import os
+
 import pytest
 
 from tina4_python.auth import Auth
@@ -18,15 +20,30 @@ from tina4_python.test_client import TestClient
 
 SECRET = "csrf-and-guards-secret-0123456789abcdef"
 API_KEY = "K" * 40
+_ENV_KEYS = ("TINA4_CSRF", "TINA4_SECRET", "TINA4_API_KEY", "TINA4_SESSION_PATH")
 
 
 @pytest.fixture(autouse=True)
-def _app(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("TINA4_CSRF", "true")
-    monkeypatch.setenv("TINA4_SECRET", SECRET)
-    monkeypatch.setenv("TINA4_API_KEY", API_KEY)
-    monkeypatch.setenv("TINA4_SESSION_PATH", str(tmp_path / "sessions"))
+def _env(tmp_path):
+    """Real settings for each test, put back as they were afterwards."""
+    saved = {key: os.environ.get(key) for key in _ENV_KEYS}
+    cwd = os.getcwd()
+    os.chdir(tmp_path)
+    os.environ.update({
+        "TINA4_CSRF": "true", "TINA4_SECRET": SECRET, "TINA4_API_KEY": API_KEY,
+        "TINA4_SESSION_PATH": str(tmp_path / "sessions"),
+    })
+    yield
+    os.chdir(cwd)
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
+def _app(_env):
     Router.clear()
     saved = list(Middleware.get_global())
     Middleware._global_middleware = []
@@ -128,9 +145,9 @@ def _guarded_routes():
     ("post", "/purge-a"), ("post", "/purge-b"), ("post", "/purge-c"),
     ("post", "/purge-p"), ("get", "/report-c"), ("post", "/purge-o"),
 ])
-def test_a_guarded_route_marked_public_still_refuses_an_anonymous_caller(method, path, monkeypatch):
+def test_a_guarded_route_marked_public_still_refuses_an_anonymous_caller(method, path):
     # The form-token check is switched off so only the route gate decides.
-    monkeypatch.setenv("TINA4_CSRF", "false")
+    os.environ["TINA4_CSRF"] = "false"
     _guarded_routes()
     client = TestClient()
     r = client.get(path) if method == "get" else client.post(path, json={})
@@ -139,8 +156,8 @@ def test_a_guarded_route_marked_public_still_refuses_an_anonymous_caller(method,
 
 
 @pytest.mark.parametrize("path", ["/purge-a", "/purge-b", "/purge-c"])
-def test_a_guarded_route_marked_public_admits_the_right_role_and_refuses_the_wrong_one(path, monkeypatch):
-    monkeypatch.setenv("TINA4_CSRF", "false")
+def test_a_guarded_route_marked_public_admits_the_right_role_and_refuses_the_wrong_one(path):
+    os.environ["TINA4_CSRF"] = "false"
     _guarded_routes()
     client = TestClient()
     admin = Auth.get_token_static({"sub": "a", "roles": ["admin"]})
@@ -159,14 +176,14 @@ def test_the_route_list_reports_a_guarded_public_route_as_needing_a_token():
 
 # ── The sample settings file states the default the code uses ────────────────
 
-def test_the_sample_settings_file_states_the_csrf_default_the_code_uses(monkeypatch):
+def test_the_sample_settings_file_states_the_csrf_default_the_code_uses():
     from pathlib import Path
     example = Path(__file__).resolve().parent.parent / "example" / ".env.example"
     lines = [ln for ln in example.read_text(encoding="utf-8").splitlines() if "TINA4_CSRF=" in ln]
     assert lines == [lines[0]] and lines[0].startswith("# TINA4_CSRF=false"), lines
     assert "off by default" in lines[0]
 
-    monkeypatch.delenv("TINA4_CSRF")
+    os.environ.pop("TINA4_CSRF")
     Middleware._global_middleware = []
     assert attach_csrf_from_env() is False
     assert CsrfMiddleware not in Middleware._global_middleware
