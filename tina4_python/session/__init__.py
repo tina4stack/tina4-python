@@ -457,6 +457,9 @@ class Session:
         #: cookie is sent: the browser keeps the cookie it holds and resumes
         #: once the store answers.
         self._unconfirmed: bool = False
+        #: True once destroy() ran in this request: the one case the response
+        #: tells the browser to drop the cookie (ADR-0087).
+        self._destroyed: bool = False
         # Backend-failure policy (parity across all 4 frameworks): a backend
         # that becomes unreachable mid-request must NEVER take the whole app
         # down with it, and must NEVER fail silently. The default is
@@ -859,6 +862,13 @@ class Session:
         if self._session_id:
             self._safe_destroy(self._session_id)
             self._forget()
+            self._destroyed = True
+
+    def is_destroyed(self) -> bool:
+        """Whether destroy() ran in this request. Only then does the response
+        carry an expired cookie; a session save() found ended by another request
+        is forgotten with no cookie at all (ADR-0087)."""
+        return self._destroyed
 
     def regenerate(self) -> str | None:
         """Regenerate session ID (prevents fixation attacks).

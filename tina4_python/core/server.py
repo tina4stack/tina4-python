@@ -3146,8 +3146,12 @@ def _session_needs_cookie(session) -> bool:
 
 
 def _session_ended_in_browser(session) -> bool:
-    """Whether the request brought a session cookie and ended that session:
-    the session has no id left, and a cookie for one arrived."""
+    """Whether the request brought a session cookie and called destroy() on that
+    session. A session save() found ended by another request is forgotten with
+    no cookie (ADR-0087)."""
+    destroyed = getattr(session, "is_destroyed", None)
+    if not (callable(destroyed) and destroyed()):
+        return False
     sid = getattr(session, "session_id", None)
     # A session whose id was kept through a failed store read gets no cookie at
     # all, not even an expiring one (ADR-0021 s6).
@@ -3185,9 +3189,8 @@ def _stage_session_save(ctx: DispatchContext) -> None:
                     "set-cookie", session.cookie_header(request=ctx.request)
                 )
             elif _session_ended_in_browser(session):
-                # The request ended the session its cookie named (destroy(), or
-                # a save that found another request had ended it): an expired
-                # cookie, so the browser stops presenting the dead id.
+                # The request called destroy() on the session its cookie named:
+                # an expired cookie, so the browser stops presenting the dead id.
                 ctx.response.header(
                     "set-cookie", session.clear_cookie_header(request=ctx.request)
                 )

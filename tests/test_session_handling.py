@@ -59,6 +59,15 @@ def _register_routes():
         request.session.destroy()
         return response({"logged_out": True})
 
+    @get("/session-handling/ended-elsewhere")
+    async def _ended_elsewhere(request, response):
+        # Another request logs this session out while this one is in flight.
+        other = Session()
+        other.start(request.session.session_id)
+        other.destroy()
+        request.session.set("late", 1)
+        return response({"ok": True})
+
     @get("/session-handling/fresh-logout")
     async def _fresh_logout(request, response):
         request.session.set("x", 1)
@@ -171,6 +180,13 @@ def test_destroy_sends_a_cookie_that_ends_the_session_in_the_browser():
     assert cleared is not None, logout.get_all("set-cookie")
     assert _pair(cleared) == "tina4_session="
     assert "Max-Age=0" in _attrs(cleared), cleared
+
+
+def test_a_session_ended_by_another_request_is_forgotten_with_no_cookie(_session_env):
+    cookie = _session_cookie(_send("/session-handling/touch"))
+    reply = _send("/session-handling/ended-elsewhere", headers={"Cookie": _pair(cookie)})
+    assert reply.get_all("set-cookie") == []
+    assert list(_session_env.glob("*.json")) == []
 
 
 def test_destroy_of_a_session_the_browser_never_held_sends_no_cookie():
