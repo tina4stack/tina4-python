@@ -14,9 +14,14 @@ auth gate and file Session.
 """
 import base64
 import json
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -30,6 +35,7 @@ from tina4_python.test_client import TestClient
 
 CLIENT_ID = "client-1"
 SUBJECT = "subject-1"
+REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 
 
 def _b64(raw: bytes) -> str:
@@ -41,6 +47,7 @@ def _uint(value: int) -> str:
 
 
 SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 def _jwk(key, kid):
@@ -187,6 +194,8 @@ def test_introspection_mode_accepts_a_properly_signed_id_token(app, provider):
 
 
 @pytest.mark.parametrize("label,make,error", [
+    ("unsigned", lambda p: lambda n: sign(p.claims(n), alg="none"), "algorithm is not allowed"),
+    ("signed by an unpublished key", lambda p: lambda n: sign(p.claims(n), key=OTHER_KEY), "signature is invalid"),
     ("from another issuer", lambda p: lambda n: sign(p.claims(n, iss="https://issuer.invalid")), "issuer mismatch"),
     ("for another audience", lambda p: lambda n: sign(p.claims(n, aud="another-app")), "audience mismatch"),
     ("for another authorized party", lambda p: lambda n: sign(p.claims(n, azp="another-app")), "authorized party"),
@@ -201,6 +210,68 @@ def test_introspection_mode_refuses_an_id_token(app, provider, label, make, erro
     assert response.status == 400, (label, response.status)
     assert error in response.json()["message"], (label, response.json())
     assert app["client"].get("/me", headers=cookie).status == 401
+
+
+def test_introspection_mode_refetches_the_key_set_for_an_unknown_kid(app, provider):
+    response, _ = sign_in(app, provider)
+    assert response.status == 302 and provider.jwks_fetches == 1
+    provider.keys = [_jwk(OTHER_KEY, "k2")]
+    response, cookie = sign_in(app, provider, token=lambda n: sign(provider.claims(n), key=OTHER_KEY, kid="k2"))
+    assert response.status == 302, response.text()
+    assert provider.jwks_fetches == 2
+    response, _ = sign_in(app, provider, token=lambda n: sign(provider.claims(n), key=OTHER_KEY, kid="k2"))
+    assert response.status == 302 and provider.jwks_fetches == 2, "a known kid is served from the cache"
+
+
+def test_introspection_mode_without_cryptography_verifies_rs256_with_the_standard_library(provider):
+    """A real interpreter with no site-packages signs in against the real provider."""
+    body = textwrap.dedent("""
+        import importlib.util, json, sys
+        assert importlib.util.find_spec("cryptography") is None, "CONTROL: cryptography still importable"
+        from urllib.parse import parse_qs, urlparse
+        from urllib.request import Request, urlopen
+        from tina4_python.sso import Sso, SsoError
+
+        class Session(dict):
+            def set(self, key, value): self[key] = value
+            def save(self): pass
+            def delete(self, key): self.pop(key, None)
+            def regenerate(self): pass
+
+        issuer, = sys.argv[1:]
+        for label in ("good", "forged"):
+            sso = Sso(issuer=issuer, client_id="client-1", client_secret="s3cret",
+                      redirect_uri="http://127.0.0.1:7145/auth/callback")
+            session = Session()
+            query = parse_qs(urlparse(sso.login(session)).query)
+            urlopen(Request(issuer + "/__sign", data=json.dumps(
+                {"nonce": query["nonce"][0], "forged": label == "forged"}).encode())).read()
+            try:
+                result = sso.callback(session, {"state": query["state"][0], "code": "abc"})
+                print(label, "ACCEPTED", result["identity"]["subject"])
+            except SsoError as error:
+                print(label, "REFUSED", error)
+    """)
+
+    original = provider.server.RequestHandlerClass.do_POST
+
+    def do_post(handler):
+        if handler.path == "/__sign":
+            request = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+            key = OTHER_KEY if request["forged"] else SIGNING_KEY
+            provider.id_token = sign(provider.claims(request["nonce"]), key=key)
+            return handler._json({})
+        return original(handler)
+
+    provider.server.RequestHandlerClass.do_POST = do_post
+    env = {**os.environ, "PYTHONPATH": REPO_ROOT}
+    env.pop("TINA4_SSO_VERIFY", None)
+    proc = subprocess.run([sys.executable, "-S", "-c", body, provider.issuer], env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0] == f"good ACCEPTED {SUBJECT}", proc.stdout
+    assert lines[1].startswith("forged REFUSED") and "signature is invalid" in lines[1], proc.stdout
 
 
 # ── the callback state ───────────────────────────────────────────────────────

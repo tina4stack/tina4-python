@@ -4,18 +4,20 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""ID-token verification against the provider's JWKS (ADR-0114).
+"""ID-token verification against the provider's JWKS (ADR-0114), in both SSO modes.
 
-TINA4_SSO_VERIFY=jwks checks the signature and the claims. Python's standard
-library has no RSA or ECDSA, so the signature uses the ``cryptography`` package
-when the application has installed it: the same opt-in Auth RS256 uses. Tina4
-never declares it. Introspection mode checks the claims only (verify(...,
-signature=False)), which needs no package. This module only parses and checks;
-the signature maths is cryptography's.
+Signatures are checked with the ``cryptography`` package when the application has
+installed it: the same opt-in Auth RS256 uses. Tina4 never declares it.
+TINA4_SSO_VERIFY=jwks requires it at configuration. Introspection mode (the
+default) must not grow a dependency, so without the package an RS256 ID token is
+verified with the standard library alone (``_rs256_verify_stdlib``: RFC 8017
+RSASSA-PKCS1-v1_5 verification, which re-encodes the expected block and compares
+it whole), and an ES256 one is refused naming the package.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import time
@@ -38,6 +40,44 @@ _CRYPTOGRAPHY_MISSING = (
     "    uv add cryptography       (or: pip install cryptography)\n"
     "Or keep TINA4_SSO_VERIFY=introspection, which needs no package."
 )
+
+
+# DER DigestInfo prefix for SHA-256 (RFC 8017 section 9.2, note 1).
+_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def _rs256_verify_stdlib(n, e, signing_input, signature):
+    """RSASSA-PKCS1-v1_5 / SHA-256 verification (RFC 8017 8.2.2) with stdlib integers.
+
+    Nothing is parsed out of the decrypted block: the expected encoding is built from
+    the message digest and compared with the whole block, so a block with extra or
+    misplaced bytes can never pass.
+    """
+    size = (n.bit_length() + 7) // 8
+    if len(signature) != size:
+        return False
+    value = int.from_bytes(signature, "big")
+    if value >= n:
+        return False
+    digest_info = _SHA256_DIGEST_INFO + hashlib.sha256(signing_input).digest()
+    if size < len(digest_info) + 11:
+        return False
+    expected = b"\x00\x01" + b"\xff" * (size - len(digest_info) - 3) + b"\x00" + digest_info
+    return hmac.compare_digest(pow(value, e, n).to_bytes(size, "big"), expected)
+
+
+class _StdlibRsaKey:
+    """An RSA public key held as integers, for _rs256_verify_stdlib."""
+
+    def __init__(self, n, e):
+        self.n, self.e = n, e
+
+
+def _cryptography_or_none():
+    try:
+        return require_cryptography()
+    except SsoError:
+        return None
 
 
 def require_cryptography():
@@ -171,8 +211,13 @@ class JwksVerifier:
         if not cls._fits(jwk, alg):
             raise SsoError("OIDC ID token signing key does not match its algorithm")
         kty = ALGORITHMS[alg][0]
-        _, _, ec, _, rsa, _ = require_cryptography()
+        primitives = _cryptography_or_none()
+        if primitives is None and kty != "RSA":
+            require_cryptography()  # raises, naming the package and the install command
         try:
+            if primitives is None:
+                return _StdlibRsaKey(_uint(jwk["n"]), _uint(jwk["e"]))
+            _, _, ec, _, rsa, _ = primitives
             if kty == "RSA":
                 return rsa.RSAPublicNumbers(_uint(jwk["e"]), _uint(jwk["n"])).public_key()
             return ec.EllipticCurvePublicNumbers(_uint(jwk["x"]), _uint(jwk["y"]), ec.SECP256R1()).public_key()
@@ -181,6 +226,10 @@ class JwksVerifier:
 
     @staticmethod
     def _check_signature(alg, key, signing_input, signature):
+        if isinstance(key, _StdlibRsaKey):
+            if not _rs256_verify_stdlib(key.n, key.e, signing_input, signature):
+                raise SsoError("OIDC ID token signature is invalid")
+            return
         invalid_signature, hashes, ec, padding, _, encode_dss_signature = require_cryptography()
         try:
             if alg == "RS256":

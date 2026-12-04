@@ -168,11 +168,11 @@ class Sso:
         result = self._request_json(f"{self.issuer}/.well-known/openid-configuration")
         if result.get("issuer") != self.issuer:
             raise SsoError("OIDC discovery issuer does not exactly match configuration")
-        required = ["authorization_endpoint", "token_endpoint"]
+        # Both modes verify the ID token against the provider's keys, so both need
+        # jwks_uri; introspection mode also needs the introspection endpoint.
+        required = ["authorization_endpoint", "token_endpoint", "jwks_uri"]
         if self.verify == "introspection":
             required.append("introspection_endpoint")
-        else:
-            required.append("jwks_uri")
         for key in required:
             if not result.get(key):
                 raise SsoError(f"OIDC discovery is missing {key}")
@@ -219,12 +219,12 @@ class Sso:
             raise SsoError("OIDC token audience mismatch")
         return result
 
-    def _verify_id_token(self, token, nonce=None, signature=True):
+    def _verify_id_token(self, token, nonce=None):
         """The ID token's verified claims, in both modes (ADR-0114, tina4_python.sso_jwks).
 
-        iss, aud/azp, exp, iat, sub and (at sign-in) the nonce. jwks mode also checks the
-        signature against the provider's JWKS; introspection mode leaves the signature
-        to TLS, as the token comes straight from the token endpoint (OIDC Core 3.1.3.7).
+        Signature against the provider's JWKS, then iss, aud/azp, exp, iat, sub and
+        (at sign-in) the nonce. In introspection mode RS256 is verified with the
+        standard library when the cryptography package is not installed.
         """
         if self._jwks_verifier is None:
             from tina4_python.sso_jwks import JwksVerifier
@@ -233,7 +233,7 @@ class Sso:
                 self.issuer, self.client_id, self.clock_skew,
                 lambda: self._request_json(self.discover()["jwks_uri"]), self.jwks_max_age,
             )
-        return self._jwks_verifier.verify(token, nonce, signature)
+        return self._jwks_verifier.verify(token, nonce)
 
     def _with_userinfo(self, claims, access_token, metadata):
         """Merge UserInfo over verified claims, only for the same subject (OIDC Core 5.3.2).
@@ -308,8 +308,7 @@ class Sso:
         access_token, id_token = tokens.get("access_token"), tokens.get("id_token")
         if not access_token or not id_token:
             raise SsoError("OIDC token response is incomplete")
-        claims = self._verify_id_token(id_token, nonce=str(pending.get("nonce", "")),
-                                       signature=self.verify == "jwks")
+        claims = self._verify_id_token(id_token, nonce=str(pending.get("nonce", "")))
         if self.verify == "introspection":
             claims = self._introspected_subject(self._introspect(access_token), claims)
         claims = self._with_userinfo(claims, access_token, self.discover())
@@ -349,7 +348,7 @@ class Sso:
             else:
                 claims = self._introspect(access_token)
                 if tokens.get("id_token"):
-                    claims = self._introspected_subject(claims, self._verify_id_token(tokens["id_token"], signature=False))
+                    claims = self._introspected_subject(claims, self._verify_id_token(tokens["id_token"]))
                 claims = self._with_userinfo(claims, access_token, self.discover())
                 identity = self._normalize(claims)
             stored.update({
