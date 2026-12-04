@@ -43,14 +43,31 @@ SECRET = "token-handling-secret-0123456789abcdef"
 API_KEY = "A" * 40
 
 
+# Every setting a test here changes. The fixture records the real values,
+# sets the baseline, and puts the real values back in its teardown.
+_ENV_NAMES = ("TINA4_SECRET", "TINA4_API_KEY", "TINA4_TOKEN_LIMIT",
+              "TINA4_TOKEN_EXPIRES_IN", "TINA4_JWT_ALGORITHM", "TINA4_DEBUG")
+
+
+def _set_env(name, value):
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+
+
 @pytest.fixture(autouse=True)
-def _env(monkeypatch):
-    monkeypatch.setenv("TINA4_SECRET", SECRET)
-    monkeypatch.setenv("TINA4_API_KEY", API_KEY)
-    monkeypatch.delenv("TINA4_TOKEN_LIMIT", raising=False)
-    monkeypatch.delenv("TINA4_TOKEN_EXPIRES_IN", raising=False)
-    monkeypatch.delenv("TINA4_JWT_ALGORITHM", raising=False)
-    yield
+def _env():
+    saved = {name: os.environ.get(name) for name in _ENV_NAMES}
+    _set_env("TINA4_SECRET", SECRET)
+    _set_env("TINA4_API_KEY", API_KEY)
+    for name in ("TINA4_TOKEN_LIMIT", "TINA4_TOKEN_EXPIRES_IN", "TINA4_JWT_ALGORITHM"):
+        _set_env(name, None)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            _set_env(name, value)
 
 
 async def _echo(request, response):
@@ -186,11 +203,11 @@ def test_form_token_in_the_body_still_falls_through_to_the_session():
 # ── Every minted token expires ─────────────────────────────────
 
 @pytest.mark.parametrize("lifetime", [0, -1])
-def test_lifetime_of_zero_or_less_means_the_configured_default(monkeypatch, lifetime):
+def test_lifetime_of_zero_or_less_means_the_configured_default(lifetime):
     token = Auth().get_token({"sub": "u1"}, expires_in=lifetime)
     assert _lifetime(token) == 3600
     assert TestClient().get("/__tok/secure", headers=_bearer(token)).status == 200
-    monkeypatch.setenv("TINA4_TOKEN_EXPIRES_IN", "5")
+    _set_env("TINA4_TOKEN_EXPIRES_IN", "5")
     for token in (Auth().get_token({"sub": "u1"}, expires_in=lifetime),
                   Auth.get_token_static({"sub": "u1"}, expires_in=lifetime),
                   auth_module.get_token({"sub": "u1"}, expires_in=lifetime),
@@ -200,8 +217,8 @@ def test_lifetime_of_zero_or_less_means_the_configured_default(monkeypatch, life
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "abc", "1.5", " "])
-def test_a_lifetime_setting_that_is_not_a_positive_number_falls_back_to_60(monkeypatch, value):
-    monkeypatch.setenv("TINA4_TOKEN_LIMIT", value)
+def test_a_lifetime_setting_that_is_not_a_positive_number_falls_back_to_60(value):
+    _set_env("TINA4_TOKEN_LIMIT", value)
     assert _lifetime(Auth().get_token({"sub": "u1"})) == 3600
     assert _lifetime(Auth.get_token_static({"sub": "u1"})) == 3600
     from tina4_python.frond.engine import Frond
@@ -213,8 +230,8 @@ def test_a_lifetime_setting_that_is_not_a_positive_number_falls_back_to_60(monke
 # ── One lifetime rule for every helper ─────────────────────────
 
 @pytest.mark.parametrize("name", ["TINA4_TOKEN_EXPIRES_IN", "TINA4_TOKEN_LIMIT"])
-def test_every_mint_helper_honours_the_lifetime_setting(monkeypatch, name):
-    monkeypatch.setenv(name, "5")
+def test_every_mint_helper_honours_the_lifetime_setting(name):
+    _set_env(name, "5")
     p = {"sub": "u1"}
     from tina4_python.frond.engine import Frond
     assert _lifetime(Auth().get_token(p)) == 300
@@ -226,9 +243,9 @@ def test_every_mint_helper_honours_the_lifetime_setting(monkeypatch, name):
     assert _lifetime(Frond().render_string("{{ form_token_value() }}", {})) == 300
 
 
-def test_expires_in_wins_over_token_limit(monkeypatch):
-    monkeypatch.setenv("TINA4_TOKEN_EXPIRES_IN", "5")
-    monkeypatch.setenv("TINA4_TOKEN_LIMIT", "7")
+def test_expires_in_wins_over_token_limit():
+    _set_env("TINA4_TOKEN_EXPIRES_IN", "5")
+    _set_env("TINA4_TOKEN_LIMIT", "7")
     assert _lifetime(Auth.get_token_static({"sub": "u1"})) == 300
 
 
@@ -306,8 +323,8 @@ def test_api_key_check_still_accepts_the_key():
 
 # ── Gallery Auth demo ──────────────────────────────────────────
 
-def test_gallery_auth_demo_token_does_not_open_application_routes(monkeypatch):
-    monkeypatch.setenv("TINA4_DEBUG", "false")
+def test_gallery_auth_demo_token_does_not_open_application_routes():
+    _set_env("TINA4_DEBUG", "false")
     path = os.path.join(os.path.dirname(auth_module.__file__), "..", "gallery", "auth", "src",
                         "routes", "api", "gallery_auth.py")
     spec = importlib.util.spec_from_file_location("gallery_auth_demo", os.path.abspath(path))
