@@ -180,17 +180,18 @@ def test_token_without_nbf_is_unaffected():
     assert auth.valid_token(token) is not None
 
 
-def test_expiry_is_still_enforced_alongside_nbf(monkeypatch):
+def test_expiry_is_still_enforced_alongside_nbf():
     """NEGATIVE: adding nbf must not have displaced the exp check.
 
-    The token is minted two hours ago with a one-minute lifetime, so it has
-    already expired.
+    get_token always stamps its own exp, so the already-expired token is
+    signed here with the real HS256 key.
     """
     auth = Auth(secret=SECRET)
-    real_now = time.time()
-    monkeypatch.setattr(time, "time", lambda: real_now - 7200)
-    token = auth.get_token({"user_id": 1}, expires_in=1)
-    monkeypatch.undo()
+    now = int(time.time())
+    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()  # noqa: E731
+    signing_input = b64(b'{"alg":"HS256","typ":"JWT"}') + "." + b64(
+        json.dumps({"user_id": 1, "iat": now - 660, "exp": now - 600}).encode())
+    token = signing_input + "." + b64(hmac.new(SECRET.encode(), signing_input.encode(), hashlib.sha256).digest())
     assert auth.valid_token(token) is None
 
 

@@ -62,6 +62,10 @@ async def _login(request, response):
     return response({"ok": True})
 
 
+async def _whoami(request, response):
+    return response({"user": getattr(request, "user", None)})
+
+
 async def _sso_login(request, response):
     # A live provider-verified identity, as the SSO callback stores it.
     request.session.set("_tina4_sso", {"identity": {"issuer": "https://id.test", "subject": "s1"},
@@ -76,6 +80,7 @@ def _routes():
     Router.add("GET", "/__tok/admin", _echo).role("admin")
     Router.add("GET", "/__tok/login", _login)
     Router.add("GET", "/__tok/sso-login", _sso_login)
+    Router.add("GET", "/__tok/mw", _whoami, middleware=[AuthMiddleware])
     yield
 
 
@@ -106,14 +111,11 @@ def _session_cookie(client, path="/__tok/login"):
 
 
 def _expired_form_token():
-    # A form token minted an hour ago with a one-minute lifetime.
+    # A form token whose exp passed a minute ago, signed with the real key
+    # (get_token always stamps its own exp).
     import time as _time
-    real = _time.time
-    try:
-        _time.time = lambda: real() - 3600
-        return Auth.get_token_static({"type": "form", "nonce": "n"}, expires_in=1)
-    finally:
-        _time.time = real
+    now = int(_time.time())
+    return _sign(json.dumps({"type": "form", "nonce": "n", "iat": now - 120, "exp": now - 60}))
 
 
 # ── API key as Bearer ──────────────────────────────────────────
@@ -281,17 +283,12 @@ def test_bearer_scheme_is_matched_without_regard_to_case_or_blanks(scheme):
 
 
 def test_auth_middleware_reads_a_lower_case_scheme():
-    from tina4_python.core.response import Response
-
-    class _Req:
-        def __init__(self, headers):
-            self.headers = headers
-            self.user = None
-
     token = Auth.get_token_static({"sub": "u1"})
-    req, res = AuthMiddleware.before_request(_Req({"authorization": "bearer " + token}), Response())
-    assert res.status_code != 401
-    assert req.user["sub"] == "u1"
+    client = TestClient()
+    assert client.get("/__tok/mw").status == 401
+    r = client.get("/__tok/mw", headers={"Authorization": "bearer " + token})
+    assert r.status == 200
+    assert r.json()["user"]["sub"] == "u1"
 
 
 # ── API key comparison ─────────────────────────────────────────
