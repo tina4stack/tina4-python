@@ -3149,6 +3149,11 @@ def _session_ended_in_browser(session) -> bool:
     """Whether the request brought a session cookie and ended that session:
     the session has no id left, and a cookie for one arrived."""
     sid = getattr(session, "session_id", None)
+    # A session whose id was kept through a failed store read gets no cookie at
+    # all, not even an expiring one (ADR-0021 s6).
+    unconfirmed = getattr(session, "is_unconfirmed", None)
+    if callable(unconfirmed) and unconfirmed():
+        return False
     return not sid and bool(getattr(session, "_incoming_cookie", None)) and hasattr(session, "clear_cookie_header")
 
 

@@ -11,8 +11,10 @@ The same cases, with the same names, exist in all four frameworks:
 * the cookie's Secure flag follows X-Forwarded-Proto only when the header comes
   from a proxy listed in TINA4_TRUSTED_PROXIES; TINA4_SESSION_SECURE=true forces
   it on for a TLS proxy that is not listed;
-* a TINA4_SESSION_TTL that is not a whole number above zero (0 included) is
-  replaced by the default 3600, for the stored deadline and the cookie alike;
+* TINA4_SESSION_TTL=0 means never expires on both sides: the record keeps no
+  deadline and the cookie carries no Max-Age, so the browser keeps it until it
+  closes; a value that is not a whole number of zero or more is replaced by the
+  default 3600;
 * ending a session sends a cookie that tells the browser to drop it;
 * every response for a stored session sends the cookie again, so the browser's
   copy slides with the stored deadline;
@@ -136,16 +138,26 @@ def test_session_secure_setting_forces_secure_behind_an_unlisted_proxy(monkeypat
 
 # ── TINA4_SESSION_TTL values ─────────────────────────────────────────────────
 
-@pytest.mark.parametrize("value", ["0", "-1", "abc", "1e3", "12.5", " "])
-def test_ttl_that_is_not_a_whole_number_above_zero_uses_the_default(monkeypatch, value, _session_env):
+def test_ttl_zero_keeps_the_record_and_sends_a_cookie_the_browser_keeps(monkeypatch, _session_env):
+    monkeypatch.setenv("TINA4_SESSION_TTL", "0")
+    first = _send("/session-handling/touch")
+    cookie = _session_cookie(first)
+    assert cookie is not None
+    assert not any(a.lower().startswith(("max-age", "expires")) for a in _attrs(cookie)), cookie
+    stored = [json.loads(f.read_text()) for f in _session_env.glob("*.json")]
+    assert [record["_expires"] for record in stored] == [0]
+    again = _send("/session-handling/read", headers={"Cookie": _pair(cookie)})
+    assert again.json() == {"seen": 1}
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "1e3", "12.5", " "])
+def test_ttl_that_is_not_a_whole_number_uses_the_default(monkeypatch, value):
     monkeypatch.setenv("TINA4_SESSION_TTL", value)
     first = _send("/session-handling/touch")
     assert first.json() == {"seen": 1}
     cookie = _session_cookie(first)
     assert cookie is not None
     assert "Max-Age=3600" in _attrs(cookie), cookie
-    stored = [json.loads(f.read_text())["_expires"] for f in _session_env.glob("*.json")]
-    assert len(stored) == 1 and 3590 < stored[0] - time.time() <= 3600, stored
     again = _send("/session-handling/read", headers={"Cookie": _pair(cookie)})
     assert again.json() == {"seen": 1}
 
@@ -186,21 +198,23 @@ class _ReadFailsStore(FileSessionHandler):
         return super().read(session_id)
 
 
-def test_a_client_chosen_id_is_not_adopted_when_the_store_read_fails(_session_env):
+def test_a_failed_read_keeps_the_cookie_id_and_writes_nothing_under_it(_session_env):
     chosen = "ClientChosenSessionId0001"
     _ReadFailsStore.failing = True
     try:
         session = Session(handler=_ReadFailsStore(str(_session_env)))
-        assert session.start(chosen) != chosen
+        assert session.start(chosen) == chosen      # not rotated (ADR-0021 s6)
+        assert session.is_unconfirmed()
         session.set("user", "alice")
-        _ReadFailsStore.failing = False
-        session.save()
+        _ReadFailsStore.failing = False             # the store answers again
+        assert session.save() is False              # ...and still nothing is written
+        assert not session.is_stored()              # so no cookie goes out
     finally:
         _ReadFailsStore.failing = False
 
+    assert not _record(_session_env, chosen).exists()
     later = Session(handler=_ReadFailsStore(str(_session_env)))
-    assert later.start(chosen) != chosen
-    assert later.all() == {}
+    assert later.start(chosen) != chosen            # the store never issued it
 
 
 def test_a_failed_read_leaves_the_users_real_session_untouched(_session_env):
@@ -212,16 +226,108 @@ def test_a_failed_read_leaves_the_users_real_session_untouched(_session_env):
     _ReadFailsStore.failing = True
     try:
         blip = Session(handler=_ReadFailsStore(str(_session_env)))
-        blip.start(sid)
+        assert blip.start(sid) == sid
         blip.set("theme", "dark")
         _ReadFailsStore.failing = False
-        blip.save()
+        assert blip.save() is False
+        # The browser's cookie is unchanged: no Set-Cookie for this session.
+        assert not blip.is_stored() and blip.is_unconfirmed()
     finally:
         _ReadFailsStore.failing = False
 
     after = Session(handler=_ReadFailsStore(str(_session_env)))
     assert after.start(sid) == sid
     assert after.all() == {"user": "alice"}
+
+
+# Through the real pipeline, with a real failing read: a directory where the
+# record's file should be. Removing it mid-request is the store answering again.
+
+def _record(store, sid):
+    import hashlib
+    return store / f"{hashlib.sha256(sid.encode()).hexdigest()}.json"
+
+
+_RECOVER = []
+
+
+def _register_outage_routes():
+    @get("/session-handling/outage-write")
+    async def _outage_write(request, response):
+        request.session.set("theme", "dark")
+        for recover in _RECOVER:
+            recover()
+        return response({"id": request.session.session_id})
+
+    @get("/session-handling/outage-logout")
+    async def _outage_logout(request, response):
+        kept = request.session.session_id
+        request.session.destroy()
+        return response({"id": kept})
+
+
+def _block(store, sid):
+    record = _record(store, sid)
+    aside = record.with_name(record.name + ".aside")
+    if record.exists():
+        record.rename(aside)
+    record.mkdir(parents=True)
+
+    def recover():
+        record.rmdir()
+        if aside.exists():
+            aside.rename(record)
+    return recover
+
+
+@pytest.mark.parametrize("write", ["fails", "works"])
+def test_a_failed_read_request_neither_saves_nor_sends_a_cookie(_session_env, write):
+    _register_outage_routes()
+    first = _send("/session-handling/touch")
+    sid = _pair(_session_cookie(first)).split("=", 1)[1]
+    recover = _block(_session_env, sid)
+    if write == "works":
+        _RECOVER.append(recover)
+    try:
+        reply = _send("/session-handling/outage-write", headers={"Cookie": f"tina4_session={sid}"})
+    finally:
+        _RECOVER.clear()
+    assert reply.json() == {"id": sid}                       # the id is not rotated
+    assert reply.get_all("set-cookie") == []                 # no cookie of any kind
+    if write == "fails":
+        recover()
+    assert json.loads(_record(_session_env, sid).read_text())["_data"] == {"seen": 1}
+
+
+@pytest.mark.parametrize("write", ["fails", "works"])
+def test_a_failed_read_request_stores_nothing_under_a_client_chosen_id(_session_env, write):
+    _register_outage_routes()
+    chosen = "ClientChosenSessionId0001"
+    _session_env.mkdir(parents=True, exist_ok=True)
+    recover = _block(_session_env, chosen)
+    if write == "works":
+        _RECOVER.append(recover)
+    try:
+        reply = _send("/session-handling/outage-write", headers={"Cookie": f"tina4_session={chosen}"})
+    finally:
+        _RECOVER.clear()
+    if write == "fails":
+        recover()
+    assert reply.get_all("set-cookie") == []
+    assert not _record(_session_env, chosen).exists()
+
+
+def test_a_logout_during_a_failed_read_sends_no_cookie(_session_env):
+    _register_outage_routes()
+    first = _send("/session-handling/touch")
+    sid = _pair(_session_cookie(first)).split("=", 1)[1]
+    recover = _block(_session_env, sid)
+    try:
+        reply = _send("/session-handling/outage-logout", headers={"Cookie": f"tina4_session={sid}"})
+    finally:
+        recover()
+    assert reply.json() == {"id": sid}
+    assert reply.get_all("set-cookie") == []
 
 
 # ── The file store's two names ───────────────────────────────────────────────

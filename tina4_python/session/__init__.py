@@ -99,23 +99,24 @@ def session_ttl() -> int:
     never disagree about it:
 
     * unset or blank: 3600;
-    * a whole number above zero: that many seconds;
-    * anything else (``0``, ``-1``, ``abc``, ``1e3``, ``12.5``): 3600, with one
-      warning naming the setting. ``0`` used to keep the record for ever while
-      the cookie went out with ``Max-Age=0`` (deleted at once); a negative
-      lifetime did the same, and text broke every request.
+    * a whole number of zero or more: that many seconds. ``0`` means the session
+      never expires: the record keeps no deadline and the cookie carries no
+      Max-Age, so the browser keeps it until it closes;
+    * anything else (``-1``, ``abc``, ``1e3``, ``12.5``): 3600, with one warning
+      naming the setting. A negative lifetime would hand the browser a cookie it
+      deletes at once, and text used to break every request.
     """
     raw = os.environ.get("TINA4_SESSION_TTL")
     if raw is None or raw.strip() == "":
         return DEFAULT_SESSION_TTL
     value = raw.strip()
-    if value.isascii() and value.isdigit() and int(value) > 0:
+    if value.isascii() and value.isdigit():
         return int(value)
     if raw not in _ttl_warned:
         _ttl_warned.add(raw)
         from tina4_python.debug import Log
         Log.warning(
-            f"TINA4_SESSION_TTL={raw!r} is not a whole number of seconds above 0; "
+            f"TINA4_SESSION_TTL={raw!r} is not a whole number of seconds (0 or more); "
             f"using {DEFAULT_SESSION_TTL}"
         )
     return DEFAULT_SESSION_TTL
@@ -242,7 +243,7 @@ class FileSessionHandler(SessionHandler):
                 f.unlink(missing_ok=True)
                 return {}
             return data.get("_data", {})
-        except PermissionError:
+        except (PermissionError, IsADirectoryError):
             # Not "no such session": the record is there and could not be read.
             # Reported as a failed read, so this request neither ends the
             # session nor takes the client's id.
@@ -450,6 +451,12 @@ class Session:
         #: True when the LAST backend read raised rather than returning a miss.
         #: Lets start() tell "no such session" from "the store is unreachable".
         self._last_read_failed: bool = False
+        #: True when start() kept the cookie's id because the store did not
+        #: answer the read (ADR-0021 s6). The store has not confirmed the id, so
+        #: for the rest of this request nothing is written under it and no
+        #: cookie is sent: the browser keeps the cookie it holds and resumes
+        #: once the store answers.
+        self._unconfirmed: bool = False
         # Backend-failure policy (parity across all 4 frameworks): a backend
         # that becomes unreachable mid-request must NEVER take the whole app
         # down with it, and must NEVER fail silently. The default is
@@ -563,10 +570,10 @@ class Session:
         """Read through the backend, recording WHY an empty result came back.
 
         ``_last_read_failed`` distinguishes "the store answered, and has no such
-        session" from "the store did not answer at all". save() and
-        regenerate() act on it: with no answer they cannot tell whether the
-        record still exists, so they write nothing. start() adopts neither: an
-        id the store did not confirm is never taken from the client.
+        session" from "the store did not answer at all". Strict mode must only
+        discard an id on the first: treating an outage as "unknown id" rotates
+        the session id on every request while the backend is down, which logs
+        every user out over a blip and orphans their stored sessions.
         """
         self._last_read_failed = False
         try:
@@ -622,26 +629,30 @@ class Session:
         if session_id is not None and not is_valid_session_id(session_id):
             session_id = None
 
+        self._unconfirmed = False
         if session_id:
             existing = self._safe_read(session_id)
-            if existing:
+            if existing or self._last_read_failed:
+                # Adopt when the store HAS the session, and also when the store
+                # could not be reached: an outage is not evidence the id is
+                # unknown, and rotating on it would log every user out over a
+                # blip. The backend-failure policy is degrade, not rotate
+                # (ADR-0021 s6).
                 self._session_id = session_id
                 self._data = existing
                 self._dirty = False
-                self._stored = True
+                self._stored = bool(existing)
+                # An id kept through a failed read is not confirmed by the
+                # store. Nothing is written under it for this request and no
+                # cookie goes out: a save would write a near-empty record over
+                # the user's real one, or store an id the client chose.
+                self._unconfirmed = not existing
                 self._loaded = _fingerprints(existing)
                 self._cleared = False
                 self._ended = False
                 return self._session_id
-            # The store has no such session, or did not answer. Either way the
-            # id is not one this store confirmed, so it is never adopted: a
-            # fresh id is minted below. That does not log anyone out during an
-            # outage: a fresh session that stays empty is never written and no
-            # cookie goes out for it, so the browser keeps its real cookie and
-            # the next request after the store recovers resumes it. Adopting the
-            # id instead let a save later in the request write under an id the
-            # client chose, and write a near-empty record over the user's real
-            # one.
+            # The store answered and has no such session: never adopt an id we
+            # did not issue.
 
         self._session_id = secrets.token_urlsafe(32)
         self._data = {}
@@ -735,7 +746,8 @@ class Session:
         change. The re-write is the same re-read, MERGED record the
         concurrent-save contract computes, so sliding never clobbers a
         concurrent change and never re-creates an ended record. A request with
-        no stored session has no deadline to move and writes nothing. PHP is the
+        no stored session has no deadline to move and writes nothing;
+        ``TINA4_SESSION_TTL=0`` still means never-expires (ADR-0027). PHP is the
         reference for this behaviour; Python, Ruby and Node adopt it.
 
         Returns True on a successful persist (or when there is nothing to
@@ -752,6 +764,11 @@ class Session:
         # session re-writes even when not dirty, to slide its deadline forward.
         if self.is_fresh():
             return True
+        # The id came from the cookie through a failed read (start()): the store
+        # has not confirmed it, so nothing is written under it. False, with the
+        # dirty flag kept, as for any write the backend did not take.
+        if self._unconfirmed:
+            return False
         # Two requests of this session finishing together in this process take
         # turns here, so each merges into the record the other just wrote and
         # both changes are kept. Across processes the saves can still overlap:
@@ -785,6 +802,12 @@ class Session:
             self._loaded = _fingerprints(self._data)
             return True
         return False
+
+    def is_unconfirmed(self) -> bool:
+        """Whether start() kept the cookie's id through a failed store read.
+        Such a session is never written and never given a cookie (not even an
+        expiring one) for the rest of the request."""
+        return self._unconfirmed
 
     def is_stored(self) -> bool:
         """Whether the store holds this session: start() resumed a record, or a
@@ -865,9 +888,12 @@ class Session:
                     merged = self._merged(current)
                     self._data.clear()
                     self._data.update(merged)
-        if old_id:
+        # An id kept through a failed read (start()) names a record this request
+        # never saw: it is left alone rather than destroyed with nothing carried.
+        if old_id and not self._unconfirmed:
             self._safe_destroy(old_id)
         self._session_id = secrets.token_urlsafe(32)
+        self._unconfirmed = False
         self._dirty = True
         # Nothing is stored under the new id yet, so the save writes it whole.
         self._stored = False
@@ -903,7 +929,10 @@ class Session:
             TINA4_SESSION_SECURE    Secure flag (default: false). Forces
                                     Secure on regardless of request scheme.
             TINA4_SESSION_SAMESITE  SameSite attribute (default: Lax)
-            TINA4_SESSION_TTL       Max-Age (default: 3600; see session_ttl())
+            TINA4_SESSION_TTL       Max-Age (default: 3600). 0 sends no
+                                    Max-Age: the browser keeps the cookie
+                                    until it closes, and the record never
+                                    expires.
 
         The Secure attribute is set when ANY of the following holds:
 
@@ -921,7 +950,7 @@ class Session:
         session. Pass ``request`` so the scheme can be detected; omit it and
         only the env/SameSite signals apply.
         """
-        return self._cookie(self._session_id, self._ttl, cookie_name, request)
+        return self._cookie(self._session_id, self._ttl if self._ttl > 0 else None, cookie_name, request)
 
     def clear_cookie_header(self, cookie_name: str = None, request=None) -> str:
         """A Set-Cookie header value that tells the browser to drop the session
@@ -930,7 +959,7 @@ class Session:
         session it brought, so the browser stops presenting the dead id."""
         return self._cookie("", 0, cookie_name, request)
 
-    def _cookie(self, value: str, max_age: int, cookie_name: str = None, request=None) -> str:
+    def _cookie(self, value: str, max_age, cookie_name: str = None, request=None) -> str:
         if cookie_name is None:
             cookie_name = session_cookie_name()
         samesite = os.environ.get("TINA4_SESSION_SAMESITE", "Lax")
@@ -950,7 +979,8 @@ class Session:
         if secure:
             parts.append("Secure")
         parts.append(f"SameSite={samesite}")
-        parts.append(f"Max-Age={max_age}")
+        if max_age is not None:
+            parts.append(f"Max-Age={max_age}")
         return "; ".join(parts)
 
     def gc(self):
