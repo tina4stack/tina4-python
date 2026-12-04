@@ -23,6 +23,12 @@ class SsoError(RuntimeError):
     """An OIDC configuration, protocol, or verification failure."""
 
 
+class SsoProviderUnavailable(SsoError):
+    """The provider's discovery document could not be fetched (network, HTTP or
+    a body that is not a JSON object). Not a configuration error: the SSO routes
+    answer 503 SSO_PROVIDER_UNAVAILABLE and the fetch is retried later."""
+
+
 def _expires_at(tokens: dict) -> int:
     """When the provider's access token lapses; 0 when it gave no lifetime.
 
@@ -62,6 +68,9 @@ class Sso:
     # key the provider removed working long after it was withdrawn.
     MAX_CLOCK_SKEW = 300
     MAX_JWKS_MAX_AGE = 86400
+    # After a failed discovery fetch the next one waits this long, so a provider
+    # that is down is not asked again on every sign-in attempt.
+    DISCOVERY_RETRY_SECONDS = 60
     _mounted = False
 
     def __init__(self, issuer=None, client_id=None, client_secret=None,
@@ -80,6 +89,7 @@ class Sso:
         self.clock_skew = self._seconds(clock_skew, "TINA4_SSO_CLOCK_SKEW", 60, self.MAX_CLOCK_SKEW)
         self.jwks_max_age = self._seconds(jwks_max_age, "TINA4_SSO_JWKS_MAX_AGE", 3600, self.MAX_JWKS_MAX_AGE)
         self.metadata = {}
+        self._discovery_failure = None  # (monotonic time, error) of the last failed discovery
         self._jwks_verifier = None
         self._validate_config()
 
@@ -170,9 +180,31 @@ class Sso:
         return result
 
     def discover(self, force=False):
+        """The provider's validated discovery document, fetched on first use and cached.
+
+        A fetch that fails raises SsoProviderUnavailable; a document that is wrong
+        (another issuer, a missing or insecure endpoint) raises SsoError. Either
+        way the next fetch waits DISCOVERY_RETRY_SECONDS (force=True skips the wait).
+        """
         if self.metadata and not force:
             return dict(self.metadata)
-        result = self._request_json(f"{self.issuer}/.well-known/openid-configuration")
+        failure = self._discovery_failure
+        if failure and not force and time.monotonic() - failure[0] < self.DISCOVERY_RETRY_SECONDS:
+            raise type(failure[1])(str(failure[1]))
+        try:
+            result = self._discover_document()
+        except SsoError as exc:
+            self._discovery_failure = (time.monotonic(), exc)
+            raise
+        self._discovery_failure = None
+        self.metadata = result
+        return dict(result)
+
+    def _discover_document(self):
+        try:
+            result = self._request_json(f"{self.issuer}/.well-known/openid-configuration")
+        except SsoError as exc:
+            raise SsoProviderUnavailable("OIDC provider is unavailable") from exc
         if result.get("issuer") != self.issuer:
             raise SsoError("OIDC discovery issuer does not exactly match configuration")
         required = ["authorization_endpoint", "token_endpoint"]
@@ -184,8 +216,7 @@ class Sso:
             if not result.get(key):
                 raise SsoError(f"OIDC discovery is missing {key}")
             self._secure_url(result[key], key)
-        self.metadata = result
-        return dict(result)
+        return result
 
     @staticmethod
     def _safe_return(value):
@@ -398,14 +429,33 @@ class Sso:
         ]
         if collisions:
             raise SsoError("SSO route collision: " + ", ".join(collisions))
-        sso = cls.from_issuer()
+        # Configuration errors fail here. Discovery is tried once: a wrong document
+        # stops the start-up, but a provider that cannot be reached only logs a
+        # warning - the application serves, ordinary routes never need the
+        # provider, and the SSO routes fetch discovery when they are first used.
+        sso = cls()
+        try:
+            sso.discover()
+        except SsoProviderUnavailable:
+            sso._discovery_failure = None
+            from tina4_python.debug import Log
+            Log.warning("SSO: the identity provider could not be reached at start-up; serving anyway, "
+                        "and the SSO routes will fetch its discovery document when first used")
+
+        def unavailable(response):
+            return response.error("SSO_PROVIDER_UNAVAILABLE", "The identity provider could not be reached", 503)
 
         def login_route(request, response):
-            return response.redirect(sso.login(request, request.query.get("return_to", "/")))
+            try:
+                return response.redirect(sso.login(request, request.query.get("return_to", "/")))
+            except SsoProviderUnavailable:
+                return unavailable(response)
 
         def callback_route(request, response):
             try:
                 return response.redirect(sso.callback(request)["return_to"])
+            except SsoProviderUnavailable:
+                return unavailable(response)
             except SsoError as exc:
                 return response.error("SSO_CALLBACK_FAILED", str(exc), 400)
 
