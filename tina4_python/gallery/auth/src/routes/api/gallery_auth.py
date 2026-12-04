@@ -9,6 +9,11 @@ from tina4_python.core.router import get, post, noauth
 from tina4_python.auth import Auth
 from tina4_python.core.csp import current_csp_nonce
 
+# A demo: it signs with its own fixed demo key, NEVER the application's
+# TINA4_SECRET, so a token minted here opens none of the application's own
+# routes (ADR-0082). Same as the PHP demo.
+_DEMO_SECRET = "tina4-gallery-demo-only-not-a-real-secret"
+
 
 @noauth()
 @get("/gallery/auth")
@@ -125,7 +130,7 @@ async def gallery_login(request, response):
     username = body.get("username", "")
     password = body.get("password", "")
     if username and password:
-        auth = Auth()
+        auth = Auth(secret=_DEMO_SECRET)
         token = auth.get_token({"username": username, "role": "user"})
         return response({"token": token, "message": f"Welcome {username}!"})
     return response({"error": "Username and password required"}, 401)
@@ -135,6 +140,6 @@ async def gallery_login(request, response):
 @get("/api/gallery/auth/verify")
 async def gallery_verify(request, response):
     token = request.query.get("token", "")
-    auth = Auth()
+    auth = Auth(secret=_DEMO_SECRET)
     is_valid = auth.valid_token(token)
     return response({"valid": is_valid})

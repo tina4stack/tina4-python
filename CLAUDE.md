@@ -393,14 +393,16 @@ Max upload size: `TINA4_MAX_UPLOAD_SIZE` env var (default 10MB).
 ```python
 from tina4_python.auth import Auth, get_token, valid_token, get_payload
 
-# expires_in is in MINUTES (default 60). Reads TINA4_SECRET from env.
+# expires_in is in MINUTES. Omitted: TINA4_TOKEN_EXPIRES_IN, then TINA4_TOKEN_LIMIT,
+# then 60 (the same rule for every helper and for Frond form tokens). Every token
+# carries exp: a lifetime of 0 means that default, and a negative one falls back to it (one warning).
 token = get_token({"user_id": 1}, expires_in=60)       # 60 minutes
-payload = valid_token(token)                            # dict | None
+payload = valid_token(token)                            # dict | None (only a JSON object payload; a form token too - gate on is_identity_payload)
 payload = get_payload(token)                            # decode without verifying
 Auth.hash_password("secret") -> str                     # PBKDF2-SHA256, 260000 iterations, $ delimiter
 Auth.check_password("secret", hashed) -> bool           # timing-safe comparison
 Auth.validate_api_key(provided, expected=None) -> bool  # reads TINA4_API_KEY from env
-Auth.authenticate_request(headers) -> dict | None       # Bearer JWT, falls back to API key
+Auth.authenticate_request(headers) -> dict | None       # Bearer JWT (scheme in any case), falls back to API key; refuses form tokens
 ```
 
 ### Session — Multi-backend session management
@@ -429,6 +431,8 @@ Backends: file (default), redis, valkey, mongodb, memcached, database. Set via `
 **An unrecognised backend name RAISES at startup**, naming the bad value and the valid ones. It used to fall through to the file backend silently, so a typo in `TINA4_SESSION_BACKEND` produced a running app writing sessions to local disk while the operator believed they were in Redis. The name is normalised (trimmed + lowercased), so ` Redis ` resolves; unset or blank still means file. Aliases: `filesystem`, `mongo`, `memcache`, `db`.
 
 **Backend-failure policy (all 4 frameworks): log-loud + degrade.** If a backend (Redis/Valkey/Mongo/DB) becomes unreachable mid-request, the session layer logs an error and degrades rather than crashing the whole app or losing data silently: a read failure yields an empty session (the request still serves), and `save()` returns `False` (best-effort, dirty flag retained for retry) — both are logged via `Log.error`. A genuinely empty session (no data yet) is NOT an error and is never logged. Set `TINA4_SESSION_STRICT=true` to re-raise instead (the same escape hatch as the `strict` flag on events/seeding) when a failed persist should surface loudly. Call `session.regenerate()` right after a successful login or privilege change to defeat session fixation.
+
+**Session cookie (all 4 frameworks).** Every response for a stored session sends the cookie again, so its lifetime slides with the stored deadline (`TINA4_SESSION_TTL` seconds of inactivity; `0` = never expires, sent with no Max-Age so the browser keeps it until it closes; a value that is not a whole number of 0 or more uses 3600 and logs a warning). `destroy()` sends an expired cookie. When the store fails to answer the read, the cookie's id is kept (ADR-0021: an outage never rotates ids) but the session is marked unconfirmed: nothing is written under that id and no cookie of any kind is sent for that request, so the browser keeps its cookie and resumes once the store answers. `Secure` follows the real connection, or `X-Forwarded-Proto` only from a proxy listed in `TINA4_TRUSTED_PROXIES`; behind a TLS proxy that is not listed, set `TINA4_SESSION_SECURE=true`. Two saves of one session at the same instant in one process both keep their changes; across processes the record is always whole, but the later save can drop the earlier one's change (last writer wins).
 
 ### DocStore — pymongo-style document store (zero-config SQLite fallback)
 
