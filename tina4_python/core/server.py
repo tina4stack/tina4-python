@@ -1909,13 +1909,15 @@ def _route_needs_auth(route: dict, request: Request) -> bool:
 def _check_auth(request: Request, response: Response, route: dict) -> bool:
     """Validate auth on a route. Returns True if handler should be skipped.
 
-    Token slots in order: Bearer header, body formToken, session token. The
-    first slot that holds a token decides: a token that fails verification is
-    a 401, even when a later slot holds a valid one (a credential that is
-    presented and fails is never skipped in favour of another). The one
-    exception is a VALID Frond form token ("type": "form"): it proves where a
-    write came from, not who sent it, so it is skipped and the search moves on
-    to the next slot (ADR-0079 s1).
+    Token slots in order: Bearer header, body formToken, session (a live SSO
+    identity, then the session token). A Bearer token that fails verification
+    is always a 401, even when the body, the session or a live SSO session
+    would authenticate the request: a credential that is presented and fails
+    is never skipped in favour of another. The body slot is the one carve-out
+    (ADR-0079 s1.3): it carries Frond form tokens, so a body token that is a
+    valid form token, or that fails verification (an expired or invalid form
+    token), does not end the search; the gate moves on as if no body token
+    had been sent.
 
     TINA4_API_KEY is accepted in the Bearer slot only. It attaches no user, so
     a route with a role or permission guard still refuses it.
@@ -1959,9 +1961,8 @@ def _check_auth(request: Request, response: Response, route: dict) -> bool:
         _body = getattr(request, "body", None) or {}
         _form_token = _body.get("formToken", "") if isinstance(_body, dict) else ""
         if _form_token and isinstance(_form_token, str):
-            _verdict = _judge(_form_token)
-            _auth_ok = _verdict == "ok"
-            _failed = _verdict == "fail"
+            # A failed body token is skipped, not refused (ADR-0079 s1.3).
+            _auth_ok = _judge(_form_token) == "ok"
             if _auth_ok:
                 # Hand the same token back as FreshToken so frond.js can send it
                 # in the Authorization header from now on. It is NOT re-signed

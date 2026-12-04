@@ -248,6 +248,25 @@ def token_lifetime_minutes() -> int:
     return DEFAULT_TOKEN_LIFETIME_MINUTES
 
 
+def _effective_lifetime(minutes) -> int:
+    """A requested lifetime in minutes, or the configured default.
+
+    0 (or None) means "the configured default" (token_lifetime_minutes()). A
+    negative lifetime falls back to the default too, reported once. So a token
+    is never minted without exp and never minted already expired by accident.
+    """
+    if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
+        return minutes
+    if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes < 0:
+        if ("expires_in", minutes) not in _reported_bad_lifetimes:
+            _reported_bad_lifetimes.add(("expires_in", minutes))
+            _log_warning(
+                f"Auth: a token lifetime of {minutes} minutes is not positive; "
+                f"the configured default lifetime is used instead."
+            )
+    return token_lifetime_minutes()
+
+
 def bearer_token_from_header(value) -> "str | None":
     """The token from an ``Authorization: Bearer <token>`` value, or None.
 
@@ -570,8 +589,10 @@ class Auth:
 
         Args:
             expires_in: Lifetime in minutes (default: self.expires_in). Every
-                        token carries an ``exp`` claim: a lifetime of 0 or less
-                        gives a token that has already expired.
+                        token carries an ``exp`` claim. 0 means the configured
+                        default (TINA4_TOKEN_EXPIRES_IN, then TINA4_TOKEN_LIMIT,
+                        then 60); a negative lifetime also falls back to the
+                        default, with one warning.
             secret:     Override signing secret (default: self.secret / TINA4_SECRET env var).
 
         Returns: header.payload.signature
@@ -579,7 +600,7 @@ class Auth:
         if secret is not None:
             return Auth(secret=secret, algorithm=self.algorithm,
                         expires_in=self.expires_in).get_token(payload, expires_in=expires_in)
-        exp_minutes = expires_in if expires_in is not None else self.expires_in
+        exp_minutes = _effective_lifetime(expires_in if expires_in is not None else self.expires_in)
         exp_seconds = exp_minutes * 60
 
         header = {"alg": self.algorithm, "typ": "JWT"}

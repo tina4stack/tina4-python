@@ -9,10 +9,13 @@
 #
 #   * TINA4_API_KEY sent as Bearer opens a secured route with no user attached;
 #     a role guard still refuses it.
-#   * A token that is presented and fails verification is a 401, even when a
-#     later slot (body formToken, session) holds a valid one.
-#   * Every token the framework mints carries exp; a lifetime of 0 or less
-#     expires at once.
+#   * A Bearer token that is presented and fails verification is a 401, even
+#     when the body, the session or a live SSO session would authenticate the
+#     request. The body slot is the one carve-out (ADR-0079 s1.3): a body token
+#     that fails (an expired or invalid form token) is skipped, as if no body
+#     token had been sent.
+#   * Every token the framework mints carries exp; a lifetime of 0 means the
+#     configured default, and a negative one falls back to it.
 #   * One lifetime rule for every helper: the argument (minutes), else
 #     TINA4_TOKEN_EXPIRES_IN, else TINA4_TOKEN_LIMIT, else 60. A setting that is
 #     not a positive whole number falls back to 60 instead of raising.
@@ -59,12 +62,20 @@ async def _login(request, response):
     return response({"ok": True})
 
 
+async def _sso_login(request, response):
+    # A live provider-verified identity, as the SSO callback stores it.
+    request.session.set("_tina4_sso", {"identity": {"issuer": "https://id.test", "subject": "s1"},
+                                       "expires_at": 0})
+    return response({"ok": True})
+
+
 @pytest.fixture(autouse=True)
 def _routes():
     Router.add("GET", "/__tok/secure", _echo).secure()
     Router.add("POST", "/__tok/write", _echo)
     Router.add("GET", "/__tok/admin", _echo).role("admin")
     Router.add("GET", "/__tok/login", _login)
+    Router.add("GET", "/__tok/sso-login", _sso_login)
     yield
 
 
@@ -90,8 +101,19 @@ def _bearer(token):
     return {"Authorization": "Bearer " + token}
 
 
-def _session_cookie(client):
-    return client.get("/__tok/login").get_all("set-cookie")[0].split(";")[0]
+def _session_cookie(client, path="/__tok/login"):
+    return client.get(path).get_all("set-cookie")[0].split(";")[0]
+
+
+def _expired_form_token():
+    # A form token minted an hour ago with a one-minute lifetime.
+    import time as _time
+    real = _time.time
+    try:
+        _time.time = lambda: real() - 3600
+        return Auth.get_token_static({"type": "form", "nonce": "n"}, expires_in=1)
+    finally:
+        _time.time = real
 
 
 # ── API key as Bearer ──────────────────────────────────────────
@@ -122,11 +144,32 @@ def test_invalid_bearer_is_401_even_with_a_valid_session():
     assert r.status == 401
 
 
-def test_invalid_body_token_is_401_even_with_a_valid_session():
+def test_invalid_bearer_is_401_even_with_a_live_sso_session():
+    client = TestClient()
+    cookie = _session_cookie(client, "/__tok/sso-login")
+    assert client.post("/__tok/write", json={}, headers={"Cookie": cookie}).status == 200
+    r = client.post("/__tok/write", json={}, headers={**_bearer("not-a-token"), "Cookie": cookie})
+    assert r.status == 401
+
+
+def test_expired_form_token_in_the_body_falls_through_to_the_session():
+    client = TestClient()
+    cookie = _session_cookie(client)
+    token = _expired_form_token()
+    assert Auth.valid_token_static(token) is None
+    r = client.post("/__tok/write", json={"formToken": token}, headers={"Cookie": cookie})
+    assert r.status == 200
+
+
+def test_invalid_body_token_falls_through_to_the_session():
     client = TestClient()
     cookie = _session_cookie(client)
     r = client.post("/__tok/write", json={"formToken": "not-a-token"}, headers={"Cookie": cookie})
-    assert r.status == 401
+    assert r.status == 200
+
+
+def test_invalid_body_token_alone_is_still_401():
+    assert TestClient().post("/__tok/write", json={"formToken": "not-a-token"}).status == 401
 
 
 def test_form_token_in_the_body_still_falls_through_to_the_session():
@@ -141,11 +184,17 @@ def test_form_token_in_the_body_still_falls_through_to_the_session():
 # ── Every minted token expires ─────────────────────────────────
 
 @pytest.mark.parametrize("lifetime", [0, -1])
-def test_lifetime_of_zero_or_less_expires_at_once(lifetime):
+def test_lifetime_of_zero_or_less_means_the_configured_default(monkeypatch, lifetime):
     token = Auth().get_token({"sub": "u1"}, expires_in=lifetime)
-    assert "exp" in _claims(token)
-    assert Auth.valid_token_static(token) is None
-    assert TestClient().get("/__tok/secure", headers=_bearer(token)).status == 401
+    assert _lifetime(token) == 3600
+    assert TestClient().get("/__tok/secure", headers=_bearer(token)).status == 200
+    monkeypatch.setenv("TINA4_TOKEN_EXPIRES_IN", "5")
+    for token in (Auth().get_token({"sub": "u1"}, expires_in=lifetime),
+                  Auth.get_token_static({"sub": "u1"}, expires_in=lifetime),
+                  auth_module.get_token({"sub": "u1"}, expires_in=lifetime),
+                  auth_module.refresh_token(Auth.get_token_static({"sub": "u1"}), expires_in=lifetime),
+                  Auth(expires_in=lifetime).get_token({"sub": "u1"})):
+        assert _lifetime(token) == 300
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "abc", "1.5", " "])
@@ -191,9 +240,6 @@ def test_the_same_lifetime_argument_means_the_same_thing_everywhere():
         _lifetime(auth_module.refresh_token(t, expires_in=2)),
         _lifetime(Auth(expires_in=2).get_token(p)),
     } == {120}
-    for token in (Auth.get_token_static(p, expires_in=0), auth_module.get_token(p, expires_in=0),
-                  auth_module.refresh_token(t, expires_in=0)):
-        assert Auth.valid_token_static(token) is None
 
 
 # ── Only a JSON object is a payload ────────────────────────────

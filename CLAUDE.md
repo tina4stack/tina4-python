@@ -395,7 +395,7 @@ from tina4_python.auth import Auth, get_token, valid_token, get_payload
 
 # expires_in is in MINUTES. Omitted: TINA4_TOKEN_EXPIRES_IN, then TINA4_TOKEN_LIMIT,
 # then 60 (the same rule for every helper and for Frond form tokens). Every token
-# carries exp: a lifetime of 0 or less gives a token that has already expired.
+# carries exp: a lifetime of 0 means that default, and a negative one falls back to it (one warning).
 token = get_token({"user_id": 1}, expires_in=60)       # 60 minutes
 payload = valid_token(token)                            # dict | None (only a JSON object payload; a form token too - gate on is_identity_payload)
 payload = get_payload(token)                            # decode without verifying

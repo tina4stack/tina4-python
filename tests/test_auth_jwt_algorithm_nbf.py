@@ -180,24 +180,28 @@ def test_token_without_nbf_is_unaffected():
     assert auth.valid_token(token) is not None
 
 
-def test_expiry_is_still_enforced_alongside_nbf():
+def test_expiry_is_still_enforced_alongside_nbf(monkeypatch):
     """NEGATIVE: adding nbf must not have displaced the exp check.
 
-    expires_in=0 stamps exp = iat, a token that has already expired.
+    The token is minted two hours ago with a one-minute lifetime, so it has
+    already expired.
     """
     auth = Auth(secret=SECRET)
-    token = auth.get_token({"user_id": 1, "exp": int(time.time()) - 600}, expires_in=0)
+    real_now = time.time()
+    monkeypatch.setattr(time, "time", lambda: real_now - 7200)
+    token = auth.get_token({"user_id": 1}, expires_in=1)
+    monkeypatch.undo()
     assert auth.valid_token(token) is None
 
 
-def test_non_positive_expires_in_gives_an_already_expired_token():
-    """expires_in <= 0 stamps an exp that has already passed. It used to stamp
+def test_non_positive_expires_in_uses_the_default_lifetime():
+    """expires_in <= 0 means the configured default lifetime. It used to stamp
     no exp at all, which made a token that never expired."""
     auth = Auth(secret=SECRET)
     for expiry in (0, -1):
         claims = _parts(auth.get_token({"user_id": 1}, expires_in=expiry))[1]
-        assert claims["exp"] <= claims["iat"]
-        assert auth.valid_token(auth.get_token({"user_id": 1}, expires_in=expiry)) is None
+        assert claims["exp"] - claims["iat"] == auth.expires_in * 60
+        assert auth.valid_token(auth.get_token({"user_id": 1}, expires_in=expiry)) is not None
 
 
 # ── authenticate_request overrides were accepted and dropped ──
