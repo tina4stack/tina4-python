@@ -64,7 +64,35 @@ def _reachable() -> bool:
         return False
 
 
-memcached_up = pytest.mark.skipif(not _reachable(), reason="memcached service not reachable")
+memcached_up = pytest.mark.skipif(not _reachable(),
+                                  reason=f"[needs:memcached] memcached not reachable at {MEMCACHED_URL}")
+
+
+def _server_clock_lead() -> float:
+    """Seconds the memcached server's clock runs ahead of this host (negative: behind).
+
+    An exptime above 30 days is an ABSOLUTE timestamp, computed from THIS host's
+    clock and expired by the SERVER's. A server whose clock is off (MEASURED: a
+    Docker Desktop VM ran ~10s behind Windows, more after the host slept) reports
+    a remaining lifetime off by exactly that much, which has nothing to do with
+    CONVERT vs CLAMP. Read the server's own clock (`stats` -> `STAT time`) so the
+    assertion compares like with like instead of skipping on drift.
+    """
+    parsed = urlparse(MEMCACHED_URL if "://" in MEMCACHED_URL else "//" + MEMCACHED_URL)
+    with socket.create_connection((parsed.hostname or "localhost", parsed.port or 11211), timeout=3) as sock:
+        sock.sendall(b"stats\r\n")
+        reply = b""
+        while b"END\r\n" not in reply:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+        host_now = time.time()
+    for line in reply.decode(errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[:2] == ["STAT", "time"]:
+            return int(parts[2]) - host_now
+    raise AssertionError(f"memcached `stats` reported no time: {reply[:200]!r}")
 
 
 def _server_remaining_ttl(backend, key: str) -> int | None:
@@ -116,9 +144,13 @@ def test_a_ttl_beyond_the_cliff_keeps_its_full_lifetime():
 
     remaining = _server_remaining_ttl(backend, key)
     assert remaining is not None, "memcached did not report a remaining TTL (needs 1.6+)"
-    assert abs(remaining - SIXTY_DAYS) <= 60, (
+    # The absolute exptime was stamped by this host's clock; the server counts
+    # down on its own. Expect SIXTY_DAYS shifted by the measured clock offset.
+    expected = SIXTY_DAYS - _server_clock_lead()
+    assert abs(remaining - expected) <= 60, (
         f"the server intends to keep this entry {remaining}s, not the "
-        f"{SIXTY_DAYS}s that was asked for. A CLAMP to {THIRTY_DAYS} looks like "
+        f"{SIXTY_DAYS}s that was asked for (expected {expected:.0f}s after the "
+        f"server clock offset). A CLAMP to {THIRTY_DAYS} looks like "
         "a working cache and silently discards more than half the lifetime the "
         "operator configured."
     )
