@@ -36,7 +36,7 @@ import os
 import socket
 import time
 
-from tina4_python.session import SessionHandler
+from tina4_python.session import SessionHandler, session_ttl
 
 # Memcached rejects a key over 250 bytes or containing a space/control char.
 # A session id is normally short hex, but the prefix is caller-supplied, so any
@@ -57,7 +57,7 @@ class MemcachedSessionHandler(SessionHandler):
         self._host = config.get("host", os.environ.get("TINA4_SESSION_MEMCACHED_HOST", "localhost"))
         self._port = int(config.get("port", os.environ.get("TINA4_SESSION_MEMCACHED_PORT", "11211")))
         self._prefix = config.get("prefix", os.environ.get("TINA4_SESSION_MEMCACHED_PREFIX", "tina4:session:"))
-        self._ttl = int(config.get("ttl", os.environ.get("TINA4_SESSION_TTL", "3600")))
+        self._ttl = int(config["ttl"]) if "ttl" in config else session_ttl()
         self._timeout = float(config.get("timeout", 5))
 
     def _key(self, session_id: str) -> str:
