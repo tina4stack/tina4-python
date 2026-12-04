@@ -2167,6 +2167,22 @@ def _drive_sync(coro):
 PRE_AUTH_HOOKS = ("before_rate_limit",)
 
 
+def _selected_hooks(names: list, hooks) -> list:
+    """The hook names a ``hooks`` filter keeps (see ``_before_pass``)."""
+    if hooks is None:
+        return names
+    keep_listed = hooks[0] == "only"
+    return [name for name in names if (name in hooks[1]) == keep_listed]
+
+
+def _has_selected_hooks(mw_cls, hooks) -> bool:
+    """False when an ``("only", names)`` pass has nothing to run on this class,
+    so the class is not instantiated just to find that out."""
+    if hooks is None or hooks[0] != "only":
+        return True
+    return any(hasattr(mw_cls, name) for name in hooks[1])
+
+
 async def _before_pass(request: Request, response: Response, route: dict,
                        include_globals: bool, call, hooks=None) -> tuple[Request, Response, bool]:
     """Run class-based before_* middleware methods. Returns (request, response, skip_handler).
@@ -2204,14 +2220,11 @@ async def _before_pass(request: Request, response: Response, route: dict,
     from tina4_python.core.middleware import Middleware
     skip = False
     for _mw_cls in _effective_middleware(route, include_globals):
-        if _is_function_middleware(_mw_cls):
-            continue  # Handled by the continuation wrapper instead
-        if hooks is not None and hooks[0] == "only" and not any(hasattr(_mw_cls, n) for n in hooks[1]):
-            continue  # nothing to run here - do not build the instance for it
+        # Function middleware is handled by the continuation wrapper instead.
+        if _is_function_middleware(_mw_cls) or not _has_selected_hooks(_mw_cls, hooks):
+            continue
         _mw_inst = _mw_cls() if isinstance(_mw_cls, type) else _mw_cls
-        for _attr_name in _middleware_method_names(_mw_inst, "before_"):
-            if hooks is not None and (_attr_name in hooks[1]) != (hooks[0] == "only"):
-                continue
+        for _attr_name in _selected_hooks(_middleware_method_names(_mw_inst, "before_"), hooks):
             _mw_method = getattr(_mw_inst, _attr_name)
             try:
                 _mw_result = await call(_mw_method, request, response)
