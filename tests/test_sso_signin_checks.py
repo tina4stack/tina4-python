@@ -178,6 +178,12 @@ def sign_in(app, provider, token=None, **claims):
     return response, cookie_of(response, cookie)
 
 
+def expired_session_cookie(response):
+    """The sign-out response tells the browser to drop the session cookie."""
+    lines = [c for c in response.get_all("set-cookie") if c.startswith("tina4_session=")]
+    return bool(lines) and all("max-age=0" in c.lower().replace(" ", "") or "1970" in c for c in lines)
+
+
 def stored_records(app):
     return [p.read_text() for p in app["sessions"].glob("*") if p.is_file() and "RT-SECRET-1" in p.read_text()]
 
@@ -281,6 +287,7 @@ def test_sign_out_works_after_the_provider_token_lifetime(app, provider):
     response = app["client"].post("/auth/logout", json={}, headers=cookie)
     assert response.status == 302, response.text()
     assert stored_records(app) == [], "the provider's tokens must leave the session store"
+    assert expired_session_cookie(response), response.get_all("set-cookie")
 
 
 def test_sign_out_without_a_session_still_answers(app, provider):
