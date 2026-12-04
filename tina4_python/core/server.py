@@ -1729,8 +1729,8 @@ def _init_session(request: Request) -> None:
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
     """Check rate limit. Returns an error Response if blocked, else None.
 
-    Runs when TINA4_RATE_LIMIT is set (to anything but ``off``, ``false`` or
-    ``0``); TINA4_RATE_WINDOW sets the window. See core/rate_limiter.py.
+    On by default (100 requests per 60 seconds per client address);
+    TINA4_RATE_LIMIT=off switches it off. See core/rate_limiter.py.
     """
     _rate_limiter.configure_from_env()
     if not _rate_limiter.enabled:

@@ -12,9 +12,9 @@ Thread-safe. Bounded: at most ``RateLimiter.MAX_TRACKED`` client addresses are
 held, and addresses whose window has passed are dropped.
 
 Reads its numbers from the environment:
-    TINA4_RATE_LIMIT  — max requests per window (default: 100). Setting it
-                        switches the server's limiter on; ``off``, ``false`` or
-                        ``0`` switches every limiter that reads it off.
+    TINA4_RATE_LIMIT  — max requests per window (default: 100). The server's
+                        limiter is on by default; ``off``, ``false`` or ``0``
+                        switches every limiter that reads it off.
     TINA4_RATE_WINDOW — window duration in seconds (default: 60)
 
 Any other value that is not a positive whole number is logged once and the
@@ -33,7 +33,7 @@ DEFAULT_LIMIT = 100
 DEFAULT_WINDOW = 60
 OFF_VALUES = ("off", "false", "0")
 #: Whether the server's limiter runs when TINA4_RATE_LIMIT is not set at all.
-ON_BY_DEFAULT = False
+ON_BY_DEFAULT = True
 
 #: (setting, value) pairs already logged, so each is logged once per process.
 _WARNED: set = set()
