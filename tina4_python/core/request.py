@@ -258,8 +258,13 @@ class Request:
         return accept_prefers_json(self.headers.get("accept", ""))
 
     @classmethod
-    def from_scope(cls, scope: dict, body: bytes = b"") -> "Request":
-        """Build a Request from an ASGI scope + body."""
+    def from_scope(cls, scope: dict, body: bytes = b"", body_limit: int | None = None,
+                   limit_source: str = "TINA4_MAX_UPLOAD_SIZE") -> "Request":
+        """Build a Request from an ASGI scope + body.
+
+        ``body_limit`` is the matched route's cap (``max_body_size``); None
+        means TINA4_MAX_UPLOAD_SIZE.
+        """
         req = cls()
         req.method = scope.get("method", "GET")
         req.path = scope.get("path", "/")
@@ -308,11 +313,11 @@ class Request:
 
         # Check upload size limit
         content_length = int(req.headers.get("content-length", 0) or 0)
-        upload_limit = max_upload_size()
+        upload_limit = max_upload_size() if body_limit is None else body_limit
         if content_length > upload_limit or len(body) > upload_limit:
             raise PayloadTooLarge(
                 f"Request body ({max(content_length, len(body))} bytes) exceeds "
-                f"TINA4_MAX_UPLOAD_SIZE ({upload_limit} bytes)"
+                f"{limit_source} ({upload_limit} bytes)"
             )
 
         # Parse query params. `params` is NOT seeded here — it is route-only
