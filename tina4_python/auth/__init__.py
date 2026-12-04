@@ -479,6 +479,40 @@ def _numeric_date(value) -> "int | None":
     return int(value)
 
 
+def _claims_hold(payload) -> bool:
+    """True when a VERIFIED payload is a JSON object whose exp/nbf claims hold.
+
+    Only a JSON object is a token payload: a list or a string has no claims to
+    check, and a caller's ``if valid_token(t):`` would read a non-empty one as
+    a login.
+    """
+    if not isinstance(payload, dict):
+        return False
+
+    # Integer seconds, so all four frameworks compare the SAME number.
+    # PHP/Ruby read an integer clock and Python/Node a float one; with a
+    # float clock "now > exp" and "now >= exp" differ only on an exactly
+    # integral instant, so truncating here is what makes the boundary
+    # identical everywhere rather than merely close.
+    now = int(time.time())
+
+    # RFC 7519 s4.1.4: "The processing of the 'exp' claim requires that
+    # the current date/time MUST be before the expiration date/time".
+    # now == exp is therefore ALREADY expired, so the test is >=.
+    if "exp" in payload:
+        exp = _numeric_date(payload["exp"])
+        if exp is None or now >= exp:
+            return False
+
+    # "nbf" (not-before): a post-dated token is not valid yet. Tolerates
+    # _JWT_LEEWAY_SECONDS of clock skew, which RFC 7519 s4.1.5 permits.
+    if "nbf" in payload:
+        nbf = _numeric_date(payload["nbf"])
+        if nbf is None or now + _JWT_LEEWAY_SECONDS < nbf:
+            return False
+    return True
+
+
 def _resolve_algorithm_name() -> str:
     return (os.environ.get("TINA4_JWT_ALGORITHM") or "HS256").strip()
 
@@ -613,35 +647,7 @@ class Auth:
                 return None
 
             payload = json.loads(_b64url_decode(p))
-            # Only a JSON object is a token payload. A list or a string has no
-            # claims to check, and a caller's `if valid_token(t):` would read a
-            # non-empty one as a login.
-            if not isinstance(payload, dict):
-                return None
-
-            # Integer seconds, so all four frameworks compare the SAME number.
-            # PHP/Ruby read an integer clock and Python/Node a float one; with a
-            # float clock "now > exp" and "now >= exp" differ only on an exactly
-            # integral instant, so truncating here is what makes the boundary
-            # identical everywhere rather than merely close.
-            now = int(time.time())
-
-            # RFC 7519 s4.1.4: "The processing of the 'exp' claim requires that
-            # the current date/time MUST be before the expiration date/time".
-            # now == exp is therefore ALREADY expired, so the test is >=.
-            if "exp" in payload:
-                exp = _numeric_date(payload["exp"])
-                if exp is None or now >= exp:
-                    return None
-
-            # "nbf" (not-before): a post-dated token is not valid yet. Tolerates
-            # _JWT_LEEWAY_SECONDS of clock skew, which RFC 7519 s4.1.5 permits.
-            if "nbf" in payload:
-                nbf = _numeric_date(payload["nbf"])
-                if nbf is None or now + _JWT_LEEWAY_SECONDS < nbf:
-                    return None
-
-            return payload
+            return payload if _claims_hold(payload) else None
         except RS256UnavailableError:
             # A missing RSA backend is a DEPLOYMENT fault, not an invalid token.
             # Swallowing it into the None below would report "authentication
@@ -849,7 +855,7 @@ class Auth:
                         algorithm=algorithm or self.algorithm,
                         expires_in=self.expires_in).authenticate_request(headers)
 
-        token = bearer_token_from_header(headers.get("authorization") or headers.get("Authorization") or "")
+        token = bearer_token_from_header(headers.get("authorization", ""))
 
         if token:
             payload = self.valid_token(token)
