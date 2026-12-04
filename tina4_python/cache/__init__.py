@@ -1261,26 +1261,41 @@ def _freshness_lifetime(response) -> "int | None":
     arrival (``max-age=0``, ``s-maxage=0``, ``Expires: 0``) is not stored at
     all, whatever ``public`` or ``must-revalidate`` says.
     """
-    raw = _header_value(response, "Cache-Control") or ""
-    directives: dict = {}
-    for token in raw.split(","):
-        name, _, value = token.partition("=")
-        name = name.strip().lower()
-        if name and name not in directives:
-            directives[name] = value.strip().strip('"')
+    directives = _cache_control_values(response)
     for name in ("s-maxage", "max-age"):
         if name in directives:
             value = directives[name]
             return int(value) if value.isascii() and value.isdigit() else 0
     expires = _header_value(response, "Expires")
-    if expires is None:
-        return None
+    return None if expires is None else _seconds_until(expires)
+
+
+def _cache_control_values(carrier) -> dict:
+    """The Cache-Control directives as ``{name: value}``; the first of a repeat wins."""
+    directives: dict = {}
+    for token in (_header_value(carrier, "Cache-Control") or "").split(","):
+        name, _, value = token.partition("=")
+        name = name.strip().lower()
+        if name and name not in directives:
+            directives[name] = value.strip().strip('"')
+    return directives
+
+
+def _seconds_until(http_date: str) -> int:
+    """Seconds from now to an HTTP-date, never below 0; 0 when it is not a date."""
     from email.utils import parsedate_to_datetime
     try:
-        stamp = parsedate_to_datetime(expires.strip()).timestamp()
+        stamp = parsedate_to_datetime(http_date.strip()).timestamp()
     except (TypeError, ValueError, IndexError, OverflowError):
         return 0
     return max(0, int(stamp - time.time()))
+
+
+def _store_ttl(response, cache_ttl: int) -> int:
+    """How long a response may be stored: the cache's TTL cut to the response's
+    own freshness lifetime. 0 means it must not be stored."""
+    lifetime = _freshness_lifetime(response)
+    return cache_ttl if lifetime is None else min(cache_ttl, lifetime)
 
 
 # ── ResponseCache middleware ───────────────────────────────────────
@@ -1427,11 +1442,9 @@ class ResponseCache:
         if not self._may_store(request, response):
             return request, response
 
-        lifetime = _freshness_lifetime(response)
-        if lifetime is not None:
-            if lifetime <= 0:
-                return request, response
-            cache_ttl = min(cache_ttl, lifetime)
+        cache_ttl = _store_ttl(response, cache_ttl)
+        if cache_ttl <= 0:
+            return request, response
 
         vary = _vary_fields(response)
         entry = _CacheEntry(

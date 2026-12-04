@@ -188,9 +188,7 @@ class Response:
 
         # Optional one-shot headers — equivalent to chaining .header(k, v)
         # for each entry, but lets call sites stay on a single expression.
-        if headers:
-            for k, v in headers.items():
-                self.header(k, v)
+        self._add_headers(headers)
 
         # Normalise ORM models / collections / query results so handlers can
         # `return response(model)` without serialising by hand.
@@ -234,6 +232,11 @@ class Response:
             self.content = str(data).encode()
 
         return self
+
+    def _add_headers(self, headers: dict | None) -> None:
+        """Add each ``name: value`` pair with ``header()``."""
+        for k, v in (headers or {}).items():
+            self.header(k, v)
 
     def _detected_content_type(self, content_type: str) -> None:
         """Use a detected content type unless the route chose one with header()."""
