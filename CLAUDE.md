@@ -393,14 +393,16 @@ Max upload size: `TINA4_MAX_UPLOAD_SIZE` env var (default 10MB).
 ```python
 from tina4_python.auth import Auth, get_token, valid_token, get_payload
 
-# expires_in is in MINUTES (default 60). Reads TINA4_SECRET from env.
+# expires_in is in MINUTES. Omitted: TINA4_TOKEN_EXPIRES_IN, then TINA4_TOKEN_LIMIT,
+# then 60 (the same rule for every helper and for Frond form tokens). Every token
+# carries exp: a lifetime of 0 means that default, and a negative one falls back to it (one warning).
 token = get_token({"user_id": 1}, expires_in=60)       # 60 minutes
-payload = valid_token(token)                            # dict | None
+payload = valid_token(token)                            # dict | None (only a JSON object payload; a form token too - gate on is_identity_payload)
 payload = get_payload(token)                            # decode without verifying
 Auth.hash_password("secret") -> str                     # PBKDF2-SHA256, 260000 iterations, $ delimiter
 Auth.check_password("secret", hashed) -> bool           # timing-safe comparison
 Auth.validate_api_key(provided, expected=None) -> bool  # reads TINA4_API_KEY from env
-Auth.authenticate_request(headers) -> dict | None       # Bearer JWT, falls back to API key
+Auth.authenticate_request(headers) -> dict | None       # Bearer JWT (scheme in any case), falls back to API key; refuses form tokens
 ```
 
 ### Session — Multi-backend session management

@@ -400,11 +400,13 @@ class Request:
         return self.headers.get(name.lower(), None)
 
     def bearer_token(self) -> str | None:
-        """Extract the Bearer token from the Authorization header."""
-        auth = self.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            return auth[7:]
-        return None
+        """Extract the Bearer token from the Authorization header.
+
+        Same reading as the route gate: the scheme is matched without regard
+        to case, and blanks around the token are ignored.
+        """
+        from tina4_python.auth import bearer_token_from_header
+        return bearer_token_from_header(self.headers.get("authorization", ""))
 
     def parse_body(self) -> dict | str | None:
         """Parse the raw body based on content type. Returns the parsed result."""
