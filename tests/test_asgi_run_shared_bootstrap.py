@@ -85,6 +85,7 @@ def issuer():
                 "authorization_endpoint": f"{base}/protocol/openid-connect/auth",
                 "token_endpoint": f"{base}/protocol/openid-connect/token",
                 "introspection_endpoint": f"{base}/protocol/openid-connect/token/introspect",
+                "jwks_uri": f"{base}/protocol/openid-connect/certs",
             }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

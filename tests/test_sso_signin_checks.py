@@ -343,12 +343,12 @@ def test_sign_out_return_address_keeps_the_local_path(app, provider):
 
 
 def test_sign_out_works_after_the_provider_token_lifetime(app, provider):
-    provider.expires_in = 1
+    provider.expires_in = 2
     response, cookie = sign_in(app, provider)
     assert response.status == 302
     assert app["client"].get("/me", headers=cookie).status == 200
     assert len(stored_records(app)) == 1
-    time.sleep(1.5)
+    time.sleep(2.5)
     assert app["client"].get("/me", headers=cookie).status == 401
     response = app["client"].post("/auth/logout", json={}, headers=cookie)
     assert response.status == 302, response.text()
