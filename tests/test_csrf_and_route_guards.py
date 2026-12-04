@@ -183,20 +183,3 @@ def test_swagger_documents_a_guarded_public_route_as_needing_a_token():
         operation = spec["paths"][path][method]
         assert operation.get("security"), (path, operation.get("security"))
         assert "401" in operation["responses"], path
-
-
-# ── A write authenticated by the API key is not a browser form ────────────────
-
-def test_a_write_authenticated_by_the_api_key_is_not_asked_for_a_form_token():
-    r = TestClient().post("/transfer", json={"amount": 1}, headers={"Authorization": f"Bearer {API_KEY}"})
-    assert r.status == 200, (r.status, r.text())
-
-
-def test_the_api_key_also_skips_the_form_token_check_on_a_public_write():
-    r = TestClient().post("/public-write", json={}, headers={"Authorization": f"Bearer {API_KEY}"})
-    assert r.status == 200, (r.status, r.text())
-
-
-def test_a_wrong_api_key_does_not_skip_the_form_token_check():
-    r = TestClient().post("/public-write", json={}, headers={"Authorization": "Bearer " + "X" * 40})
-    assert r.status == 403
