@@ -181,6 +181,7 @@ from tina4_python.core.router import get, post, put, patch, delete, any_method, 
 @noauth()                        # Make write route public
 @secured()                       # Protect a GET route
 @cached(max_age: int = 60)
+@max_body_size(limit: int)       # Per-route body cap in bytes (overrides TINA4_MAX_UPLOAD_SIZE)
 @middleware(middleware_class, specific_methods: list | None = None)
 @template(twig_file: str)        # Auto-render dict return through Frond template
 ```
@@ -386,7 +387,18 @@ async def upload(request, response):
     return response.json({"ok": True})
 ```
 
-Max upload size: `TINA4_MAX_UPLOAD_SIZE` env var (default 10MB).
+Max upload size: `TINA4_MAX_UPLOAD_SIZE` env var (default 10MB). It is the body cap for every
+route; a route can set its own with `@max_body_size(bytes)` (or `.max_body_size(bytes)` on a
+`RouteRef`), lower or higher. Keep the global value small and raise it only on upload routes:
+
+```python
+@max_body_size(150 * 1024 * 1024)
+@post("/api/files")
+async def upload(request, response): ...
+```
+
+The route is matched from the request head, so the cap is enforced while the body is read,
+before middleware and the auth gate; a body over it gets 413 and is never buffered.
 
 ### Auth — JWT tokens and password hashing
 
