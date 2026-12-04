@@ -55,8 +55,13 @@ class RouteRef:
         return self
 
     def no_auth(self):
-        """Mark this route as public — no authentication required."""
-        self._route["auth_required"] = False
+        """Mark this route as public — no authentication required.
+
+        A role or permission guard on the same route still applies and still
+        needs a token, in whichever order the two are chained.
+        """
+        guarded = bool(self._route.get("required_roles") or self._route.get("required_perms"))
+        self._route["auth_required"] = guarded
         # An ANY route opened explicitly is open for writes too.
         self._route["auth_write_methods"] = False
         return self
@@ -400,17 +405,20 @@ class Router:
         # .secure()/.role()/.can() lock every method; .no_auth()/@noauth()
         # open every method.
         auth_write_methods = False
-        if "auth_required" in options:
+        if getattr(handler, "_required_roles", None) or getattr(handler, "_required_perms", None):
+            # A role/permission guard (Feature 138) implies auth — a guarded GET
+            # still requires a token, and so does a guarded route also marked
+            # @noauth() or registered with auth_required=False: the gate asks
+            # for a token, so the route (and the Swagger document read from it)
+            # must say so. This branch only fires in the unusual innermost-order
+            # case (guard BELOW @get); the documented order puts the guard
+            # ABOVE, where it flips auth_required via the RouteRef.
+            auth_required = True
+        elif "auth_required" in options:
             auth_required = options["auth_required"]
         elif hasattr(handler, "_noauth"):
             auth_required = False
         elif hasattr(handler, "_secured"):
-            auth_required = True
-        elif hasattr(handler, "_required_roles") or hasattr(handler, "_required_perms"):
-            # A role/permission guard (Feature 138) implies auth — a guarded GET
-            # still requires a token. This branch only fires in the unusual
-            # innermost-order case (guard BELOW @get); the documented order puts
-            # the guard ABOVE, where it flips auth_required via the RouteRef.
             auth_required = True
         else:
             # GET, HEAD, OPTIONS, and ANY are public by default. HEAD and
@@ -868,7 +876,11 @@ def websocket(path: str):
 # ── Auth Decorators ────────────────────────────────────────────
 
 def noauth():
-    """Make a write route (POST/PUT/PATCH/DELETE) public — no auth required."""
+    """Make a write route (POST/PUT/PATCH/DELETE) public — no auth required.
+
+    A ``@role()``/``@can()`` guard on the same handler still applies and still
+    needs a token, in whichever order the decorators are written.
+    """
     def decorator(fn):
         fn._noauth = True
         # If route was already registered (decorator applied after @get/@post),
@@ -883,9 +895,10 @@ def noauth():
         if hasattr(fn, "_route_ref"):
             route = fn._route_ref._route
             was_required = route.get("auth_required", False) or route.get("auth_write_methods", False)
-            route["auth_required"] = False
+            guarded = bool(route.get("required_roles") or route.get("required_perms"))
+            route["auth_required"] = guarded
             route["auth_write_methods"] = False
-            if was_required:
+            if was_required and not guarded:
                 Log.debug(
                     f"Route auth updated: {route['method']} {route['path']} "
                     f"(auth=public via @noauth)"

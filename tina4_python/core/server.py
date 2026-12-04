@@ -1899,9 +1899,10 @@ def _route_needs_auth(route: dict, request: Request) -> bool:
     """Whether this request must carry a token on this route.
 
     A bare ANY route is public for reads and secured for writes (ADR-0019);
-    every other route says so with auth_required.
+    every other route says so with auth_required. A role or permission guard
+    always needs a token, whatever order @noauth()/.no_auth() was applied in.
     """
-    if route.get("auth_required"):
+    if route.get("auth_required") or route.get("required_roles") or route.get("required_perms"):
         return True
     return bool(route.get("auth_write_methods")) and \
         str(request.method).upper() not in ("GET", "HEAD", "OPTIONS")
