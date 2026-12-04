@@ -248,14 +248,17 @@ def test_authenticate_request_api_key_payload_shape_is_uniform():
             os.environ["TINA4_API_KEY"] = previous
 
 
-def test_backend_outage_does_not_rotate_the_session_id(tmp_path):
-    """An unreachable backend must degrade, never rotate the session id.
+def test_backend_outage_never_adopts_the_cookie_id_and_keeps_the_browser_cookie(tmp_path):
+    """An unreachable backend degrades: it never adopts the cookie's id, and it
+    never replaces the browser's cookie.
 
-    Strict mode discards an id the store does not KNOW. A backend that does not
-    ANSWER is not evidence of that, and treating it as such rotates the id on
-    every request for the whole outage - logging every user out over a blip and
-    orphaning their stored sessions. The documented policy is log-loud +
-    degrade. Caught by the PHP and Ruby ports, which both refused to copy it.
+    The id from the cookie is adopted only when the store confirms it. A store
+    that does not ANSWER confirms nothing, so the request runs with an empty
+    session under a fresh id. That fresh session is never given a cookie while
+    its write fails, so the browser keeps the cookie it holds and resumes its
+    real session once the store answers again: nobody is logged out over a
+    blip. Adopting the id instead let a save later in the same request write
+    under an id the client chose.
     """
     class UnreachableBackend(SessionHandler):
         """A REAL handler whose backend is down - it raises, as the shipped ones do."""
@@ -271,9 +274,13 @@ def test_backend_outage_does_not_rotate_the_session_id(tmp_path):
 
     supplied = "abcdef0123456789abcdef0123456789"
     seen = [Session(handler=UnreachableBackend()).start(supplied) for _ in range(3)]
-    assert seen == [supplied] * 3, (
-        f"session id rotated during a backend outage: {seen}"
-    )
+    assert supplied not in seen, f"an id the store did not confirm was adopted: {seen}"
+
+    during = Session(handler=UnreachableBackend())
+    during.start(supplied)
+    during.set("theme", "dark")
+    assert during.save() is False
+    assert not during.is_stored(), "a session whose write failed must get no cookie"
 
     # Negative half: with a HEALTHY store that genuinely has no such session,
     # strict mode must still discard the id.

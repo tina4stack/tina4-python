@@ -1695,6 +1695,9 @@ def _init_session(request: Request) -> None:
         else:
             sess = Session()
             sess.start(sid_match)
+            # The cookie the browser holds: if this request ends that session,
+            # the response tells the browser to drop it (_stage_session_save).
+            sess._incoming_cookie = sid_match
 
         request.session = sess
         # Probabilistic garbage collection (1% of requests)
@@ -3133,8 +3136,20 @@ def _session_needs_cookie(session) -> bool:
     sid = getattr(session, "session_id", None) or getattr(session, "id", None)
     if not sid:
         return False
+    # Only a session the store holds: one whose write failed (an outage) would
+    # replace the cookie the browser holds with an id that names nothing.
+    is_stored = getattr(session, "is_stored", None)
+    if callable(is_stored):
+        return is_stored()
     is_fresh = getattr(session, "is_fresh", None)
     return not (callable(is_fresh) and is_fresh())
+
+
+def _session_ended_in_browser(session) -> bool:
+    """Whether the request brought a session cookie and ended that session:
+    the session has no id left, and a cookie for one arrived."""
+    sid = getattr(session, "session_id", None)
+    return not sid and bool(getattr(session, "_incoming_cookie", None)) and hasattr(session, "clear_cookie_header")
 
 
 def _stage_session_save(ctx: DispatchContext) -> None:
@@ -3163,6 +3178,13 @@ def _stage_session_save(ctx: DispatchContext) -> None:
                 # TINA4_SESSION_SECURE a silent no-op (#95).
                 ctx.response.header(
                     "set-cookie", session.cookie_header(request=ctx.request)
+                )
+            elif _session_ended_in_browser(session):
+                # The request ended the session its cookie named (destroy(), or
+                # a save that found another request had ended it): an expired
+                # cookie, so the browser stops presenting the dead id.
+                ctx.response.header(
+                    "set-cookie", session.clear_cookie_header(request=ctx.request)
                 )
         # Probabilistic GC (~1% of requests). INSIDE the try and AFTER the save,
         # exactly as before: a session that failed to save does not then get
