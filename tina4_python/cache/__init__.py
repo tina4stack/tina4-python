@@ -1246,6 +1246,43 @@ def _shared_cache_allowed(response) -> bool:
     return any(directive in cc for directive in _SHARED_CACHE_DIRECTIVES)
 
 
+def _freshness_lifetime(response) -> "int | None":
+    """The response's own freshness lifetime in seconds, for a SHARED cache.
+
+    RFC 9111 s4.2.1: ``s-maxage`` first, then ``max-age``, then ``Expires``.
+    None when the response states none, which leaves the cache's configured
+    TTL to decide. A value that cannot be read counts as already stale (0):
+    s4.2.1 asks a cache to treat invalid freshness information as stale, and
+    s5.3 says an ``Expires`` that is not a valid date ("0" above all) is in
+    the past.
+
+    The cache can neither revalidate nor serve a stale response (s4.2.4), so
+    an entry never outlives this lifetime and a response that is stale on
+    arrival (``max-age=0``, ``s-maxage=0``, ``Expires: 0``) is not stored at
+    all, whatever ``public`` or ``must-revalidate`` says.
+    """
+    raw = _header_value(response, "Cache-Control") or ""
+    directives: dict = {}
+    for token in raw.split(","):
+        name, _, value = token.partition("=")
+        name = name.strip().lower()
+        if name and name not in directives:
+            directives[name] = value.strip().strip('"')
+    for name in ("s-maxage", "max-age"):
+        if name in directives:
+            value = directives[name]
+            return int(value) if value.isascii() and value.isdigit() else 0
+    expires = _header_value(response, "Expires")
+    if expires is None:
+        return None
+    from email.utils import parsedate_to_datetime
+    try:
+        stamp = parsedate_to_datetime(expires.strip()).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 0
+    return max(0, int(stamp - time.time()))
+
+
 # ── ResponseCache middleware ───────────────────────────────────────
 
 
@@ -1389,6 +1426,12 @@ class ResponseCache:
 
         if not self._may_store(request, response):
             return request, response
+
+        lifetime = _freshness_lifetime(response)
+        if lifetime is not None:
+            if lifetime <= 0:
+                return request, response
+            cache_ttl = min(cache_ttl, lifetime)
 
         vary = _vary_fields(response)
         entry = _CacheEntry(

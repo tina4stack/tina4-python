@@ -459,6 +459,9 @@ Selection and configuration:
 
 ```python
 request.query -> dict      # Query string params only (separate from route params)
+request.path -> str        # The path the router matches: every %XX decoded once except %2F and %25
+                           # ("/%61dmin" -> "/admin"), so a middleware guarding by path reads what the router matches
+request.raw_path -> str    # The path exactly as sent, still percent-encoded
 request.cookies -> dict    # Parsed from Cookie header
 request.content_type -> str
 response.stream(generator, content_type="text/event-stream")  # SSE/streaming response
@@ -771,6 +774,12 @@ Supports: Claude Code, Cursor, GitHub Copilot, Windsurf, Aider, Cline, OpenAI Co
 ### Response Cache — In-memory GET response caching
 
 LRU cache middleware for GET responses with configurable TTL.
+
+The cache never keeps an entry longer than the response's own freshness lifetime (RFC 9111 s4.2.1:
+`s-maxage`, then `max-age`, then `Expires`), and does not store a response that is stale on arrival
+(`max-age=0`, `s-maxage=0`, `Expires: 0` or any invalid `Expires`), whatever `public` or `must-revalidate` says.
+A response to a request carrying `Authorization` is still stored only with `public`, `s-maxage` or
+`must-revalidate` (ADR-0020).
 
 ```python
 from tina4_python.cache import ResponseCache, cache_stats, clear_cache

@@ -1333,7 +1333,8 @@ async def _handle_asgi_websocket(scope: dict, receive, send):
     # so existing deployments are unaffected. Shared with the standalone server
     # via websocket.origin_allowed().
     from tina4_python.websocket import origin_allowed, ws_authorized
-    _ws_headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+    _ws_headers = {k.decode("utf-8", errors="replace").lower(): v.decode("utf-8", errors="replace")
+                   for k, v in scope.get("headers", [])}
     _ws_client = scope.get("client")
     if path.startswith("/__dev") and not _dev_socket_host_ok(
             _ws_headers, _ws_client[0] if _ws_client else ""):
@@ -1348,7 +1349,7 @@ async def _handle_asgi_websocket(scope: dict, receive, send):
     # (Authorization header, "bearer" subprotocol, or ?token=). Public by default.
     _ws_subproto = _ws_headers.get("sec-websocket-protocol", "")
     _ws_payload, _ws_ok = ws_authorized(
-        route, _ws_headers, scope.get("query_string", b"").decode(), _ws_subproto)
+        route, _ws_headers, scope.get("query_string", b"").decode("utf-8", errors="replace"), _ws_subproto)
     if not _ws_ok:
         await send({"type": "websocket.close", "code": 1008})
         return
@@ -1426,7 +1427,7 @@ class _AsgiWebSocketConnection(RoomMemberMixin):
         self.params = params
         self.auth = None   # verified JWT payload on a @secured WS route, else None
         self.headers = {
-            k.decode(): v.decode()
+            k.decode("utf-8", errors="replace"): v.decode("utf-8", errors="replace")
             for k, v in scope.get("headers", [])
         }
         self._scope = scope
@@ -2748,7 +2749,10 @@ async def _stage_trailing_slash_redirect(ctx: DispatchContext) -> Response | Non
 
     if not is_truthy(os.environ.get("TINA4_TRAILING_SLASH_REDIRECT", "")):
         return None
-    if len(ctx.request.path) <= 1 or not ctx.request.path.endswith("/"):
+    # The target is built from the path as sent, so it keeps its
+    # percent-encoding (request.path is the decoded form the router matches).
+    sent = ctx.request.raw_path or ctx.request.path
+    if len(sent) <= 1 or not sent.endswith("/"):
         return None
 
     # Collapse any leading run of "/" or "\" so the redirect target stays a
@@ -2756,7 +2760,7 @@ async def _stage_trailing_slash_redirect(ctx: DispatchContext) -> Response | Non
     # normalises to "//evil.com", which a browser treats as the
     # protocol-relative absolute URL of another host — a trailing-slash
     # convenience must never double as an open redirect (security F3).
-    canonical = "/" + ctx.request.path.rstrip("/").lstrip("/\\")
+    canonical = "/" + sent.rstrip("/").lstrip("/\\")
     return ctx.response.status(301).header("location", canonical)
 
 
@@ -2908,6 +2912,11 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
         )
         if not skip:
             skip = _check_auth(ctx.request, ctx.response, route)
+        # Whether the route's OWN middleware was entered. When a global hook
+        # or the auth gate stopped the request first, none of its before-hooks
+        # ran, so none of its after-hooks may run either: an after-hook
+        # releases what its before-hook acquired.
+        route_entered = not skip
         if not skip:
             ctx.request, ctx.response, skip = await _run_before_middleware_async(
                 ctx.request, ctx.response, route, include_globals=False
@@ -2941,7 +2950,7 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
         # No double-run: when the pre-match pass short-circuits, handle()
         # returns before ever reaching this.
         _after_route = {
-            "middleware": list(_Mw_pre()) + list(route.get("middleware", [])),
+            "middleware": list(_Mw_pre()) + (list(route.get("middleware", [])) if route_entered else []),
             "handler": route.get("handler"),
         }
         ctx.request, ctx.response = await _run_after_middleware_async(ctx.request, ctx.response, _after_route)
@@ -4931,6 +4940,11 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
                 "type": "http",
                 "method": method,
                 "path": path,
+                # The path exactly as the request line carried it, still
+                # percent-encoded - what ASGI servers put in raw_path, and what
+                # Request.from_scope decodes once for both the router and
+                # every middleware.
+                "raw_path": path.encode(),
                 "query_string": qs.encode(),
                 "headers": headers,
                 "server": (host, port),
