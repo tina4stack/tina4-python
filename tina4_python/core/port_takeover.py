@@ -199,6 +199,28 @@ def remove_pidfile(port: int, base_dir: str | None = None) -> None:
 
 # ── locating the holder(s) ────────────────────────────────────────────────
 
+def netstat_holders(netstat_output: str, port: int) -> list[str]:
+    """PID tokens of the TCP sockets whose LOCAL address is on *port*.
+
+    Parses ``netstat -ano`` rows: ``TCP  <local>  <foreign>  <state>  <pid>``.
+    The port is the local address's last ``:``-field, compared exactly: a
+    substring match on ``:<port>`` also took ports that merely start with the
+    same digits (``:5123`` in ``127.0.0.1:51230``) and connections whose FOREIGN
+    end was the port, so a free port was reported as held by a foreign process.
+    """
+    tokens: list[str] = []
+    for line in netstat_output.splitlines():
+        parts = line.split()
+        if len(parts) != 5 or parts[0].upper() != "TCP":
+            continue
+        local, state, pid = parts[1], parts[3], parts[4]
+        if state not in ("LISTENING", "ESTABLISHED") or not pid.isdigit():
+            continue
+        if local.rpartition(":")[2] == str(port):
+            tokens.append(pid)
+    return tokens
+
+
 def _port_holders(port: int) -> list[str]:
     """Raw ``lsof -ti`` (POSIX) / ``netstat`` (Windows) PID tokens for *port*."""
     if sys.platform == "win32":
@@ -208,13 +230,7 @@ def _port_holders(port: int) -> list[str]:
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):
             return []
-        tokens: list[str] = []
-        for line in result.stdout.splitlines():
-            if f":{port}" in line and ("LISTENING" in line or "ESTABLISHED" in line):
-                parts = line.split()
-                if parts and parts[-1].isdigit():
-                    tokens.append(parts[-1])
-        return tokens
+        return netstat_holders(result.stdout, port)
     try:
         result = subprocess.run(
             ["lsof", "-ti", f":{port}"], capture_output=True, text=True, timeout=5

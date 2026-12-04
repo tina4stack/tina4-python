@@ -28,8 +28,10 @@ def _sandbox_home_for_ai_installer(tmp_path, monkeypatch):
     environment that second write races other tests and can hit a stale root-
     owned file from a prior sudo run -- a per-test HOME redirects the global
     install to a throwaway dir, so each test's Path.home() is exclusive to
-    that test."""
+    that test. HOME is what Path.home() reads on POSIX, USERPROFILE on Windows
+    (it ignores HOME there), so both move."""
     monkeypatch.setenv("HOME", str(tmp_path / "_test_home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "_test_home"))
 
 
 class TestAINewFunctions:

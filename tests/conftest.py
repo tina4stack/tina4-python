@@ -6,9 +6,12 @@
 
 # Tina4 v3 test configuration
 
+import atexit as _atexit
 import os
 import re as _re
+import shutil as _shutil
 import sys
+import tempfile as _tempfile
 from pathlib import Path
 
 import pytest
@@ -53,6 +56,28 @@ if _loaded_tina4 is not None and not os.path.realpath(_loaded_tina4.__file__).st
 # any test or child server reads it; a test that needs the browser path removes
 # it from its own child's environment explicitly.
 os.environ.setdefault("TINA4_NO_BROWSER", "true")
+
+# ── No test may write into the real user home ─────────────────────────────
+#
+# The AI installer (tina4_python.ai.install_skills, reached from
+# install_context / install_selected / `tina4python ai`) installs the skills
+# into the project AND into Path.home()/.claude/skills, by design. Run from a
+# developer's machine, the suite therefore overwrote that developer's own
+# ~/.claude/skills. MEASURED on Windows 2026-12-04: a full run rewrote the real
+# C:/Users/<user>/.claude/skills. A per-test HOME override did not help there:
+# on Windows Path.home() reads USERPROFILE and ignores HOME.
+#
+# So the whole session, and every child it spawns, gets a throwaway home before
+# any test runs: HOME (POSIX, and git everywhere) and USERPROFILE (Windows'
+# Path.home()). REAL_USER_HOME keeps the original for the regression test
+# (tests/test_suite_home_isolation.py). APPDATA / LOCALAPPDATA stay: the
+# framework never writes there, and nested `uv` / pip calls resolve their
+# caches from them.
+REAL_USER_HOME = os.path.expanduser("~")
+SESSION_HOME = Path(_tempfile.mkdtemp(prefix="tina4-test-home-"))
+os.environ["HOME"] = str(SESSION_HOME)
+os.environ["USERPROFILE"] = str(SESSION_HOME)
+_atexit.register(_shutil.rmtree, str(SESSION_HOME), ignore_errors=True)
 
 
 # ── The TINA4_REQUIRE_SERVICES gate (ADR-0069 addendum F) ────────────────
