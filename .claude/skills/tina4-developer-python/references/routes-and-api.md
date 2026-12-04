@@ -113,15 +113,18 @@ handler, `after_*` run AFTER.
 
 ```python
 from tina4_python import middleware
-from tina4_python.auth import Auth
+from tina4_python.auth import Auth, is_identity_payload
 
 class AuthCheck:
     @staticmethod
     async def before_auth(request, response):        # before_* — runs before the handler
-        token = request.headers.get("Authorization", "").replace("Bearer ", "")
-        if not Auth.valid_token(token):
+        payload = Auth.valid_token(request.bearer_token() or "")
+        # valid_token checks the signature and expiry only, so it also accepts
+        # a Frond form token, which any page with {{ form_token() }} hands to
+        # anonymous visitors. Only an identity token is a login.
+        if not is_identity_payload(payload):
             return request, response.json({"error": "Unauthorized"}, 401)
-        request.user = Auth.get_payload(token)
+        request.user = payload
         return request, response
 
 @middleware(AuthCheck)

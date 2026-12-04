@@ -46,11 +46,11 @@ class TestJWT:
         assert "exp" in payload
         assert payload["exp"] > payload["iat"]
 
-    def test_token_no_expiry(self, auth):
+    def test_token_with_zero_lifetime_uses_the_default_lifetime(self, auth):
         token = auth.get_token({"user_id": 1}, expires_in=0)
         assert auth.valid_token(token) is not None
         payload = auth.get_payload(token)
-        assert "exp" not in payload
+        assert payload["exp"] - payload["iat"] == 3600
 
     def test_token_custom_expiry(self, auth):
         token = auth.get_token({"user_id": 1}, expires_in=5)
