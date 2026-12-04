@@ -31,7 +31,8 @@ import pytest
 
 from tina4_python.queue_backends import KafkaConnector
 
-KAFKA_BROKERS = os.environ.get("TINA4_KAFKA_BROKERS", "")
+# The canonical TINA4_TEST_KAFKA_URL (ADR-0038); TINA4_KAFKA_BROKERS is a runtime name the lab does not set.
+KAFKA_BROKERS = os.environ.get("TINA4_TEST_KAFKA_URL") or os.environ.get("TINA4_KAFKA_BROKERS", "")
 
 
 def _require_broker():

@@ -43,6 +43,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from conftest import memcached_clock_lead
 from tina4_python.cache import _MemcachedBackend
 
 MEMCACHED_URL = os.environ.get("TINA4_TEST_MEMCACHED_URL", "memcached://localhost:11211")
@@ -69,30 +70,9 @@ memcached_up = pytest.mark.skipif(not _reachable(),
 
 
 def _server_clock_lead() -> float:
-    """Seconds the memcached server's clock runs ahead of this host (negative: behind).
-
-    An exptime above 30 days is an ABSOLUTE timestamp, computed from THIS host's
-    clock and expired by the SERVER's. A server whose clock is off (MEASURED: a
-    Docker Desktop VM ran ~10s behind Windows, more after the host slept) reports
-    a remaining lifetime off by exactly that much, which has nothing to do with
-    CONVERT vs CLAMP. Read the server's own clock (`stats` -> `STAT time`) so the
-    assertion compares like with like instead of skipping on drift.
-    """
+    """memcached's clock vs this host's (see conftest.memcached_clock_lead)."""
     parsed = urlparse(MEMCACHED_URL if "://" in MEMCACHED_URL else "//" + MEMCACHED_URL)
-    with socket.create_connection((parsed.hostname or "localhost", parsed.port or 11211), timeout=3) as sock:
-        sock.sendall(b"stats\r\n")
-        reply = b""
-        while b"END\r\n" not in reply:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            reply += chunk
-        host_now = time.time()
-    for line in reply.decode(errors="replace").splitlines():
-        parts = line.split()
-        if len(parts) == 3 and parts[:2] == ["STAT", "time"]:
-            return int(parts[2]) - host_now
-    raise AssertionError(f"memcached `stats` reported no time: {reply[:200]!r}")
+    return memcached_clock_lead(parsed.hostname or "localhost", parsed.port or 11211)
 
 
 def _server_remaining_ttl(backend, key: str) -> int | None:

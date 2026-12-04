@@ -445,6 +445,49 @@ needs_symlinks = pytest.mark.skipif(
 )
 
 
+def service_address(url_variable, default_url):
+    """(host, port) of a test service, from its canonical TINA4_TEST_*_URL name.
+
+    ADR-0038: the coordinate comes from the canonical name; the CI default is
+    the fallback only. The runtime names CI also exports (TINA4_KAFKA_BROKERS,
+    TINA4_SESSION_REDIS_HOST, TINA4_RABBITMQ_HOST, ...) are not set on the lab,
+    so a test that read them dialled CI's ports there.
+    """
+    from urllib.parse import urlsplit
+    url = (os.environ.get(url_variable) or "").strip() or default_url
+    parts = urlsplit(url if "://" in url else "//" + url)
+    return parts.hostname or "127.0.0.1", parts.port
+
+
+def memcached_clock_lead(host, port) -> float:
+    """Seconds memcached's own clock runs ahead of this host (negative: behind).
+
+    An exptime above 30 days is an ABSOLUTE timestamp, stamped with this host's
+    clock and expired by memcached's. memcached keeps its own time (start time +
+    a monotonic tick), so it falls behind the wall clock whenever its VM is
+    paused or the host sleeps: MEASURED on the Windows lab, 10-14s behind, then
+    ~184s behind after a lab pause, while the container's `date` agreed with the
+    host. A remaining-lifetime assertion must compare against memcached's clock
+    (`stats` -> `STAT time`), or it measures the drift instead of the conversion.
+    """
+    import socket
+    import time
+    with socket.create_connection((host, port), timeout=3) as sock:
+        sock.sendall(b"stats\r\n")
+        reply = b""
+        while b"END\r\n" not in reply:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+        host_now = time.time()
+    for line in reply.decode(errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[:2] == ["STAT", "time"]:
+            return int(parts[2]) - host_now
+    raise AssertionError(f"memcached `stats` reported no time: {reply[:200]!r}")
+
+
 def _odbc_driver_missing_reason(environ=None):
     """Why the live ODBC cases cannot run on this host, or None when they can.
 

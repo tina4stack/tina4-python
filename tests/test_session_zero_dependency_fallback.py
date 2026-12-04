@@ -102,6 +102,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import service_address
+
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 
 MONGO_HOST = os.environ.get("TINA4_TEST_MONGO_HOST", "127.0.0.1")
@@ -109,12 +111,9 @@ MONGO_PORT = int(os.environ.get("TINA4_TEST_MONGO_PORT", "27017"))
 MONGO_URI = os.environ.get("TINA4_TEST_MONGO_URI", f"mongodb://{MONGO_HOST}:{MONGO_PORT}")
 MONGO_DATABASE = "tina4_zero_dependency"
 
-REDIS_HOST = os.environ.get("TINA4_SESSION_REDIS_HOST", "127.0.0.1")
-REDIS_PORT = int(os.environ.get("TINA4_SESSION_REDIS_PORT", "6379"))
-VALKEY_HOST = os.environ.get("TINA4_SESSION_VALKEY_HOST", "127.0.0.1")
-VALKEY_PORT = int(os.environ.get("TINA4_SESSION_VALKEY_PORT", "6380"))
-MEMCACHED_HOST = os.environ.get("TINA4_SESSION_MEMCACHED_HOST", "127.0.0.1")
-MEMCACHED_PORT = int(os.environ.get("TINA4_SESSION_MEMCACHED_PORT", "11211"))
+REDIS_HOST, REDIS_PORT = service_address("TINA4_TEST_REDIS_URL", "redis://127.0.0.1:6379")
+VALKEY_HOST, VALKEY_PORT = service_address("TINA4_TEST_VALKEY_URL", "redis://127.0.0.1:6380")
+MEMCACHED_HOST, MEMCACHED_PORT = service_address("TINA4_TEST_MEMCACHED_URL", "memcached://127.0.0.1:11211")
 
 REPORT_MARKER = "TINA4_REPORT "
 
