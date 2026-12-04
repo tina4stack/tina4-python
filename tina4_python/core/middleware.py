@@ -714,8 +714,8 @@ class CsrfMiddleware:
           publicly reproducible — so no token can be trusted and every write is
           rejected (403). This is the SEC-01 no-default-secret guarantee.
         - Skips requests whose Authorization: Bearer value is a valid identity
-          token or the TINA4_API_KEY (API clients), read exactly as the route
-          gate reads it: a value with surrounding whitespace does not skip.
+          token (API clients), read exactly as the route gate reads it: a
+          value with surrounding whitespace does not skip.
         - Checks request.body["formToken"] then request.headers["X-Form-Token"].
         - Rejects if token found in request.query["formToken"] (log warning, 403).
         - Validates token with Auth.valid_token using the resolved SECRET, and
@@ -787,10 +787,8 @@ class CsrfMiddleware:
             if bearer_token and bearer_token == bearer_token.strip():
                 # Only an IDENTITY token marks an API client; a form token in the
                 # Bearer slot is not one and does not skip the check (ADR-0079 s1).
-                # The TINA4_API_KEY authenticates a client, not a browser, so it
-                # skips the check too.
                 from tina4_python.auth import is_identity_payload
-                if _csrf_api_key_matches(_CsrfAuth, bearer_token) or                         is_identity_payload(auth.valid_token(bearer_token)):
+                if is_identity_payload(auth.valid_token(bearer_token)):
                     return request, response
 
         # Reject if token is in query string (security risk — log warning).
@@ -861,14 +859,6 @@ class CsrfMiddleware:
             )
 
         return request, response
-
-
-def _csrf_api_key_matches(auth_cls, token) -> bool:
-    """Whether ``token`` is the configured TINA4_API_KEY. Never raises."""
-    try:
-        return bool(auth_cls.validate_api_key(token))
-    except (TypeError, ValueError):
-        return False
 
 
 def _csrf_current_session_id(request):
