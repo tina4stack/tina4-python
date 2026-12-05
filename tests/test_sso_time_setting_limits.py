@@ -37,7 +37,7 @@ def test_the_ceilings_are_300_and_86400():
 
 @pytest.mark.parametrize("name,option,ceiling", SETTINGS)
 @pytest.mark.parametrize("value", ["{ceiling+1}", "99999999999999999999", "-1", "+60", "6_0", "60s", "1e3",
-                                   "６０", "٦٠", ""])
+                                   "６０", "٦٠", "", " 60", "60 ", " 45 "])
 def test_a_setting_that_is_not_plain_digits_within_its_ceiling_fails_configuration(name, option, ceiling, value):
     value = str(ceiling + 1) if value == "{ceiling+1}" else value
     os.environ[name] = value
@@ -55,7 +55,7 @@ def test_an_argument_above_the_ceiling_fails_configuration(name, option, ceiling
 
 
 @pytest.mark.parametrize("name,option,ceiling", SETTINGS)
-@pytest.mark.parametrize("text,expected", [("0", 0), (" 45 ", 45), ("{ceiling}", None)])
+@pytest.mark.parametrize("text,expected", [("0", 0), ("45", 45), ("{ceiling}", None)])
 def test_plain_digits_within_the_ceiling_are_accepted(name, option, ceiling, text, expected):
     if text == "{ceiling}":
         text, expected = str(ceiling), ceiling

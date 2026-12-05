@@ -121,12 +121,12 @@ class Sso:
 
         TINA4_SSO_CLOCK_SKEW (default 60, at most 300) is the leeway on ID-token
         exp/nbf; TINA4_SSO_JWKS_MAX_AGE (default 3600, at most 86400) is how long
-        fetched signing keys are trusted. Text must be plain ASCII digits.
+        fetched signing keys are trusted. Text must be plain ASCII digits, with
+        nothing around them: " 60" fails configuration (ADR-0114 addendum).
         """
         raw = value if value is not None else os.environ.get(name, default)
         if isinstance(raw, str):
-            text = raw.strip()
-            raw = int(text) if text.isascii() and text.isdigit() else None
+            raw = int(raw) if raw.isascii() and raw.isdigit() else None
         if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= ceiling:
             raise SsoError(f"{name} must be a whole number of seconds from 0 to {ceiling}")
         return raw
