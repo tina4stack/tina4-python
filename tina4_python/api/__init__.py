@@ -808,7 +808,8 @@ class Api:
                 close()
 
     def _url(self, path: str) -> str:
-        if path.startswith("http"):
+        # Only an http:// or https:// URL is absolute; "httpbin/x" is a path.
+        if path.startswith(("http://", "https://")):
             return path
         return f"{self.base_url}/{path.lstrip('/')}" if path else self.base_url
 

@@ -96,6 +96,16 @@ class TestApiCrossOriginToken:
                 f"same-origin token missing/wrong: {base.last_auth}"
             )
 
+    def test_a_path_starting_with_http_is_relative_to_the_base_url(self):
+        # Only http:// or https:// makes a URL absolute: "httpbin/echo" is a path
+        # on the base, and an absolute URL is used as it is.
+        with _RecordingServer() as base, _RecordingServer() as other:
+            api = Api(base.base_url)
+            assert api.get("httpbin/echo")["http_code"] == 200
+            assert base.last_path == "/httpbin/echo"
+            assert api.get(f"{other.base_url}/absolute")["http_code"] == 200
+            assert other.last_path == "/absolute"
+
 
 @pytest.mark.parametrize("mode", ["get", "post", "upload", "download", "stream"])
 @pytest.mark.parametrize("off_origin", [False, True])

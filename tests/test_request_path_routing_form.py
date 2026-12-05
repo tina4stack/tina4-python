@@ -114,3 +114,14 @@ def test_more_than_one_trailing_slash_reaches_no_route(guarded):
     for path in ("/rpf-open/x//", "/rpf-open/x///"):
         assert guarded.get(path).status == 404, path
     assert SERVED == []
+
+
+def test_a_dot_segment_is_not_resolved_before_matching(guarded):
+    assert guarded.get("/rpf-x/../rpf-open/y").status == 404
+    assert SERVED == []
+
+
+def test_a_parameter_never_carries_a_parent_segment(guarded):
+    for path in ("/rpf-open/..", "/rpf-open/%2e%2e", "/rpf-open/%2E%2E", "/rpf-open/a%2F.."):
+        assert guarded.get(path).status == 404, path
+    assert SERVED == []
