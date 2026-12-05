@@ -43,6 +43,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from conftest import memcached_clock_lead
 from tina4_python.cache import _MemcachedBackend
 
 MEMCACHED_URL = os.environ.get("TINA4_TEST_MEMCACHED_URL", "memcached://localhost:11211")
@@ -64,7 +65,14 @@ def _reachable() -> bool:
         return False
 
 
-memcached_up = pytest.mark.skipif(not _reachable(), reason="memcached service not reachable")
+memcached_up = pytest.mark.skipif(not _reachable(),
+                                  reason=f"[needs:memcached] memcached not reachable at {MEMCACHED_URL}")
+
+
+def _server_clock_lead() -> float:
+    """memcached's clock vs this host's (see conftest.memcached_clock_lead)."""
+    parsed = urlparse(MEMCACHED_URL if "://" in MEMCACHED_URL else "//" + MEMCACHED_URL)
+    return memcached_clock_lead(parsed.hostname or "localhost", parsed.port or 11211)
 
 
 def _server_remaining_ttl(backend, key: str) -> int | None:
@@ -116,9 +124,13 @@ def test_a_ttl_beyond_the_cliff_keeps_its_full_lifetime():
 
     remaining = _server_remaining_ttl(backend, key)
     assert remaining is not None, "memcached did not report a remaining TTL (needs 1.6+)"
-    assert abs(remaining - SIXTY_DAYS) <= 60, (
+    # The absolute exptime was stamped by this host's clock; the server counts
+    # down on its own. Expect SIXTY_DAYS shifted by the measured clock offset.
+    expected = SIXTY_DAYS - _server_clock_lead()
+    assert abs(remaining - expected) <= 60, (
         f"the server intends to keep this entry {remaining}s, not the "
-        f"{SIXTY_DAYS}s that was asked for. A CLAMP to {THIRTY_DAYS} looks like "
+        f"{SIXTY_DAYS}s that was asked for (expected {expected:.0f}s after the "
+        f"server clock offset). A CLAMP to {THIRTY_DAYS} looks like "
         "a working cache and silently discards more than half the lifetime the "
         "operator configured."
     )

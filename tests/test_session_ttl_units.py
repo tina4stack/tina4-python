@@ -47,10 +47,11 @@ import uuid
 
 import pytest
 
+from conftest import memcached_clock_lead, service_address
+
 from tina4_python.session_handlers import MemcachedSessionHandler
 
-MEMCACHED_HOST = os.environ.get("TINA4_TEST_MEMCACHED_HOST", "127.0.0.1")
-MEMCACHED_PORT = int(os.environ.get("TINA4_TEST_MEMCACHED_PORT", "11211"))
+MEMCACHED_HOST, MEMCACHED_PORT = service_address("TINA4_TEST_MEMCACHED_URL", "memcached://127.0.0.1:11211")
 
 # The protocol boundary itself. Anything at or below this is relative seconds;
 # anything above it is read as an absolute unix timestamp.
@@ -135,7 +136,10 @@ def test_session_ttl_above_the_memcached_thirty_day_boundary_survives(handler):
                 "the handler claimed the session was stored but the server does not have it"
             )
             remaining = _raw_remaining_ttl(handler._key(session_id))
-            assert abs(remaining - over_the_boundary) < 60, (
+            # Stamped with this host's clock, counted down on memcached's: compare
+            # against memcached's clock (conftest.memcached_clock_lead).
+            expected = over_the_boundary - memcached_clock_lead(MEMCACHED_HOST, MEMCACHED_PORT)
+            assert abs(remaining - expected) < 60, (
                 f"asked for a {over_the_boundary}s session; the server says {remaining}s "
                 "remain. A clamp to the 30-day ceiling silently shortens a lifetime the "
                 "operator explicitly asked to be longer."

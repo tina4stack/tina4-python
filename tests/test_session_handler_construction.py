@@ -50,11 +50,12 @@ import uuid
 
 import pytest
 
+from conftest import service_address
+
 from tina4_python.database import Database
 from tina4_python.session import DatabaseSessionHandler
 
-REDIS_HOST = os.environ.get("TINA4_SESSION_REDIS_HOST", "127.0.0.1")
-REDIS_PORT = int(os.environ.get("TINA4_SESSION_REDIS_PORT", "6379"))
+REDIS_HOST, REDIS_PORT = service_address("TINA4_TEST_REDIS_URL", "redis://127.0.0.1:6379")
 
 
 def _closed_port() -> int:

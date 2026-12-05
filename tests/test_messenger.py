@@ -328,7 +328,7 @@ class TestMessengerAttachmentsLive:
         subject = f"attach-file-{uuid.uuid4().hex[:8]}"
 
         f = tmp_path / "report.csv"
-        f.write_text("a,b,c\n1,2,3")
+        f.write_bytes(b"a,b,c\n1,2,3")  # bytes: write_text writes CRLF on Windows
 
         result = m.send(
             to=addr, subject=subject, body="See attached", attachments=[str(f)]
