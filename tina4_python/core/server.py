@@ -43,7 +43,20 @@ from tina4_python import __version__
 
 # Middleware singletons — created once on import
 _cors = CorsMiddleware()
-_rate_limiter = RateLimiter()
+# Built with fixed numbers so importing never reads (or rejects) the environment;
+# _refresh_rate_limit_from_env() applies the policy at startup.
+_rate_limiter = RateLimiter(100, 60)
+
+
+def _refresh_rate_limit_from_env() -> None:
+    """Read the rate-limit policy once, at startup (run(), asgi(), TestClient).
+
+    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT or
+    TINA4_RATE_WINDOW holds a value that cannot work.
+    """
+    from tina4_python.core.rate_limiter import load_policy
+    policy = load_policy()
+    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
 
 
 def _refresh_cors_from_env() -> None:
@@ -1695,6 +1708,9 @@ def _init_session(request: Request) -> None:
         else:
             sess = Session()
             sess.start(sid_match)
+            # The cookie the browser holds: if this request ends that session,
+            # the response tells the browser to drop it (_stage_session_save).
+            sess._incoming_cookie = sid_match
 
         request.session = sess
         # Probabilistic garbage collection (1% of requests)
@@ -1727,11 +1743,17 @@ def _init_session(request: Request) -> None:
 
 
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
-    """Check rate limit. Returns an error Response if blocked, else None."""
-    rate_enabled = os.environ.get("TINA4_RATE_LIMIT", "")
-    if not rate_enabled:
+    """Check rate limit. Returns an error Response if blocked, else None.
+
+    Runs when TINA4_RATE_LIMIT is set (to anything but false, 0, no or off).
+    The policy is read once at startup; health and readiness probes are never
+    counted. See core/rate_limiter.py.
+    """
+    from tina4_python.core.rate_limiter import current_policy, is_probe
+    policy = current_policy()
+    if not policy.enabled or is_probe(request):
         return None
-    _rate_limiter.configure_from_env()
+    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
     allowed, info = _rate_limiter.check(request.ip)
     _rate_limiter.apply_headers(response, info)
     if not allowed:
@@ -3146,8 +3168,29 @@ def _session_needs_cookie(session) -> bool:
     sid = getattr(session, "session_id", None) or getattr(session, "id", None)
     if not sid:
         return False
+    # Only a session the store holds: one whose write failed (an outage) would
+    # replace the cookie the browser holds with an id that names nothing.
+    is_stored = getattr(session, "is_stored", None)
+    if callable(is_stored):
+        return is_stored()
     is_fresh = getattr(session, "is_fresh", None)
     return not (callable(is_fresh) and is_fresh())
+
+
+def _session_ended_in_browser(session) -> bool:
+    """Whether the request brought a session cookie and called destroy() on that
+    session. A session save() found ended by another request is forgotten with
+    no cookie (ADR-0087)."""
+    destroyed = getattr(session, "is_destroyed", None)
+    if not (callable(destroyed) and destroyed()):
+        return False
+    sid = getattr(session, "session_id", None)
+    # A session whose id was kept through a failed store read gets no cookie at
+    # all, not even an expiring one (ADR-0021 s6).
+    unconfirmed = getattr(session, "is_unconfirmed", None)
+    if callable(unconfirmed) and unconfirmed():
+        return False
+    return not sid and bool(getattr(session, "_incoming_cookie", None)) and hasattr(session, "clear_cookie_header")
 
 
 def _stage_session_save(ctx: DispatchContext) -> None:
@@ -3176,6 +3219,12 @@ def _stage_session_save(ctx: DispatchContext) -> None:
                 # TINA4_SESSION_SECURE a silent no-op (#95).
                 ctx.response.header(
                     "set-cookie", session.cookie_header(request=ctx.request)
+                )
+            elif _session_ended_in_browser(session):
+                # The request called destroy() on the session its cookie named:
+                # an expired cookie, so the browser stops presenting the dead id.
+                ctx.response.header(
+                    "set-cookie", session.clear_cookie_header(request=ctx.request)
                 )
         # Probabilistic GC (~1% of requests). INSIDE the try and AFTER the save,
         # exactly as before: a session that failed to save does not then get
@@ -4630,6 +4679,15 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     # explicit arguments would leak them into the "argument" precedence tier
     # and make an operator's env unable to override the framework's own guess.
     Log.configure()
+
+    # The rate-limit policy is read once, here. A value that cannot work stops
+    # the boot with a message naming the setting, like the secret check above.
+    from tina4_python.core.rate_limiter import RateLimitConfigError
+    try:
+        _refresh_rate_limit_from_env()
+    except RateLimitConfigError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
 
     # Install a top-level exception hook so uncaught exceptions bubbling
     # out of anything (a route handler, a background task, the event

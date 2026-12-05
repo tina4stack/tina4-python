@@ -22,6 +22,7 @@ import json
 import time
 import hashlib
 import secrets
+import threading
 from pathlib import Path
 
 
@@ -85,6 +86,54 @@ def session_strict_mode() -> bool:
     ).strip().lower() in ("true", "1", "yes", "on")
 
 
+#: TINA4_SESSION_TTL when it is unset, blank or not usable.
+DEFAULT_SESSION_TTL = 3600
+
+_ttl_warned: set = set()
+
+
+def session_ttl() -> int:
+    """The session lifetime in seconds, from ``TINA4_SESSION_TTL``.
+
+    The one reader of the setting, so the stored deadline and the cookie can
+    never disagree about it:
+
+    * unset or blank: 3600;
+    * a whole number of zero or more: that many seconds. ``0`` means the session
+      never expires: the record keeps no deadline and the cookie carries no
+      Max-Age, so the browser keeps it until it closes;
+    * anything else (``-1``, ``abc``, ``1e3``, ``12.5``): 3600, with one warning
+      naming the setting. A negative lifetime would hand the browser a cookie it
+      deletes at once, and text used to break every request.
+    """
+    raw = os.environ.get("TINA4_SESSION_TTL")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_SESSION_TTL
+    value = raw.strip()
+    if value.isascii() and value.isdigit():
+        return int(value)
+    if raw not in _ttl_warned:
+        _ttl_warned.add(raw)
+        from tina4_python.debug import Log
+        Log.warning(
+            f"TINA4_SESSION_TTL={raw!r} is not a whole number of seconds (0 or more); "
+            f"using {DEFAULT_SESSION_TTL}"
+        )
+    return DEFAULT_SESSION_TTL
+
+
+#: Saves of one session id inside this process take one of these locks, so
+#: two requests (threads) that finish together merge one after the other
+#: instead of both merging into the same old record. Striped, so the set never
+#: grows with the number of sessions. Saves from different processes (several
+#: workers, several hosts) are not covered: see Session.save().
+_SAVE_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _save_lock(session_id: str) -> threading.Lock:
+    return _SAVE_LOCKS[int(hashlib.sha256(session_id.encode()).hexdigest()[:8], 16) % len(_SAVE_LOCKS)]
+
+
 def _fingerprint(value):
     """The stored form of a value, for telling whether a request changed it.
 
@@ -119,6 +168,47 @@ class SessionHandler:
         pass
 
 
+#: On Windows a record cannot be opened while a save renames its replacement
+#: into place, and the rename is refused while the record is open. Either is
+#: tried again this many times, 10 ms apart, before the error is reported.
+#: POSIX has neither window.
+_WINDOWS_RETRIES = 99 if os.name == "nt" else 0
+
+
+def _retrying(action):
+    for _ in range(_WINDOWS_RETRIES):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.01)
+    return action()
+
+
+def _read_file(target: Path) -> str:
+    return _retrying(lambda: target.read_text(encoding="utf-8"))
+
+
+def _replace_file(target: Path, text: str) -> None:
+    """Write ``text`` to ``target`` whole or not at all.
+
+    The record is written to a temporary file beside it and renamed over it, so
+    a request reading the session while another saves it sees the old record or
+    the new one, never a half-written file. A half-written file read as no
+    session at all, which ended the session for that request.
+
+    A record the operator made read-only is still refused, as it was when the
+    record was written in place: the rename alone would replace it.
+    """
+    if target.exists():
+        _retrying(lambda: open(target, "r+b").close())
+    tmp = target.with_name(f"{target.name}.{secrets.token_hex(6)}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        _retrying(lambda: os.replace(tmp, target))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class FileSessionHandler(SessionHandler):
     """File-based session storage (default, zero-dep)."""
 
@@ -136,7 +226,7 @@ class FileSessionHandler(SessionHandler):
         # This is a WRITE-time default only. read() must never consult it: the
         # deadline is absolute and baked in at write time, so a reader with a
         # different ttl can never judge someone else's record.
-        self._ttl = int(ttl if ttl is not None else os.environ.get("TINA4_SESSION_TTL", "3600"))
+        self._ttl = int(ttl) if ttl is not None else session_ttl()
         self._path.mkdir(parents=True, exist_ok=True)
 
     def _file(self, session_id: str) -> Path:
@@ -148,11 +238,16 @@ class FileSessionHandler(SessionHandler):
         if not f.exists():
             return {}
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            data = json.loads(_read_file(f))
             if data.get("_expires", 0) and time.time() > data["_expires"]:
                 f.unlink(missing_ok=True)
                 return {}
             return data.get("_data", {})
+        except (PermissionError, IsADirectoryError):
+            # Not "no such session": the record is there and could not be read.
+            # Reported as a failed read, so this request neither ends the
+            # session nor takes the client's id.
+            raise
         except (json.JSONDecodeError, OSError):
             return {}
 
@@ -160,10 +255,7 @@ class FileSessionHandler(SessionHandler):
         f = self._file(session_id)
         effective_ttl = ttl if ttl > 0 else self._ttl
         expires = time.time() + effective_ttl if effective_ttl > 0 else 0
-        f.write_text(
-            json.dumps({"_data": data, "_expires": expires}, default=str),
-            encoding="utf-8",
-        )
+        _replace_file(f, json.dumps({"_data": data, "_expires": expires}, default=str))
 
     def destroy(self, session_id: str):
         self._file(session_id).unlink(missing_ok=True)
@@ -187,7 +279,7 @@ class DatabaseSessionHandler(SessionHandler):
         # Same contract as FileSessionHandler above: TINA4_SESSION_TTL reaches
         # every backend (ADR-0024). Write-time default only - read() compares the
         # absolute stored deadline and never consults this.
-        self._ttl = int(ttl if ttl is not None else os.environ.get("TINA4_SESSION_TTL", "3600"))
+        self._ttl = int(ttl) if ttl is not None else session_ttl()
         # NO NETWORK I/O IN A CONSTRUCTOR (ADR-0021). _ensure_table() runs
         # table_exists() + CREATE TABLE + commit() - real DDL on a real
         # connection - and it used to run HERE. Because the request path builds a
@@ -335,7 +427,7 @@ class Session:
 
     def __init__(self, handler: SessionHandler = None, ttl: int = None):
         self._handler = handler or self._resolve_handler()
-        self._ttl = ttl or int(os.environ.get("TINA4_SESSION_TTL", "3600"))  # 60 min
+        self._ttl = ttl or session_ttl()
         self._session_id: str | None = None
         self._data: dict = {}
         self._dirty: bool = False
@@ -359,6 +451,15 @@ class Session:
         #: True when the LAST backend read raised rather than returning a miss.
         #: Lets start() tell "no such session" from "the store is unreachable".
         self._last_read_failed: bool = False
+        #: True when start() kept the cookie's id because the store did not
+        #: answer the read (ADR-0021 s6). The store has not confirmed the id, so
+        #: for the rest of this request nothing is written under it and no
+        #: cookie is sent: the browser keeps the cookie it holds and resumes
+        #: once the store answers.
+        self._unconfirmed: bool = False
+        #: True once destroy() ran in this request: the one case the response
+        #: tells the browser to drop the cookie (ADR-0087).
+        self._destroyed: bool = False
         # Backend-failure policy (parity across all 4 frameworks): a backend
         # that becomes unreachable mid-request must NEVER take the whole app
         # down with it, and must NEVER fail silently. The default is
@@ -531,19 +632,24 @@ class Session:
         if session_id is not None and not is_valid_session_id(session_id):
             session_id = None
 
+        self._unconfirmed = False
         if session_id:
             existing = self._safe_read(session_id)
             if existing or self._last_read_failed:
                 # Adopt when the store HAS the session, and also when the store
                 # could not be reached: an outage is not evidence the id is
                 # unknown, and rotating on it would log every user out over a
-                # blip. The backend-failure policy is degrade, not rotate.
+                # blip. The backend-failure policy is degrade, not rotate
+                # (ADR-0021 s6).
                 self._session_id = session_id
                 self._data = existing
                 self._dirty = False
-                # An outage adopts the id with an empty session: not a record
-                # this request has seen, so its first save writes whole.
                 self._stored = bool(existing)
+                # An id kept through a failed read is not confirmed by the
+                # store. Nothing is written under it for this request and no
+                # cookie goes out: a save would write a near-empty record over
+                # the user's real one, or store an id the client chose.
+                self._unconfirmed = not existing
                 self._loaded = _fingerprints(existing)
                 self._cleared = False
                 self._ended = False
@@ -661,6 +767,21 @@ class Session:
         # session re-writes even when not dirty, to slide its deadline forward.
         if self.is_fresh():
             return True
+        # The id came from the cookie through a failed read (start()): the store
+        # has not confirmed it, so nothing is written under it. False, with the
+        # dirty flag kept, as for any write the backend did not take.
+        if self._unconfirmed:
+            return False
+        # Two requests of this session finishing together in this process take
+        # turns here, so each merges into the record the other just wrote and
+        # both changes are kept. Across processes the saves can still overlap:
+        # each writes a whole record (the file store renames a finished file
+        # into place), so the record is never left broken, but the later save
+        # can drop what the earlier one changed (last writer wins).
+        with _save_lock(self._session_id):
+            return self._save_merged()
+
+    def _save_merged(self) -> bool:
         record = self._data
         if self._stored:
             current = self._safe_read(self._session_id)
@@ -684,6 +805,19 @@ class Session:
             self._loaded = _fingerprints(self._data)
             return True
         return False
+
+    def is_unconfirmed(self) -> bool:
+        """Whether start() kept the cookie's id through a failed store read.
+        Such a session is never written and never given a cookie (not even an
+        expiring one) for the rest of the request."""
+        return self._unconfirmed
+
+    def is_stored(self) -> bool:
+        """Whether the store holds this session: start() resumed a record, or a
+        save has written one. Only such a session is given a cookie: a cookie
+        for a session whose write failed would name nothing, and would replace
+        the one the browser already holds."""
+        return bool(self._session_id) and self._stored
 
     def is_fresh(self) -> bool:
         """Whether this session is only an id: nothing has stored it and it
@@ -720,10 +854,21 @@ class Session:
         self._loaded = {}
 
     def destroy(self):
-        """Destroy the session entirely."""
+        """Destroy the session entirely.
+
+        The record is removed and the id forgotten. When the request brought
+        the session's cookie, the response carries a cookie that tells the
+        browser to drop it (see ``clear_cookie_header``)."""
         if self._session_id:
             self._safe_destroy(self._session_id)
             self._forget()
+            self._destroyed = True
+
+    def is_destroyed(self) -> bool:
+        """Whether destroy() ran in this request. Only then does the response
+        carry an expired cookie; a session save() found ended by another request
+        is forgotten with no cookie at all (ADR-0087)."""
+        return self._destroyed
 
     def regenerate(self) -> str | None:
         """Regenerate session ID (prevents fixation attacks).
@@ -753,9 +898,12 @@ class Session:
                     merged = self._merged(current)
                     self._data.clear()
                     self._data.update(merged)
-        if old_id:
+        # An id kept through a failed read (start()) names a record this request
+        # never saw: it is left alone rather than destroyed with nothing carried.
+        if old_id and not self._unconfirmed:
             self._safe_destroy(old_id)
         self._session_id = secrets.token_urlsafe(32)
+        self._unconfirmed = False
         self._dirty = True
         # Nothing is stored under the new id yet, so the save writes it whole.
         self._stored = False
@@ -791,22 +939,37 @@ class Session:
             TINA4_SESSION_SECURE    Secure flag (default: false). Forces
                                     Secure on regardless of request scheme.
             TINA4_SESSION_SAMESITE  SameSite attribute (default: Lax)
+            TINA4_SESSION_TTL       Max-Age (default: 3600). 0 sends no
+                                    Max-Age: the browser keeps the cookie
+                                    until it closes, and the record never
+                                    expires.
 
         The Secure attribute is set when ANY of the following holds:
 
           1. TINA4_SESSION_SECURE is truthy (explicit opt-in), OR
           2. SameSite is ``None`` — browsers reject SameSite=None without
              Secure, OR
-          3. the request is really on https — detected proxy-aware via
-             ``request.is_secure_scheme()`` (honours x-forwarded-proto, first
-             hop of a comma chain), so a session behind a TLS-terminating
-             proxy still ships Secure (#95).
+          3. the request is really on https — ``request.is_secure_scheme()``:
+             the connection's own scheme, or x-forwarded-proto (first hop of a
+             comma chain) when the peer is listed in TINA4_TRUSTED_PROXIES.
+             Behind a TLS proxy that is not listed, set TINA4_SESSION_SECURE=true
+             (or list the proxy).
 
         Plain HTTP with no proxy signal and no TLS stays non-Secure: a Secure
         cookie over plain http is undeliverable and would silently break the
         session. Pass ``request`` so the scheme can be detected; omit it and
         only the env/SameSite signals apply.
         """
+        return self._cookie(self._session_id, self._ttl if self._ttl > 0 else None, cookie_name, request)
+
+    def clear_cookie_header(self, cookie_name: str = None, request=None) -> str:
+        """A Set-Cookie header value that tells the browser to drop the session
+        cookie: an empty value with ``Max-Age=0`` and the same attributes the
+        cookie was set with. Sent on the response of a request that ended the
+        session it brought, so the browser stops presenting the dead id."""
+        return self._cookie("", 0, cookie_name, request)
+
+    def _cookie(self, value: str, max_age, cookie_name: str = None, request=None) -> str:
         if cookie_name is None:
             cookie_name = session_cookie_name()
         samesite = os.environ.get("TINA4_SESSION_SAMESITE", "Lax")
@@ -820,13 +983,14 @@ class Session:
             or (request is not None and request.is_secure_scheme())
         )
 
-        parts = [f"{cookie_name}={self._session_id}", "Path=/"]
+        parts = [f"{cookie_name}={value}", "Path=/"]
         if httponly:
             parts.append("HttpOnly")
         if secure:
             parts.append("Secure")
         parts.append(f"SameSite={samesite}")
-        parts.append(f"Max-Age={self._ttl}")
+        if max_age is not None:
+            parts.append(f"Max-Age={max_age}")
         return "; ".join(parts)
 
     def gc(self):
@@ -842,5 +1006,5 @@ class Session:
 __all__ = [
     "Session", "SessionHandler",
     "FileSessionHandler", "DatabaseSessionHandler",
-    "session_cookie_name",
+    "session_cookie_name", "session_ttl",
 ]

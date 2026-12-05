@@ -635,3 +635,19 @@ def _tina4_allow_private_requests_for_local_listeners():
         os.environ.pop("TINA4_ALLOW_PRIVATE_REQUESTS", None)
     else:
         os.environ["TINA4_ALLOW_PRIVATE_REQUESTS"] = saved
+
+
+# ── Rate-limit policy isolation ─────────────────────────────────────────────
+#
+# The server reads its rate-limit policy once, at startup (run(), asgi(),
+# TestClient()). A test that sets TINA4_RATE_LIMIT and starts a TestClient must
+# not leave that policy, or the counts it made, behind for the next test.
+@pytest.fixture(autouse=True)
+def _tina4_fresh_rate_limit_policy():
+    yield
+    limiter_module = sys.modules.get("tina4_python.core.rate_limiter")
+    if limiter_module is not None and hasattr(limiter_module, "reset_policy"):
+        limiter_module.reset_policy()
+    server_module = sys.modules.get("tina4_python.core.server")
+    if server_module is not None:
+        server_module._rate_limiter.reset()
