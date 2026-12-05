@@ -244,14 +244,6 @@ class Sso:
         })
         return f"{self.discover()['authorization_endpoint']}?{query}"
 
-    @staticmethod
-    def _jwt_payload(token):
-        try:
-            part = token.split(".")[1]
-            return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
-        except (IndexError, ValueError, json.JSONDecodeError) as exc:
-            raise SsoError("provider returned an invalid ID token") from exc
-
     def _introspect(self, access_token):
         result = self._request_json(self.discover()["introspection_endpoint"], {
             "token": access_token, "token_type_hint": "access_token"
@@ -265,8 +257,13 @@ class Sso:
             raise SsoError("OIDC token audience mismatch")
         return result
 
-    def _verify_id_token(self, token, nonce=None):
-        """jwks mode: the ID token's verified claims (ADR-0114, tina4_python.sso_jwks)."""
+    def _verify_id_token(self, token, nonce=None, signature=True):
+        """The ID token's verified claims, in both modes (ADR-0114, tina4_python.sso_jwks).
+
+        iss, aud/azp, exp, iat, sub and (at sign-in) the nonce. jwks mode also checks the
+        signature against the provider's JWKS; introspection mode leaves the signature
+        to TLS, as the token comes straight from the token endpoint (OIDC Core 3.1.3.7).
+        """
         if self._jwks_verifier is None:
             from tina4_python.sso_jwks import JwksVerifier
 
@@ -274,7 +271,7 @@ class Sso:
                 self.issuer, self.client_id, self.clock_skew,
                 lambda: self._request_json(self.discover()["jwks_uri"]), self.jwks_max_age,
             )
-        return self._jwks_verifier.verify(token, nonce)
+        return self._jwks_verifier.verify(token, nonce, signature)
 
     def _with_userinfo(self, claims, access_token, metadata):
         """Merge UserInfo over verified claims, only for the same subject (OIDC Core 5.3.2).
@@ -314,15 +311,31 @@ class Sso:
             "roles": sorted(set(map(str, roles))), "groups": sorted(set(map(str, groups))),
         }
 
+    @staticmethod
+    def _introspected_subject(claims, id_claims):
+        """The introspected identity must be the ID token's subject (OIDC Core 3.1.3.7).
+
+        An introspection answer without a sub (RFC 7662 makes it optional) takes the
+        ID token's, so UserInfo is then checked against the verified subject.
+        """
+        if claims.get("sub") is None:
+            return {**claims, "sub": id_claims["sub"]}
+        if claims["sub"] != id_claims["sub"]:
+            raise SsoError("OIDC ID token subject does not match the introspected token")
+        return claims
+
     def callback(self, request_or_session, query=None):
         session = getattr(request_or_session, "session", request_or_session)
         query = query if query is not None else getattr(request_or_session, "query", {})
         pending = session.get(self.PENDING_KEY) if session else None
-        if session:
-            session.delete(self.PENDING_KEY)
         state, code = str(query.get("state", "")), str(query.get("code", ""))
-        if not isinstance(pending, dict) or not code or not hmac.compare_digest(state, str(pending.get("state", ""))):
+        # Compare first, consume after: a callback with a wrong state is refused and
+        # leaves the sign-in in progress alone; only the matching one uses it up.
+        # Bytes, so a non-ASCII state is refused rather than raising.
+        if not isinstance(pending, dict) or not code or not hmac.compare_digest(
+                state.encode(), str(pending.get("state", "")).encode()):
             raise SsoError("OIDC callback state is invalid or already consumed")
+        session.delete(self.PENDING_KEY)
         if int(time.time()) - int(pending.get("created_at", 0)) > 600:
             raise SsoError("OIDC callback state has expired")
         tokens = self._request_json(self.discover()["token_endpoint"], {
@@ -333,14 +346,11 @@ class Sso:
         access_token, id_token = tokens.get("access_token"), tokens.get("id_token")
         if not access_token or not id_token:
             raise SsoError("OIDC token response is incomplete")
-        if self.verify == "jwks":
-            claims = self._verify_id_token(id_token, nonce=str(pending.get("nonce", "")))
-            claims = self._with_userinfo(claims, access_token, self.discover())
-        else:
-            claims = self._introspect(access_token)
-            if not hmac.compare_digest(str(self._jwt_payload(id_token).get("nonce", "")), str(pending.get("nonce", ""))):
-                raise SsoError("OIDC ID token nonce mismatch")
-            claims = self._with_userinfo(claims, access_token, self.discover())
+        claims = self._verify_id_token(id_token, nonce=str(pending.get("nonce", "")),
+                                       signature=self.verify == "jwks")
+        if self.verify == "introspection":
+            claims = self._introspected_subject(self._introspect(access_token), claims)
+        claims = self._with_userinfo(claims, access_token, self.discover())
         identity = self._normalize(claims)
         session.regenerate()
         session.set(self.SESSION_KEY, {
@@ -375,7 +385,10 @@ class Sso:
             if self.verify == "jwks":
                 identity = self._refreshed_identity(stored, tokens)
             else:
-                claims = self._with_userinfo(self._introspect(access_token), access_token, self.discover())
+                claims = self._introspect(access_token)
+                if tokens.get("id_token"):
+                    claims = self._introspected_subject(claims, self._verify_id_token(tokens["id_token"], signature=False))
+                claims = self._with_userinfo(claims, access_token, self.discover())
                 identity = self._normalize(claims)
             stored.update({
                 "identity": identity, "access_token": access_token,
@@ -400,16 +413,31 @@ class Sso:
             raise SsoError("OIDC refreshed ID token subject changed")
         return self._normalize(self._with_userinfo(claims, tokens["access_token"], self.discover()))
 
+    def _absolute_return(self, path):
+        """The local path on this application's origin, which is the redirect URI's."""
+        parsed = urlparse(self.redirect_uri)
+        return f"{parsed.scheme}://{parsed.netloc}{path}"
+
     def logout(self, request_or_session, return_to="/"):
+        """End the local session, whatever state the SSO identity is in, then hand off.
+
+        The session (and the provider tokens in it) is destroyed first and always.
+        The provider is told an ABSOLUTE return address: TINA4_SSO_POST_LOGOUT_REDIRECT_URI
+        when set, else the safe local path on the redirect URI's origin.
+        """
         session = getattr(request_or_session, "session", request_or_session)
         stored = session.get(self.SESSION_KEY) if session else {}
         id_token = stored.get("id_token") if isinstance(stored, dict) else None
         if session:
             session.destroy()
-        endpoint = self.discover().get("end_session_endpoint")
-        target = self.post_logout_redirect_uri or self._safe_return(return_to)
+        local = self._safe_return(return_to)
+        try:
+            endpoint = self.discover().get("end_session_endpoint")
+        except SsoError:
+            endpoint = None
         if not endpoint:
-            return target
+            return self.post_logout_redirect_uri or local
+        target = self.post_logout_redirect_uri or self._absolute_return(local)
         params = {"post_logout_redirect_uri": target, "client_id": self.client_id}
         if id_token:
             params["id_token_hint"] = id_token
@@ -464,7 +492,9 @@ class Sso:
 
         Router.add("GET", "/auth/login", login_route, auth_required=False)
         Router.add("GET", "/auth/callback", callback_route, auth_required=False)
-        Router.add("POST", "/auth/logout", logout_route, auth_required=True)
+        # Public on purpose: signing out must work once the provider's token lifetime
+        # has passed, which is exactly when the gate stops counting the identity.
+        Router.add("POST", "/auth/logout", logout_route, auth_required=False)
         cls._mounted = True
         return True
 
