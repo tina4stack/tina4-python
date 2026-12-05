@@ -13,7 +13,8 @@
 #   * Ordinary routes never contact the provider.
 #   * The SSO routes fetch discovery when first used; when that fails they
 #     answer 503 SSO_PROVIDER_UNAVAILABLE, and the fetch is retried at most
-#     once per 60 seconds.
+#     once per 60 seconds. Signing out still ends the local session and
+#     returns to the application.
 #
 # Before, the application could not start at all while the provider was down.
 # NO DOUBLES: a real loopback discovery endpoint (http.server on a real socket,
@@ -106,10 +107,10 @@ def _env(provider):
     }
 
 
-def _get(port, path):
+def _get(port, path, method="GET"):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     try:
-        conn.request("GET", path)
+        conn.request(method, path)
         response = conn.getresponse()
         return response.status, response.getheader("Location"), response.read().decode(errors="replace")
     finally:
@@ -157,6 +158,8 @@ def test_sign_in_answers_503_while_the_provider_is_down_and_retries_at_most_once
         status, _, body = _get(port, "/auth/login")
         assert status == 503, body
         assert json.loads(body)["code"] == "SSO_PROVIDER_UNAVAILABLE"
+        status, location, body = _get(port, "/auth/logout", "POST")
+        assert (status, location) == (302, "/"), body
         provider.start()
         assert _get(port, "/auth/login")[0] == 503
         assert provider.hits == 0, "no new fetch within 60 seconds of a failed one"
