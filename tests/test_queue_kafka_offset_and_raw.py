@@ -96,9 +96,10 @@ def test_push_without_raw_on_file_backend_is_unchanged():
 def test_raw_push_emits_unenveloped_value(monkeypatch):
     pytest.importorskip("confluent_kafka", reason="confluent-kafka not installed (uv sync --extra test)")
     if not KAFKA_BROKERS:
-        pytest.skip("kafka not set: export TINA4_KAFKA_BROKERS (e.g. 127.0.0.1:9092)")
+        pytest.skip("[needs:kafka] kafka not set: export TINA4_TEST_KAFKA_URL (e.g. 127.0.0.1:9092)")
     monkeypatch.delenv("TINA4_QUEUE_URL", raising=False)
     monkeypatch.setenv("TINA4_KAFKA_GROUP_ID", "tina4_raw_" + secrets.token_hex(8))
+    monkeypatch.setenv("TINA4_KAFKA_BROKERS", KAFKA_BROKERS)  # the facade reads the runtime name
     topic = "tina4_raw_" + secrets.token_hex(6)
     external_schema = {"event_type": "order.created", "order_id": 42, "amount": 9.99}
 
@@ -124,9 +125,10 @@ def test_non_raw_push_still_carries_the_envelope(monkeypatch):
     """Positive control for #264: the default push is still enveloped + id'd."""
     pytest.importorskip("confluent_kafka", reason="confluent-kafka not installed (uv sync --extra test)")
     if not KAFKA_BROKERS:
-        pytest.skip("kafka not set: export TINA4_KAFKA_BROKERS (e.g. 127.0.0.1:9092)")
+        pytest.skip("[needs:kafka] kafka not set: export TINA4_TEST_KAFKA_URL (e.g. 127.0.0.1:9092)")
     monkeypatch.delenv("TINA4_QUEUE_URL", raising=False)
     monkeypatch.setenv("TINA4_KAFKA_GROUP_ID", "tina4_env_" + secrets.token_hex(8))
+    monkeypatch.setenv("TINA4_KAFKA_BROKERS", KAFKA_BROKERS)  # the facade reads the runtime name
     topic = "tina4_env_" + secrets.token_hex(6)
 
     producer = Queue(topic=topic, backend="kafka")

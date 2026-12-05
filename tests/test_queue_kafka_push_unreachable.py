@@ -60,9 +60,10 @@ def test_push_to_the_real_broker_is_confirmed_and_read_back(monkeypatch):
     """Positive control: delivery confirmation does not break a real push."""
     pytest.importorskip("confluent_kafka", reason="confluent-kafka not installed (uv sync --extra test)")
     if not KAFKA_BROKERS:
-        pytest.skip("kafka not set: export TINA4_KAFKA_BROKERS (e.g. 127.0.0.1:9092)")
+        pytest.skip("[needs:kafka] kafka not set: export TINA4_TEST_KAFKA_URL (e.g. 127.0.0.1:9092)")
     monkeypatch.delenv("TINA4_QUEUE_URL", raising=False)
     monkeypatch.setenv("TINA4_KAFKA_GROUP_ID", "tina4_test_" + secrets.token_hex(8))
+    monkeypatch.setenv("TINA4_KAFKA_BROKERS", KAFKA_BROKERS)  # the facade reads the runtime name
     topic = "tina4_confirmed_" + secrets.token_hex(6)
     producer = Queue(topic=topic, backend="kafka")
     try:

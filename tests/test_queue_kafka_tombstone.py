@@ -41,7 +41,7 @@ def _require_broker():
         reason="confluent-kafka not installed (uv sync --extra test)",
     )
     if not KAFKA_BROKERS:
-        pytest.skip("kafka not set: export TINA4_KAFKA_BROKERS (e.g. 127.0.0.1:9092)")
+        pytest.skip("[needs:kafka] kafka not set: export TINA4_TEST_KAFKA_URL (e.g. 127.0.0.1:9092)")
 
 
 def _produce(records, one_per_batch=False):
@@ -52,9 +52,18 @@ def _produce(records, one_per_batch=False):
     batch: the raw socket path decodes only the first record of a fetched batch.
     """
     from confluent_kafka import Producer
+    from confluent_kafka.admin import AdminClient, NewTopic
 
     topic = "tina4_tombstone_" + secrets.token_hex(6)
-    producer = Producer({"bootstrap.servers": KAFKA_BROKERS})
+    # Create the topic BEFORE producing. Left to auto-creation, the first send
+    # can fail with LEADER_NOT_AVAILABLE and be retried on its own, so records
+    # meant to share a batch were split (MEASURED on CI: the "one batch" case
+    # then read the second record, and its next dequeue long-polled an empty
+    # partition for 5s). linger.ms holds both records for the same batch.
+    admin = AdminClient({"bootstrap.servers": KAFKA_BROKERS})
+    for future in admin.create_topics([NewTopic(topic, num_partitions=1, replication_factor=1)]).values():
+        future.result(timeout=15)
+    producer = Producer({"bootstrap.servers": KAFKA_BROKERS, "linger.ms": 200})
     for key, value in records:
         payload = None if value is None else json.dumps(value).encode("utf-8")
         producer.produce(topic, key=key, value=payload, partition=0)
@@ -144,6 +153,9 @@ def test_single_pass_drain_reads_past_a_tombstone(monkeypatch):
         (b"k2", {"n": 2}),
     ])
     monkeypatch.setenv("TINA4_KAFKA_GROUP_ID", "tina4_tomb_drain_" + secrets.token_hex(8))
+    # The Queue facade reads the runtime name; point it at the canonical
+    # coordinate (it only worked before because an earlier test leaked it).
+    monkeypatch.setenv("TINA4_KAFKA_BROKERS", KAFKA_BROKERS)
     queue = Queue(topic=topic, backend="kafka")
     try:
         got = []
@@ -231,16 +243,21 @@ def test_raw_path_cannot_spin_on_a_tombstone_it_cannot_step_past():
     topic = _produce([(b"k1", None), (b"k2", {"n": 1})])  # one batch
     reader = _raw_connector("tina4_tomb_spin_" + secrets.token_hex(8))
     took = []
+    got = []
     def run():
         for _ in range(2):
             started = time.monotonic()
-            reader.dequeue(topic)
+            got.append(reader.dequeue(topic))
             took.append(time.monotonic() - started)
     worker = threading.Thread(target=run, daemon=True)
     try:
         worker.start()
         worker.join(30)
         assert not worker.is_alive(), "dequeue() spun on the tombstone for 30s"
+        # The premise: both records share ONE batch, so the raw decoder sees only
+        # the tombstone. Had they been split, the first call would return the
+        # record and the second would time an empty-partition long poll instead.
+        assert got[0] is None, f"the two records did not share a batch (read {got[0]!r})"
         # The first call includes the metadata round trip; the second must not
         # sit re-fetching the same offset for the whole ~1 s deadline.
         assert took[1] < 0.5, f"dequeue() re-fetched the same offset for {took[1]:.2f}s"
