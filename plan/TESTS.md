@@ -24,7 +24,7 @@ Version: 3.10.37 | Last updated: 2026-03-31
 | 8 | test_csrf_middleware.py | 29 | CSRF protection middleware | Done |
 | 9 | test_database.py | 28 | Database core (connection, CRUD, transactions) | Done |
 | 10 | test_database_drivers.py | 75 | All 6 database drivers | Done |
-| 11 | test_dev_admin.py | 63 | DevAdmin dashboard & gallery | Done |
+| 11 | test_dev_admin.py | 63 | DevAdmin dashboard | Done |
 | 12 | test_dev_mailbox.py | 18 | Dev mailbox | Done |
 | 13 | test_dotenv.py | 21 | DotEnv loader | Done |
 | 14 | test_error_overlay.py | 22 | Error overlay (debug/production) | Done |
@@ -32,7 +32,7 @@ Version: 3.10.37 | Last updated: 2026-03-31
 | 16 | test_fake_data.py | 30 | FakeData generator | Done |
 | 17 | test_form_token.py | 21 | Form token generation/validation | Done |
 | 18 | test_frond.py | 229 | Frond template engine (all features) | Done |
-| 19 | test_gallery.py | 16 | Gallery interactive examples | Done |
+| 19 | test_landing_page_demos.py | 4 | Demos links on the welcome page (the gallery moved to tina4stack/tina4-demos in 3.13.171) | Done |
 | 20 | test_graphql.py | 29 | GraphQL engine | Done |
 | 21 | test_health.py | 13 | Health endpoint | Done |
 | 22 | test_html_element.py | 29 | HtmlElement builder | Done |
@@ -91,7 +91,7 @@ Version: 3.10.37 | Last updated: 2026-03-31
 | Inline Testing | 3 tests | 10+ | Minimal coverage of the Testing.py framework |
 | Validator | 0 dedicated | 15+ | No test_validator.py — may be folded into other tests |
 | Port config | 11 tests | — | Adequate |
-| Gallery | 16 tests | — | Adequate |
+| Demos links | 4 tests | — | Adequate |
 | Health | 13 tests | — | Adequate |
 
 ## All features have test coverage

@@ -1021,32 +1021,10 @@ def _build_template_cache() -> None:
             _template_cache[url_path] = rel
 
 
-def _is_gallery_deployed(name: str) -> bool:
-    """Check if a gallery item's files exist in the project's src/ folder."""
-    import json
-    gallery_dir = Path(__file__).resolve().parent.parent / "gallery" / name
-    meta_file = gallery_dir / "meta.json"
-    if not meta_file.exists():
-        return False
-    src_dir = gallery_dir / "src"
-    if not src_dir.exists():
-        return False
-    project_src = Path.cwd() / "src"
-    for f in src_dir.rglob("*"):
-        if f.is_file():
-            rel = f.relative_to(src_dir)
-            if not (project_src / rel).exists():
-                return False
-    return True
-
-
-def _gallery_btn(name: str, try_url: str) -> str:
-    """Render a Try It or View button depending on deployment state."""
-    if _is_gallery_deployed(name):
-        return (f'<button class="try-btn try-btn-deployed" data-name="{name}" '
-                f'data-try-url="{try_url}" data-deployed="1">View &#8599;</button>')
-    return (f'<button class="try-btn" data-name="{name}" '
-            f'data-try-url="{try_url}">Try It</button>')
+# The demos live in their own repository. The landing page links to them and
+# makes no request of its own.
+DEMOS_REPO_URL = "https://github.com/tina4stack/tina4-demos"
+DEMOS_URL = DEMOS_REPO_URL + "/tree/main/python"
 
 
 def _render_landing_page() -> str:
@@ -1080,27 +1058,11 @@ h1{{font-size:3rem;font-weight:700;margin-bottom:0.25rem;letter-spacing:-1px}}
 .card{{background:#1e293b;border-radius:0.75rem;padding:2rem;border:1px solid #334155}}
 .card h2{{font-size:1.4rem;font-weight:600;margin-bottom:1.25rem;color:#e2e8f0}}
 .code-block{{background:#0f172a;border-radius:0.5rem;padding:1.25rem;overflow-x:auto;font-family:'SF Mono',SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace;font-size:0.85rem;line-height:1.6;color:#4ade80;border:1px solid #1e293b}}
-.gallery{{z-index:1;width:100%;max-width:800px;padding:0 2rem;margin-bottom:3rem}}
-.gallery h2{{font-size:1.4rem;font-weight:600;margin-bottom:1.25rem;color:#e2e8f0;text-align:center}}
-.gallery-grid{{display:flex;gap:1rem;flex-wrap:wrap}}
-.gallery-card{{flex:1 1 220px;background:#1e293b;border:1px solid #334155;border-radius:0.75rem;padding:1.5rem;position:relative;overflow:hidden}}
-.gallery-card .accent{{position:absolute;top:0;left:0;right:0;height:3px}}
-.gallery-card .accent-blue{{background:#3572A5}}
-.gallery-card .accent-green{{background:#22c55e}}
-.gallery-card .accent-purple{{background:#a78bfa}}
-.gallery-card .icon{{font-size:1.5rem;margin-bottom:0.75rem}}
-.gallery-card h3{{font-size:1rem;font-weight:600;margin-bottom:0.5rem;color:#e2e8f0}}
-.gallery-card p{{font-size:0.85rem;color:#94a3b8;line-height:1.5}}
-.gallery-card .try-btn{{display:inline-block;margin-top:0.75rem;padding:0.3rem 0.8rem;background:#3572A5;color:#fff;border:none;border-radius:0.375rem;font-size:0.75rem;font-weight:600;cursor:pointer;transition:opacity 0.15s}}
-.gallery-card .try-btn:hover{{opacity:0.85}}
+.demos p{{color:#94a3b8;font-size:0.9rem;line-height:1.6;margin-bottom:1rem}}
+.demos code{{color:#4ade80}}
+.demo-links{{display:flex;gap:0.75rem;flex-wrap:wrap}}
 @keyframes wiggle{{0%{{transform:rotate(0deg)}}15%{{transform:rotate(14deg)}}30%{{transform:rotate(-10deg)}}45%{{transform:rotate(8deg)}}60%{{transform:rotate(-4deg)}}75%{{transform:rotate(2deg)}}100%{{transform:rotate(0deg)}}}}
 .star-wiggle{{display:inline-block;transform-origin:center}}
-.try-btn-deployed{{background:#22c55e}}
-.gallery-hint{{color:#64748b;font-size:0.85rem;text-align:center;margin-bottom:1.25rem}}
-.gallery-hint strong{{color:#94a3b8}}
-.gallery-hint code{{color:#4ade80}}
-.gallery-cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}}
-.card-code{{background:#0f172a;color:#4ade80;padding:0.75rem;border-radius:0.375rem;font-size:0.75rem;overflow-x:auto;margin-top:0.5rem;font-family:'SF Mono',SFMono-Regular,Consolas,monospace}}
 .tok-comment{{color:#64748b}}
 .tok-kw{{color:#c084fc}}
 .tok-str{{color:#4ade80}}
@@ -1117,7 +1079,7 @@ h1{{font-size:3rem;font-weight:700;margin-bottom:0.25rem;letter-spacing:-1px}}
     <div class="actions">
         <a href="https://tina4.com/python" class="btn" target="_blank">Website</a>
         <a href="/__dev" class="btn">Dev Admin</a>
-        <a href="#gallery" class="btn">Gallery</a>
+        <a href="#demos" class="btn">Demos</a>
         <a href="https://github.com/tina4stack/tina4-python" class="btn" target="_blank">GitHub</a>
         <a href="https://github.com/tina4stack/tina4-python/stargazers" class="btn" target="_blank"><span class="star-wiggle">&#9734;</span> Star</a>
     </div>
@@ -1142,131 +1104,17 @@ h1{{font-size:3rem;font-weight:700;margin-bottom:0.25rem;letter-spacing:-1px}}
 run()  <span class="tok-comment"># starts on port 7146</span></code></pre>
     </div>
 </div>
-<div class="gallery">
-    <h2 id="gallery">What You Can Build</h2>
-    <p class="gallery-hint">Click <strong>Try It</strong> to deploy working example code into your <code>src/</code> folder</p>
-    <div class="gallery-cards">
-        <div class="gallery-card">
-            <div class="accent accent-blue"></div>
-            <div class="icon">&#128640;</div>
-            <h3>REST API</h3>
-            <p>Define routes with one decorator</p>
-            <pre class="card-code">@get("/api/users")
-async def users(req, res):
-    return res({{"users": []}})</pre>
-            {_gallery_btn('rest-api', '/api/gallery/hello')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-green"></div>
-            <div class="icon">&#128451;</div>
-            <h3>ORM</h3>
-            <p>Active record models, zero config</p>
-            <pre class="card-code">class User(ORM):
-    id = IntegerField(primary_key=True)
-    name = StringField()</pre>
-            {_gallery_btn('orm', '/api/gallery/products')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-purple"></div>
-            <div class="icon">&#128274;</div>
-            <h3>Auth</h3>
-            <p>JWT tokens built-in</p>
-            <pre class="card-code">token = Auth.get_token({{"user_id": 1}})
-valid = Auth.valid_token(token)</pre>
-            {_gallery_btn('auth', '/gallery/auth')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-blue"></div>
-            <div class="icon">&#9889;</div>
-            <h3>Queue</h3>
-            <p>Background jobs, no Redis needed</p>
-            <pre class="card-code">queue = Queue(topic="emails")
-queue.produce("emails", {{"to": "a@b.com"}})</pre>
-            {_gallery_btn('queue', '/api/gallery/queue/status')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-green"></div>
-            <div class="icon">&#128196;</div>
-            <h3>Templates</h3>
-            <p>Twig templates with auto-reload</p>
-            <pre class="card-code">@template("dashboard.twig")
-@get("/dashboard")
-async def dash(req, res):
-    return {{"title": "Home"}}</pre>
-            {_gallery_btn('templates', '/gallery/page')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-purple"></div>
-            <div class="icon">&#128225;</div>
-            <h3>Database</h3>
-            <p>Multi-engine, one API</p>
-            <pre class="card-code">db = Database("sqlite:///app.db")
-result = db.fetch("SELECT * FROM users")
-for row in result: print(row["name"])</pre>
-            {_gallery_btn('database', '/api/gallery/db/tables')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-blue"></div>
-            <div class="icon">&#128680;</div>
-            <h3>Error Overlay</h3>
-            <p>Rich debug page with source code</p>
-            <pre class="card-code">user = {{"name": "Alice"}}
-role = user["role"]  # KeyError!</pre>
-            {_gallery_btn('error-overlay', '/api/gallery/crash')}
+<div class="section demos">
+    <div class="card">
+        <h2 id="demos">Demos</h2>
+        <p>Working example apps (REST API, ORM, Auth, Queue, Templates, Database and the error overlay) live in their own repository. Each one is a standalone app you clone and run with <code>tina4 serve</code>.</p>
+        <div class="demo-links">
+            <a href="{DEMOS_URL}" class="btn btn-primary" target="_blank" rel="noopener">Python demos</a>
+            <a href="{DEMOS_REPO_URL}" class="btn" target="_blank" rel="noopener">All demos</a>
         </div>
     </div>
 </div>
 <script nonce="{nonce}">
-function deployGallery(btn, name, tryUrl) {{
-    if (btn.dataset.deployed) {{
-        window.open(tryUrl, '_blank');
-        return;
-    }}
-    if (!confirm('This will add example code to your src/ folder. Continue?')) return;
-    btn.textContent = 'Deploying...';
-    btn.disabled = true;
-    fetch('/__dev/api/gallery/deploy', {{
-        method: 'POST',
-        headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify({{name: name}})
-    }})
-    .then(function(r) {{ return r.json(); }})
-    .then(function(d) {{
-        if (d.error) {{
-            btn.textContent = 'Try It';
-            btn.disabled = false;
-            alert('Deploy failed: ' + d.error);
-        }} else {{
-            btn.textContent = 'View \u2197';
-            btn.style.background = '#22c55e';
-            btn.disabled = false;
-            btn.dataset.deployed = '1';
-            // Wait for the newly deployed route to become reachable, then
-            // open it in a new tab so the dev-admin / gallery home stays
-            // open (fixes tina4-book#115).
-            var attempts = 0;
-            var maxAttempts = 5;
-            function pollRoute() {{
-                fetch(tryUrl, {{method: 'HEAD'}}).then(function() {{
-                    window.open(tryUrl, '_blank');
-                }}).catch(function() {{
-                    attempts++;
-                    if (attempts < maxAttempts) {{
-                        setTimeout(pollRoute, 500);
-                    }} else {{
-                        window.open(tryUrl, '_blank');
-                    }}
-                }});
-            }}
-            setTimeout(pollRoute, 500);
-        }}
-    }})
-    .catch(function(e) {{
-        btn.textContent = 'Try It';
-        btn.disabled = false;
-        alert('Deploy failed: ' + e.message);
-    }});
-}}
 (function(){{
     var star=document.querySelector('.star-wiggle');
     if(!star)return;
@@ -1281,14 +1129,6 @@ function deployGallery(btn, name, tryUrl) {{
     }}
     setTimeout(doWiggle,3000);
 }})();
-// CSP-clean wiring: no inline onclick handlers — bind every Try It / View
-// button from its data-* attributes (a nonce covers script elements, not
-// event-handler attributes).
-document.querySelectorAll('.try-btn').forEach(function(btn){{
-    btn.addEventListener('click', function(){{
-        deployGallery(btn, btn.dataset.name, btn.dataset.tryUrl);
-    }});
-}});
 </script>
 </body>
 </html>"""
@@ -2620,8 +2460,8 @@ def _handle_no_route(request: Request, response: Response, request_id: str) -> R
          TINA4_TEMPLATE_ROUTING)
       3. Framework landing page — only at "/", and only in dev
          (``TINA4_DEBUG=true``). Production never shows it, so the
-         framework version, dev-admin link, and gallery never leak
-         to real users.
+         framework version and dev-admin link never leak to real
+         users.
       4. 404
     """
     static = _try_static(request.path)

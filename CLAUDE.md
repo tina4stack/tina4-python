@@ -984,7 +984,7 @@ uv run tina4python test   # Discovers @tests in src/**/*.py
 - WebSocket backplane (Redis/NATS pub/sub) for horizontal scaling — wired into the live broadcast path with origin-guard + local-first delivery (see the WebSocket bullet); WS origin allow-list + idle reaper
 - SameSite=Lax default on session cookies (`TINA4_SESSION_SAMESITE`)
 - `tina4 deploy docker` generates Dockerfile and .dockerignore
-- Gallery: 7 interactive examples with Try It deploy at `/__dev/`
+- Demos: none ship with the framework. They live in tina4stack/tina4-demos (`python/` folder), and the welcome page links to them (see `demos/README.md`)
 - Race-safe `get_next_id()` with atomic sequence table (`tina4_sequences`) for SQLite/MySQL/MSSQL; PostgreSQL auto-creates sequences
 - Frond template engine optimizations: pre-compiled regexes, lazy loop context (copy-on-write), filter chain caching, path split caching, inline common filters (11-15% speedup)
 - SSE/Streaming via `response.stream()` — Server-Sent Events support for real-time data push. Pass an async generator; framework handles chunked transfer encoding, `text/event-stream` content type, and connection keep-alive
