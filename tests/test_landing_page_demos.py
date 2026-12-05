@@ -25,7 +25,8 @@ from tina4_python.test_client import TestClient
 DEMOS_REPO = "https://github.com/tina4stack/tina4-demos"
 PYTHON_DEMOS = DEMOS_REPO + "/tree/main/python"
 
-# Anything in a page script that would send a request.
+# Anything on the page that would send a request (a script call, or an inline
+# handler that makes one).
 _NETWORK_CALLS = re.compile(
     r"\bfetch\s*\(|XMLHttpRequest|sendBeacon|EventSource|new\s+WebSocket|import\s*\(",
 )
@@ -89,10 +90,10 @@ def test_the_landing_page_links_to_the_demos_repository():
 
 def test_the_landing_page_makes_no_network_call():
     body = _landing()
-    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", body, flags=re.S | re.I)
-    assert scripts, "the landing page still carries its star script"
-    for script in scripts:
-        assert not _NETWORK_CALLS.search(script), script
+    # The whole page, not just its <script> elements: the Getting Started
+    # sample is the only other code on it, and it makes no such call either.
+    match = _NETWORK_CALLS.search(body)
+    assert match is None, body[max(0, match.start() - 200):match.end() + 200] if match else ""
     assert "/__dev/api/" not in body
     assert "<form" not in body.lower()
 
