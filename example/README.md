@@ -606,6 +606,7 @@ async def login(request, response):
 
     customer = customers[0]
     token = get_token({"sub": customer.id, "role": customer.role}, expires_in=480)
+    request.session.regenerate()  # a new session id at sign-in
     request.session.set("token", token)
     request.session.set("customer_id", customer.id)
     request.session.set("customer_name", customer.name)
