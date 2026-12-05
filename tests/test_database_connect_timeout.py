@@ -41,6 +41,7 @@ from tina4_python.database.adapter import (
     DatabaseConnectTimeout,
     bound_was_reached,
     call_with_deadline,
+    connect_timeout_failure,
     driver_connect_timeout_seconds,
     resolve_connect_timeout,
 )
@@ -351,6 +352,34 @@ def test_an_unbounded_connect_is_never_reported_as_a_timeout():
     took, so the driver's own error must survive untranslated.
     """
     assert not bound_was_reached(9999.0, 9999.0, None)
+
+
+# -- The time the message reports is the time the connect really took --
+
+
+def test_the_reported_time_is_the_monotonic_reading_when_the_wall_clock_steps_forward():
+    """A VM wall clock that steps forward mid-connect must not inflate the report.
+
+    MEASURED on WSL2: the MSSQL watchdog fired at its 2s bound on the monotonic
+    clock, the wall clock stepped during the connect, and the message said
+    "timed out after 4.7s" -- a time the connect never took.
+    """
+    error = connect_timeout_failure("db.example", 1433, 2.01, 4.7, 2.0)
+    assert isinstance(error, DatabaseConnectTimeout)
+    assert "timed out after 2.0s" in str(error), str(error)
+    assert "4.7" not in str(error)
+
+
+def test_a_timeout_decided_on_the_realtime_reading_still_reports_the_real_elapsed_time():
+    """The decision keeps both clocks (see bound_was_reached); the report does not."""
+    error = connect_timeout_failure("db.example", 5432, 1.56, 2.03, 2.0)
+    assert isinstance(error, DatabaseConnectTimeout)
+    assert "timed out after 1.6s" in str(error), str(error)
+
+
+def test_a_failure_that_is_not_a_timeout_produces_no_timeout_error():
+    assert connect_timeout_failure("db.example", 5432, 0.01, 0.01, 2.0) is None
+    assert connect_timeout_failure("db.example", 5432, 9999.0, 9999.0, None) is None
 
 
 # ── NEGATIVE: a fast failure must NOT be dressed up as a timeout ──

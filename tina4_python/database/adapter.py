@@ -165,17 +165,34 @@ def connect_deadline(host, port):
     try:
         yield seconds
     except Exception as failure:
-        elapsed_monotonic = time.monotonic() - started
-        elapsed_realtime = time.time() - started_realtime
-        elapsed = max(elapsed_monotonic, elapsed_realtime)
-        if bound_was_reached(elapsed_monotonic, elapsed_realtime, seconds):
-            raise DatabaseConnectTimeout(
-                f"Database connect to {host}:{port} timed out after {elapsed:.1f}s "
-                f"({CONNECT_TIMEOUT_VARIABLE}={seconds:g} seconds). "
-                f"Raise {CONNECT_TIMEOUT_VARIABLE} if the server is simply slow, "
-                f"or set it to 0 to wait indefinitely."
-            ) from failure
+        timeout = connect_timeout_failure(host, port, time.monotonic() - started,
+                                          time.time() - started_realtime, seconds)
+        if timeout is not None:
+            raise timeout from failure
         raise
+
+
+def connect_timeout_failure(host, port, elapsed_monotonic: float, elapsed_realtime: float,
+                            seconds: float | None) -> DatabaseConnectTimeout | None:
+    """The error a failed connect becomes, or ``None`` when it was not a timeout.
+
+    Whether the bound was reached is decided on both clocks
+    (:func:`bound_was_reached`). The seconds the message reports are the
+    monotonic reading only: that is the time the connect really took. The
+    realtime reading moves with every wall-clock step, so reporting it (or the
+    larger of the two) could name a time the connect never took: a VM whose
+    clock stepped forward during a 2s connect reported 4.7s.
+
+    Pure, so the reported time is testable without faking a clock.
+    """
+    if not bound_was_reached(elapsed_monotonic, elapsed_realtime, seconds):
+        return None
+    return DatabaseConnectTimeout(
+        f"Database connect to {host}:{port} timed out after {elapsed_monotonic:.1f}s "
+        f"({CONNECT_TIMEOUT_VARIABLE}={seconds:g} seconds). "
+        f"Raise {CONNECT_TIMEOUT_VARIABLE} if the server is simply slow, "
+        f"or set it to 0 to wait indefinitely."
+    )
 
 
 def call_with_deadline(operation, seconds: float | None):
