@@ -14,6 +14,7 @@ and traversal uses AQL `FOR v IN 1..N OUTBOUND ...`. Raw query()/execute() take
 AQL directly.
 """
 from arango import ArangoClient
+from arango.http import DefaultHTTPClient
 from arango.exceptions import ArangoError, ArangoClientError, ArangoServerError
 
 from tina4_python.graph import (
@@ -36,9 +37,14 @@ class ArangoGraphAdapter(GraphAdapter):
         self._last_error = None
         timeout = resolve_graph_connect_timeout()
         scheme = "https" if graph_url.use_tls else "http"
+        # One attempt per request, bounded by the connect timeout. python-arango
+        # defaults to 3 urllib3 retries with a 1s/2s/4s backoff AND 3 resolver
+        # tries per host, so a down server held a connect for ~18s (refused)
+        # or over 50s (black hole) whatever TINA4_GRAPH_CONNECT_TIMEOUT said.
         self._client = ArangoClient(
             hosts=f"{scheme}://{graph_url.host}:{graph_url.port}",
-            request_timeout=timeout,
+            resolver_max_tries=1,
+            http_client=DefaultHTTPClient(request_timeout=timeout, retry_attempts=0, backoff_factor=0),
         )
         user = graph_url.username or username or "root"
         pwd = graph_url.password or password or ""
@@ -49,13 +55,17 @@ class ArangoGraphAdapter(GraphAdapter):
                 self._db.create_collection(VERTEX_COLLECTION)
             if not self._db.has_collection(EDGE_COLLECTION):
                 self._db.create_collection(EDGE_COLLECTION, edge=True)
-        except (ArangoClientError, ArangoServerError) as exc:
+        except (ArangoClientError, ArangoServerError, ConnectionError) as exc:
+            # python-arango's host resolver gives up with the builtin
+            # ConnectionAbortedError ("Can't connect to host(s) within limit"),
+            # which is no ArangoError: it escaped the adapter unwrapped.
             self._last_error = str(exc)
             raise self._connect_or_error(exc)
 
     def _connect_or_error(self, exc):
         text = str(exc).lower()
-        if "timed out" in text or "connection" in text or "max retries" in text:
+        connect_failure = "timed out" in text or "connection" in text or "max retries" in text
+        if isinstance(exc, ConnectionError) or connect_failure:
             return GraphConnectTimeout(
                 f"Graph connect to {self._url.host}:{self._url.port} timed out "
                 f"(TINA4_GRAPH_CONNECT_TIMEOUT). Raise it if the server is simply "
@@ -66,7 +76,7 @@ class ArangoGraphAdapter(GraphAdapter):
     def _aql(self, query, bind=None):
         try:
             return list(self._db.aql.execute(query, bind_vars=bind or {}))
-        except (ArangoClientError, ArangoServerError) as exc:
+        except (ArangoClientError, ArangoServerError, ConnectionError) as exc:
             self._last_error = str(exc)
             err = self._connect_or_error(exc)
             raise err

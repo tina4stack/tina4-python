@@ -539,14 +539,14 @@ class TestSessionWithHandlers:
 
         if not _reachable(_REDIS_HOST, _REDIS_PORT):
             pytest.skip(f"redis not reachable at {_REDIS_HOST}:{_REDIS_PORT}")
-        writer = RedisSessionHandler()
+        writer = RedisSessionHandler(host=_REDIS_HOST, port=_REDIS_PORT)
 
         session = Session(handler=writer, ttl=600)
         sid = session.start()
         session.set("user_id", 42)
         assert session.save() is True
         try:
-            reader = RedisSessionHandler()
+            reader = RedisSessionHandler(host=_REDIS_HOST, port=_REDIS_PORT)
             resumed = Session(handler=reader, ttl=600)
             assert resumed.start(sid) == sid, "a real Redis session failed to resume"
             assert resumed.get("user_id") == 42, (
@@ -566,7 +566,7 @@ class TestSessionWithHandlers:
 
         if not _reachable(_VALKEY_HOST, _VALKEY_PORT):
             pytest.skip(f"valkey not reachable at {_VALKEY_HOST}:{_VALKEY_PORT}")
-        writer = ValkeySessionHandler()
+        writer = ValkeySessionHandler(host=_VALKEY_HOST, port=_VALKEY_PORT)
 
         session = Session(handler=writer, ttl=600)
         sid = session.start()
@@ -574,7 +574,7 @@ class TestSessionWithHandlers:
         assert session.save() is True
         try:
             # Separate handler == separate connection to the real server.
-            reader = ValkeySessionHandler()
+            reader = ValkeySessionHandler(host=_VALKEY_HOST, port=_VALKEY_PORT)
             resumed = Session(handler=reader, ttl=600)
             assert resumed.start(sid) == sid, "a real Valkey session failed to resume"
             assert resumed.get("user_id") == 43
@@ -585,7 +585,7 @@ class TestSessionWithHandlers:
             # then correctly refuses to adopt it again.)
             session.set("lang", "en")
             assert session.save() is True
-            again = Session(handler=ValkeySessionHandler(), ttl=600)
+            again = Session(handler=ValkeySessionHandler(host=_VALKEY_HOST, port=_VALKEY_PORT), ttl=600)
             assert again.start(sid) == sid
             assert again.get("lang") == "en", (
                 "the value never reached Valkey -- Session.save() did not persist"

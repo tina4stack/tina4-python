@@ -45,15 +45,14 @@ import uuid
 
 import pytest
 
+from conftest import service_address
+
 from tina4_python.database import Database
 from tina4_python.session import DatabaseSessionHandler, FileSessionHandler, Session
 
-REDIS_HOST = os.environ.get("TINA4_SESSION_REDIS_HOST", "127.0.0.1")
-REDIS_PORT = int(os.environ.get("TINA4_SESSION_REDIS_PORT", "6379"))
-VALKEY_HOST = os.environ.get("TINA4_SESSION_VALKEY_HOST", "127.0.0.1")
-VALKEY_PORT = int(os.environ.get("TINA4_SESSION_VALKEY_PORT", "6380"))
-MEMCACHED_HOST = os.environ.get("TINA4_TEST_MEMCACHED_HOST", "127.0.0.1")
-MEMCACHED_PORT = int(os.environ.get("TINA4_TEST_MEMCACHED_PORT", "11211"))
+REDIS_HOST, REDIS_PORT = service_address("TINA4_TEST_REDIS_URL", "redis://127.0.0.1:6379")
+VALKEY_HOST, VALKEY_PORT = service_address("TINA4_TEST_VALKEY_URL", "redis://127.0.0.1:6380")
+MEMCACHED_HOST, MEMCACHED_PORT = service_address("TINA4_TEST_MEMCACHED_URL", "memcached://127.0.0.1:11211")
 MONGO_HOST = os.environ.get("TINA4_TEST_MONGO_HOST", "127.0.0.1")
 MONGO_PORT = int(os.environ.get("TINA4_TEST_MONGO_PORT", "27017"))
 

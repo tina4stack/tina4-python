@@ -11,7 +11,9 @@ through the real multipart parser + HTTP dispatch (TestClient), and the S3
 round-trip runs against a real MinIO container when one is reachable (skipped,
 never mocked, when it is not).
 """
+import os
 import socket
+import urllib.parse
 
 import pytest
 
@@ -156,8 +158,13 @@ class TestFileRoutes:
 
 # ── S3Storage against a real MinIO (skipped if unreachable) ─────────
 
-MINIO_HOST = "localhost"
-MINIO_PORT = 9100
+# The S3 endpoint is the canonical TINA4_TEST_S3_URL (ADR-0038); CI's MinIO on
+# localhost:9100 is only the fallback. A host where 9100 belongs to something
+# else (the Windows maintainer box) sets the URL instead.
+MINIO_URL = os.environ.get("TINA4_TEST_S3_URL", "").strip() or "http://localhost:9100"
+_MINIO_PARTS = urllib.parse.urlsplit(MINIO_URL)
+MINIO_HOST = _MINIO_PARTS.hostname or "localhost"
+MINIO_PORT = _MINIO_PARTS.port or (443 if _MINIO_PARTS.scheme == "https" else 80)
 MINIO_BUCKET = "tina4-rt-test"
 
 # S3Storage is now zero-dependency (Tina4's own stdlib SigV4 client, no boto3),
@@ -190,11 +197,11 @@ _S3_SKIP_REASON = _s3_skip_reason()
 @pytest.mark.skipif(_S3_SKIP_REASON is not None, reason=_S3_SKIP_REASON or "")
 class TestS3Storage:
     def _store(self, monkeypatch):
-        # The CI-provisioned S3 is MinIO on localhost:9100 (minioadmin). The same
+        # The CI-provisioned S3 is MinIO at TINA4_TEST_S3_URL (minioadmin). The same
         # zero-dependency SigV4 client is also proven against Garage and AWS;
         # only a reachable endpoint is needed, no driver.
         monkeypatch.setenv("TINA4_STORAGE_BACKEND", "s3")
-        monkeypatch.setenv("TINA4_STORAGE_URL", f"http://{MINIO_HOST}:{MINIO_PORT}")
+        monkeypatch.setenv("TINA4_STORAGE_URL", MINIO_URL)
         monkeypatch.setenv("TINA4_STORAGE_KEY", "minioadmin")
         monkeypatch.setenv("TINA4_STORAGE_SECRET", "minioadmin")
         monkeypatch.setenv("TINA4_STORAGE_BUCKET", MINIO_BUCKET)

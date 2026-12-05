@@ -24,6 +24,8 @@ import time
 
 import pytest
 
+from conftest import service_address
+
 
 def _pymongo_available():
     try:
@@ -505,8 +507,9 @@ class TestMongoConnectorLive:
 # ── Live RabbitMQ Connector Behaviour (real broker via pika, no mocks) ──
 
 
-_RABBIT_HOST = os.environ.get("TINA4_RABBITMQ_HOST", "localhost")
-_RABBIT_PORT = int(os.environ.get("TINA4_RABBITMQ_PORT", "5672"))
+# The canonical TINA4_TEST_RABBITMQ_URL (ADR-0038); CI's broker is the fallback.
+_RABBIT_HOST, _RABBIT_PORT = service_address("TINA4_TEST_RABBITMQ_URL", "amqp://guest:guest@localhost:5672")
+_RABBIT_PORT = _RABBIT_PORT or 5672
 
 
 def _pika_available():
@@ -667,7 +670,8 @@ def _confluent_available():
         return False
 
 
-_KAFKA_BROKER = os.environ.get("TINA4_KAFKA_BROKERS", "localhost:9092")
+_KAFKA_BROKER = (os.environ.get("TINA4_TEST_KAFKA_URL") or os.environ.get("TINA4_KAFKA_BROKERS")
+                 or "localhost:9092")
 
 
 def _kafka_reachable() -> bool:
@@ -989,9 +993,12 @@ class TestResolveBackend:
 class TestRabbitMQIntegration:
     """Integration tests that require an actual RabbitMQ server."""
 
-    def test_enqueue_dequeue_cycle(self):
+    def test_enqueue_dequeue_cycle(self, monkeypatch):
         from tina4_python.queue_backends.rabbitmq_backend import RabbitMQBackend
 
+        # The backend reads the runtime names; point them at the canonical coordinate.
+        monkeypatch.setenv("TINA4_RABBITMQ_HOST", _RABBIT_HOST)
+        monkeypatch.setenv("TINA4_RABBITMQ_PORT", str(_RABBIT_PORT))
         backend = RabbitMQBackend()
         backend.connect()
         try:
@@ -1013,9 +1020,10 @@ class TestRabbitMQIntegration:
 class TestKafkaIntegration:
     """Integration tests that require an actual Kafka server."""
 
-    def test_enqueue_dequeue_cycle(self):
+    def test_enqueue_dequeue_cycle(self, monkeypatch):
         from tina4_python.queue_backends.kafka_backend import KafkaBackend
 
+        monkeypatch.setenv("TINA4_KAFKA_BROKERS", _KAFKA_BROKER)
         backend = KafkaBackend()
         backend.connect()
         try:

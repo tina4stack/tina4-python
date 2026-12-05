@@ -207,3 +207,48 @@ def test_graph_connect_timeout(monkeypatch):
     elapsed = time.monotonic() - started
     assert elapsed < 6
     assert "10.255.255.1" in str(excinfo.value) and "60071" in str(excinfo.value)
+
+
+@pytest.mark.skipif(not os.environ.get("TINA4_TEST_ARANGO_URL"),
+                    reason="[needs:arango] the run that provisions ArangoDB installs its driver")
+@pytest.mark.parametrize("target", ["black-hole", "refusing-listener"])
+def test_arango_connect_honours_the_bound(monkeypatch, target):
+    """The Arango connect gives up within TINA4_GRAPH_CONNECT_TIMEOUT.
+
+    python-arango retries a failed request three times with a 1s/2s/4s backoff
+    (urllib3), and its host resolver tries the host three times more, so a down
+    server held a connect for ~18s against a refusing port and over 50s against
+    a black hole whatever the bound said. MEASURED on Windows 2026-12-04: 21s
+    per case in the credential-redaction suite.
+    """
+    import socket
+    import threading
+
+    monkeypatch.setenv("TINA4_GRAPH_CONNECT_TIMEOUT", "2")
+    if target == "black-hole":
+        host, port = "10.255.255.1", 60072  # completes no handshake
+    else:
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(64)
+        host, port = server.getsockname()
+
+        def refuse():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                conn.close()
+
+        threading.Thread(target=refuse, daemon=True).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(GraphConnectTimeout) as excinfo:
+            GraphDatabase.create(f"arango://root:x@{host}:{port}/_system")
+    finally:
+        if target != "black-hole":
+            server.close()
+    elapsed = time.monotonic() - started
+    assert elapsed < 6, f"the Arango connect took {elapsed:.1f}s against a 2s bound"
+    assert host in str(excinfo.value) and str(port) in str(excinfo.value)

@@ -156,7 +156,7 @@ class TestSafeSaveConfines:
 
         assert (outside / "loot").read_bytes() == b"ORIGINAL"
 
-    @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+    @pytest.mark.skipif(os.name != "posix", reason="[needs:os=posix] POSIX permission bits (Windows has ACLs)")
     def test_safe_save_rewrites_a_plain_file_in_place_keeping_its_mode(self, tmp_path):
         target = tmp_path / "uploads"
         target.mkdir()
@@ -170,7 +170,7 @@ class TestSafeSaveConfines:
         assert (target / "run.sh").read_bytes() == b"NEW"
         assert (target / "run.sh").stat().st_mode & 0o777 == 0o700
 
-    @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+    @pytest.mark.skipif(os.name != "posix", reason="[needs:os=posix] POSIX permission bits (Windows has ACLs)")
     def test_safe_save_creates_an_owner_only_file(self, tmp_path):
         # A freshly created upload must be owner-only (0o600): no group or
         # other read/write bit (CWE-732). Mutating the create mode back to
@@ -179,7 +179,10 @@ class TestSafeSaveConfines:
         saved = save_upload({"filename": "pic.txt", "content": b"UPLOADED"}, str(target))
         assert os.stat(saved).st_mode & 0o077 == 0, "upload is group/other accessible"
 
-    @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="POSIX permission bits, not root")
+    # Runs on Windows too: chmod 0o400 sets the read-only attribute, which
+    # refuses the write the same way. Only root (CAP_DAC_OVERRIDE) writes through.
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                        reason="[needs:no-dac-override] root writes straight through a 0400 file")
     def test_safe_save_refuses_a_file_it_may_not_write(self, tmp_path):
         target = tmp_path / "uploads"
         target.mkdir()
