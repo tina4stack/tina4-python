@@ -104,3 +104,13 @@ def test_the_request_keeps_the_path_as_sent(guarded):
     r = guarded.get("/rpf-open/caf%C3%A9")
     assert r.status == 200
     assert r.json() == {"name": "café", "path": "/rpf-open/café", "raw": "/rpf-open/caf%C3%A9"}
+
+
+def test_one_trailing_slash_reaches_the_route(guarded):
+    assert guarded.get("/rpf-open/x/").status == 200
+
+
+def test_more_than_one_trailing_slash_reaches_no_route(guarded):
+    for path in ("/rpf-open/x//", "/rpf-open/x///"):
+        assert guarded.get(path).status == 404, path
+    assert SERVED == []
