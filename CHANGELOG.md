@@ -13,7 +13,7 @@ authority for shipped versions.
 
 ### Changed
 
-- **The gallery has moved to [tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos)** (the `python/` folder). If you deployed a gallery demo into `src/`, delete it; [`demos/README.md`](demos/README.md) lists the files. The package no longer ships `tina4_python/gallery/`, the dev admin no longer serves `/__dev/api/gallery` or `/__dev/api/gallery/deploy`, and the welcome page shows a short Demos section with links to the demos repository instead of the gallery cards and **Try It** buttons. The welcome page makes no request of its own.
+- **The gallery has moved to [tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos)** (ADR-0120) (the `python/` folder). If you deployed a gallery demo into `src/`, delete it; [`demos/README.md`](demos/README.md) lists the files. The package no longer ships `tina4_python/gallery/`, the dev admin no longer serves `/__dev/api/gallery` or `/__dev/api/gallery/deploy`, and the welcome page shows a short Demos section with links to the demos repository instead of the gallery cards and **Try It** buttons. The welcome page makes no request of its own.
 
 ## 3.13.170 - 2026-12-05
 

@@ -60,7 +60,15 @@ def test_dev_mode_serves_the_branded_landing_page(monkeypatch):
     monkeypatch.setenv("TINA4_DEBUG", "true")
     r = TestClient().get("/")
     assert r.status == 200
-    assert "Tina4Python" in r.text()
+    body = r.text()
+    assert "Tina4Python" in body
+    # Fixture v2 (ADR-0120): a Demos section linking to tina4stack/tina4-demos,
+    # and no gallery - no cards, no Try It deploy control, no gallery call.
+    assert 'id="demos"' in body
+    assert "https://github.com/tina4stack/tina4-demos" in body
+    assert 'id="gallery"' not in body and "gallery-card" not in body
+    assert "try it" not in body.lower()
+    assert "/__dev/api/gallery" not in body
 
 
 # ------------------------------------------- 2. prod 404s and leaks nothing

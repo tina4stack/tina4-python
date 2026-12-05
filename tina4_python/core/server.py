@@ -1021,8 +1021,8 @@ def _build_template_cache() -> None:
             _template_cache[url_path] = rel
 
 
-# The demos live in their own repository. The landing page links to them and
-# makes no request of its own.
+# ADR-0120: the demos live in their own repository. The landing page links to
+# them and makes no request of its own.
 DEMOS_REPO_URL = "https://github.com/tina4stack/tina4-demos"
 DEMOS_URL = DEMOS_REPO_URL + "/tree/main/python"
 
