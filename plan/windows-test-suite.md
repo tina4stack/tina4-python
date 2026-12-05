@@ -13,8 +13,9 @@ WITHOUT services.
 - [x] Lab run classification (runs 3/4, partial): ODBC driver absent, hard-coded service ports, Arango connect retries
 - [x] Fix the causes found so far (framework bugs in the framework, at parity; test reads on canonical names)
 - [x] W-php's six parity candidates checked in Python on Windows (2 applied, 4 measured/read N/A)
-- [ ] Full run at HEAD with the lab services and `TINA4_REQUIRE_SERVICES=1`: 0 failed
-- [ ] PR into v3 (DCO sign-off), Linux CI green
+- [x] Full run at HEAD 83a94ab9 (origin/v3 merged in) with the lab services and `TINA4_REQUIRE_SERVICES=1`: **10636 passed, 0 failed, 126 skipped (every skip tagged and excused), 43:01**
+- [x] PR into v3 (DCO sign-off): tina4stack/tina4-python#395
+- [ ] Linux CI green on the PR HEAD
 
 ## Parity
 | # | Framework bug | Python | PHP | Ruby | Node |
@@ -31,7 +32,10 @@ WITHOUT services.
 | `install_selected("all")` runs `pip install --upgrade tina4-ai` with the first pip on PATH | that test runs with no pip on PATH and asserts the no-pip branch | test_ai |
 | Browser-open gate skipped on Windows (`#!/bin/sh` opener) | Python opener run by this interpreter; forward-slash paths in `BROWSER` (webbrowser shlex-splits it) | test_browser_open_gate |
 | Port takeover skipped on Windows ("the lab + dev are POSIX") | portable spawn/kill; READY-line readiness (a never-accepting listener's backlog of 5 fills, then Windows refuses every probe); the child reports its own PID (a uv venv `python.exe` is a launcher) | test_port_takeover_contract |
-| Hard-coded CI ports (6379, 6380, 6381, 11211, 27017, 1883, MinIO 9100 = another project's server on this box) | read the canonical names: TINA4_TEST_REDIS/VALKEY/MEMCACHED/MONGO/REDIS_AUTH/MQTT_URL and the new TINA4_TEST_S3_URL (fixture line + CI env), tagged skip reasons | test_cache_backends, test_db_query_cache, test_mqtt, test_mqtt_session, test_realtime_files, test_env_contract.json, test.yml |
+| Hard-coded CI ports (6379, 6380, 6381, 11211, 27017, 1883, 3306, MinIO 9100 = another project's server on this box) and runtime names the lab does not set (TINA4_KAFKA_BROKERS, TINA4_RABBITMQ_HOST, TINA4_SESSION_*_HOST) | read the canonical names via `conftest.service_address()`: TINA4_TEST_REDIS/VALKEY/MEMCACHED/MONGO/REDIS_AUTH/MQTT/RABBITMQ/KAFKA/PG/MYSQL_URL and the new TINA4_TEST_S3_URL (fixture line + CI env), tagged skip reasons | test_cache_backends, test_db_query_cache, test_mqtt, test_mqtt_session, test_realtime_files, test_queue_backends, test_queue_kafka_*, test_session_*, test_env_contract.json, test.yml |
+| Untagged POSIX skips (mode bits, FIFO, O_NOFOLLOW) failed the gate | tagged `[needs:os=posix]`; the hardlink config-writer case and the unwritable-upload case now run on Windows | test_dev_config_permissions, test_file_upload_contract |
+| Server clocks on the lab VM: memcached's own clock 10-184s behind the wall clock; the VM clock ran ~6% slow and was stepped, so MySQL SLEEP(2) returned in 0.65-1.4s | memcached TTL checks compare against `conftest.memcached_clock_lead()`; MySQL's slow statement is a row lock held 2s by the test (as Firebird) | test_cache_memcached_exptime, test_session_ttl_units, test_db_concurrency |
+| `write_text` writes CRLF on Windows | attachment fixture written as bytes | test_messenger |
 | ODBC DSN names `{PostgreSQL Unicode(x64)}`, not installed on this box (only SQL Server drivers): 59 IM002 failures | conftest skips the live ODBC cases `[needs:odbc-driver]` (listing installed drivers) when the DSN's driver is absent; never under CI | conftest |
 
 ## Tests (no mocks; each proven red by mutation or red-before-fix, on Windows)
@@ -43,6 +47,8 @@ WITHOUT services.
 | test_a_listener_on_a_longer_port_number_does_not_hold_the_port (new) | old substring match: red (`refused_foreign`) |
 | test_boot_reclaims_a_stale_tina4_server_on_the_address_it_binds (new) | old probe: red (server died, WinError 10048); also red on Linux by construction |
 | test_arango_connect_honours_the_bound[black-hole, refusing-listener] (new) | old adapter: 2 red (64s, raw ConnectionAbortedError) |
+| test_db_concurrency mysql cases (lock-held slow statement) | TINA4_DB_POOL=0 forced: 4/4 red; 5/5 runs green |
+| memcached TTL checks (clock-compensated) | expected shifted 120s: red |
 
 ## Bugs
 - [x] (1) netstat prefix/foreign-end match (Python); PHP/Ruby/Node relayed
@@ -56,5 +62,18 @@ WITHOUT services.
 - 0fda28e8  fix: the suite never writes the real user home; port takeover matches the exact port on Windows
 - 20a8690c  fix: boot probe binds the server's own host; Arango connect honours its bound; tests read canonical service names
 - daa006c3  test: live ODBC cases skip [needs:odbc-driver] where the DSN's driver is not installed; MQTT and query-cache tests read canonical names
+- 84ebf382  test: POSIX-only cases tagged, portable ones run on Windows; memcached TTL test reads the server clock; CRLF-free attachment fixture
+- 5ee43c08  test: queue and session live tests read canonical TINA4_TEST_* coordinates; memcached TTL checks use memcached's own clock
+- b61fea19  merge origin/v3 (G1/G2/G3, route lists)
+- 83a94ab9  test: MySQL's slow statement in the concurrency suite waits on a held row lock, not SLEEP()
 
-## Status: In Progress (full lab run at HEAD running)
+## Verification
+| Run | Result |
+|---|---|
+| lab run 6 @ 84ebf382 | 26 failed, 20 errors (queue/session tests on runtime names; Kafka restarted mid-run) |
+| lab run 7 @ b61fea19 | 1 failed (MySQL SLEEP vs the VM clock), 10635 passed, 126 skipped |
+| lab run 8 @ 83a94ab9 | **10636 passed, 0 failed, 126 skipped, 43:01** |
+
+Skips at 83a94ab9: 73 `[needs:odbc-driver]`, 20 `[needs:os=posix]`, 12 `[needs:free-port=5432]` (another project's PostgreSQL holds 5432), 10 `[needs:ultipa]`, 8 `[needs:symlink-privilege]` + 1 `[needs:symlink-support]` (Developer Mode off), 1 `[needs:os=linux]`, 1 `[needs:runtime=psutil]`.
+
+## Status: Complete locally; Linux CI pending on #395
