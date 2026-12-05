@@ -145,8 +145,11 @@ class TestClient:
             pass
         # The CORS policy was read at import, before .env was loaded: apply it
         # as the environment now stands, as run() and asgi() do.
-        from tina4_python.core.server import _refresh_cors_from_env
+        from tina4_python.core.server import _refresh_cors_from_env, _refresh_rate_limit_from_env
         _refresh_cors_from_env()
+        # The rate-limit policy, read here as run() and asgi() read it at boot.
+        # A value that cannot work raises RateLimitConfigError, naming it.
+        _refresh_rate_limit_from_env()
 
     def get(self, path: str, *, headers: dict | None = None) -> TestResponse:
         """Send a GET request to the given path."""

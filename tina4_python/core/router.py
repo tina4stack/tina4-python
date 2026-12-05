@@ -26,6 +26,7 @@ import inspect
 import functools
 from urllib.parse import unquote
 from tina4_python.debug import Log
+from tina4_python.core.request import routing_path
 
 
 # Global route registry
@@ -608,26 +609,10 @@ _TYPE_CASTS = {
 
 _SLASH_RUN = re.compile(r"/+")
 
-# The two escapes that stay encoded while a path is matched: an encoded "/"
-# must stay inside its segment (``/f/a%2Fb`` is ONE segment, so it can never
-# reach ``/f/{x}/{y}``), and an encoded "%" must not turn into the start of a
-# new escape (``%252F`` is the text ``%2F``, never a slash).
-_KEPT_ESCAPES = re.compile(r"(%2[fF]|%25)")
-
-
-def _matchable_path(path: str) -> str:
-    """The form of a request path that route patterns are matched against.
-
-    ``path`` is the path as it arrived (ASGI ``raw_path``). Every escape is
-    decoded except ``%2F`` and ``%25``, so a route still matches an encoded
-    literal segment (``/caf%C3%A9`` reaches ``/café``) while an encoded slash
-    can never cross a segment boundary. Each captured param is then decoded
-    exactly once by :func:`_route_params`.
-    """
-    if "%" not in path:
-        return path
-    pieces = _KEPT_ESCAPES.split(path)
-    return "".join(piece if i % 2 else unquote(piece) for i, piece in enumerate(pieces))
+# How a request path is decoded before it is matched lives beside the Request
+# (``routing_path``), so the path every middleware reads and the path the
+# router matches come from the same function.
+_matchable_path = routing_path
 
 
 def _route_params(route: dict, m: "re.Match") -> dict:
