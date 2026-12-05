@@ -79,13 +79,20 @@ def _verify_python_import(project_root: Path, rel_path: str) -> str | None:
         return None
     # Convert "src/routes/foo.py" → "src.routes.foo"
     module = rel_path[:-3].replace("/", ".")
-    venv_py = project_root / ".venv" / "bin" / "python3"
-    if not venv_py.exists():
+    # The venv's interpreter: bin/ on POSIX, Scripts\python.exe on Windows (looking
+    # only in bin/ meant the check never ran on Windows).
+    candidates = (project_root / ".venv" / "Scripts" / "python.exe",
+                  project_root / ".venv" / "bin" / "python3",
+                  project_root / ".venv" / "bin" / "python")
+    venv_py = next((c for c in candidates if c.exists()), None)
+    if venv_py is None:
         return None  # no venv → can't verify reliably; skip silently
     import subprocess
     try:
+        # The module name is DATA: it goes to import_module as an argument and
+        # is never pasted into the code that -c runs.
         proc = subprocess.run(
-            [str(venv_py), "-c", f"import {module}"],
+            [str(venv_py), "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", module],
             cwd=str(project_root),
             capture_output=True,
             text=True,
@@ -383,7 +390,9 @@ def register_dev_tools(server):
         new_bytes = content.encode()
         new_size = len(new_bytes)
         new_lines = new_bytes.count(b"\n")
-        rel = str(p.relative_to(project_root)) if p.is_absolute() else path
+        # "/" on every OS: the result is read by an agent, and the post-write
+        # import check keys on a "src/" prefix (it never matched "src\..." on Windows).
+        rel = p.relative_to(project_root).as_posix() if p.is_absolute() else path.replace("\\", "/")
 
         # Truncation guard — refuse suspicious shrinkage on non-trivial files.
         if old_size > 200 and (new_size * 100) < (old_size * 30):
@@ -447,7 +456,7 @@ def register_dev_tools(server):
                 "Expand old_string to make it unique, or set count explicitly.",
             }
         updated = original.replace(old_string, new_string, count)
-        rel = str(p.relative_to(project_root))
+        rel = p.relative_to(project_root).as_posix()
 
         # Backup before overwrite — same path as file_write so recovery
         # is uniform regardless of which tool touched the file.
