@@ -14,7 +14,6 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import time
 
 import pytest
@@ -229,10 +228,10 @@ def test_authenticate_request_honours_the_algorithm_override():
     assert ok is not None and ok["user_id"] == 42
 
 
-def test_authenticate_request_default_path_does_not_recurse():
+def test_authenticate_request_default_path_does_not_recurse(monkeypatch):
     """A default call must not re-enter itself. The override branch keys off
     `is not None`, so a non-None default here would recurse until the stack blew."""
-    os.environ["TINA4_SECRET"] = SECRET
+    monkeypatch.setenv("TINA4_SECRET", SECRET)
     auth = Auth(secret=SECRET)
     headers = {"authorization": f"Bearer {auth.get_token({'user_id': 5})}"}
     assert auth.authenticate_request(headers)["user_id"] == 5
