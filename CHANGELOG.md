@@ -9,6 +9,63 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## 3.13.170 - 2026-12-05
+
+### Hardening and behaviour changes
+
+- **A token always expires.** A lifetime of 0 now means the default lifetime (`TINA4_TOKEN_EXPIRES_IN`, then `TINA4_TOKEN_LIMIT`, then 60 minutes); a lifetime of 0 or less used to mint a token with no `exp`. A negative lifetime logs one warning. Every helper (`Auth().get_token`, `Auth.get_token`, `Auth.get_token_static`, module `get_token`, `refresh_token`, Frond form tokens) follows this rule; the static and module helpers used to ignore both settings. A setting that is not a positive whole number falls back to 60 with one warning (#390).
+- **A failed Bearer token is a 401.** When the `Authorization: Bearer` token fails verification, the route gate answers 401 even if a body token, the session token or a live SSO session would authenticate the request (#390).
+- **`FreshToken` keeps the expiry it arrived with.** For a body `formToken` the gate returns the same token instead of re-signing it with a new full lifetime (#390).
+- `valid_token` returns `None` for a signed token whose payload is not a JSON object, and `validate_api_key` compares bytes, so a non-ASCII value is refused instead of raising (#390).
+- A route with `@role()`/`@can()` that is also `@noauth()` keeps its guard in either order (no token is 401, the wrong role is 403). The route list and the Swagger document report such a route as needing a token (#387).
+- With `TINA4_CSRF` on, a Bearer value with whitespace around it no longer exempts a write from the form-token check. The scheme is read in any case (`bearer`, `BEARER`) by the gate, `authenticate_request`, `AuthMiddleware`, `request.bearer_token()` and the form-token check (#387, #390).
+- The Gallery Auth demo signs with its own demo key, so a token from its login route opens none of the application's routes (#390).
+- **Password hashes:** `check_password` accepts a stored iteration count of plain ASCII digits from 1 to 5,000,000 and refuses anything else before hashing; `hash_password` raises `ValueError` outside that range. The default stays 260000 (#394).
+- A JSON body with an unpaired surrogate escape (`\ud800` alone) is read as malformed JSON: the route gets the raw string (#394).
+- **Sessions:** a failed store read keeps the cookie's id but marks it unconfirmed, so for the rest of that request nothing is written under that id and no cookie is sent. A session id that ends in a line break is no longer well formed (#391, #393).
+- **Sign-in:** the README, example app and skill references now call `request.session.regenerate()` at sign-in, so the id the browser had before signing in does not open the signed-in session. Do the same in your own sign-in routes (#393).
+- **SSO:** introspection mode (the default) now checks the ID token's `iss`, `aud`/`azp`, `exp`, `iat`, `sub` and `nonce`, as `TINA4_SSO_VERIFY=jwks` does; its `sub` must match the introspected subject, and a refresh that returns an ID token is checked the same way. `iat` is required in both modes. A wrong `state` gets a 400 without cancelling the sign-in in progress (#388).
+- **SSO settings have ceilings:** `TINA4_SSO_CLOCK_SKEW` at most 300 and `TINA4_SSO_JWKS_MAX_AGE` at most 86400, plain ASCII digits only; anything else fails configuration with an error naming the setting (#394).
+- **`request.path` is the path the router matches:** percent-escapes decoded once, except `%2F` and `%25`, so a middleware that checks the path sees what the router sees. `request.raw_path` is the path as sent (#392).
+- **Response cache:** an entry never outlives the response's own `s-maxage`/`max-age`/`Expires`, and a response that is stale on arrival is not stored (#392).
+
+### Fixes
+
+- **Sign-out always works.** `POST /auth/logout` is public and ends the local session even after the provider's token lifetime has passed, or with no session. `post_logout_redirect_uri` defaults to the local path on the origin of `TINA4_SSO_REDIRECT_URI` instead of a bare path. A non-ASCII `state` is a 400, not a 500 (#388).
+- **Logout clears the cookie:** `destroy()` on the request's own session sends an expired cookie (#391).
+- **Concurrent session saves:** the file store writes to a temporary file and renames it into place, so a reader never sees a half-written record; saves of one session in one process take turns. Across processes the later save wins (documented in CLAUDE.md) (#391).
+- The MongoDB session store's built-in client fails loudly on an `ok: 0` reply, and the built-in Redis/Valkey client counts bytes, so a non-ASCII password or key prefix works (#393).
+- A status set with `response.status()` is kept by a body helper called without a status (#392).
+- `Api()` built without a base URL sends its Authorization header, and per-call Authorization/Cookie headers, to the URL each call names. A redirect to another origin still drops them (#392).
+- A header, query string or form byte that is not valid UTF-8 reads as U+FFFD instead of ending the request with an exception (#392).
+- The rate limiter sweeps idle addresses once a window instead of once a minute (#389).
+
+### Windows
+
+- **Port takeover:** the `netstat` holder lookup matches the local port exactly. A listener on 51230, or a connection whose far end was 5123, used to count as holding port 5123, so a free port was refused (#395).
+- **Boot port probe:** the probe binds the host the server is about to bind, with the server's own options, and only binds (a listening probe accepted and dropped early clients). It used to probe 127.0.0.1, so a stale server on `TINA4_HOST` went unseen and the real bind failed with "address already in use"; this also affected Linux (#395).
+- **ArangoDB connect timeout:** the adapter makes one connect attempt bounded by `TINA4_GRAPH_CONNECT_TIMEOUT` and raises `GraphConnectTimeout`. The driver's own retries held a connect to a down server for 18 to over 50 seconds (#395).
+- **Dev-admin metrics:** `GET /__dev/api/metrics/file` starts `tina4 metrics` through the same spawn helper as the other dev-admin commands, so when the client is a batch file on Windows the path is not re-parsed by a shell (#395).
+- **MCP import check:** the check after `file_write` now runs on Windows (it looked only for `.venv/bin/python3` and missed `\` paths), `file_write` reports `/` paths on every OS, and the module name is passed as an argument instead of being placed in the `python -c` code (#395).
+- The full suite runs on Windows against the lab services, and never writes the real user home (#395).
+
+### Behaviour changes users will notice
+
+- **Rate-limit settings are checked at startup.** A `TINA4_RATE_LIMIT` or `TINA4_RATE_WINDOW` that is not a positive whole number raises `RateLimitConfigError` naming the setting, and `run()`/`asgi()` exit 1. `false`, `0`, `no` or `off` switches every limiter off (logged once); `0` used to refuse every request. The policy is read once, at startup. Health and readiness probes are never counted (#389).
+- **SSO starts while the provider is unreachable.** One warning is logged and the app serves; the SSO routes answer `503 SSO_PROVIDER_UNAVAILABLE` and retry discovery at most once every 60 seconds. A wrong discovery document still stops startup (#394).
+- **`TINA4_SESSION_TTL=0` never expires,** and the cookie now lasts for the browser session (it used to go out with `Max-Age=0`). Negative, decimal and text values use 3600 with one warning (#391).
+- An invalid `TINA4_SESSION_NAME` (not an HTTP token) is replaced by `tina4_session` with one logged error (#393).
+- A MongoDB session store with credentials (in `TINA4_SESSION_MONGO_URI` or the new `TINA4_SESSION_MONGO_USERNAME`/`TINA4_SESSION_MONGO_PASSWORD`) logs in through pymongo only; without pymongo each operation fails with an error naming it (#393).
+- Under an ASGI server `request.path` used to be fully decoded; `%2F` and `%25` now stay encoded there (#392).
+- On a request the auth gate refuses, the route's own after-hooks no longer run; the app-wide after-hooks still do (#392).
+
+### Upgrade notes
+
+- If your app ever minted tokens with a lifetime of 0 or less, those tokens never expire: rotate `TINA4_SECRET`.
+- Behind a TLS-terminating proxy, list it in `TINA4_TRUSTED_PROXIES` (or set `TINA4_SESSION_SECURE=true`). Only a listed proxy's `X-Forwarded-Proto` counts for the session cookie's `Secure` flag, HSTS and the CORS same-origin check, and the rate limiter tells clients apart only through a listed proxy.
+- A MongoDB session store with credentials needs `pymongo` installed.
+- An invalid rate-limit setting now stops startup: check `TINA4_RATE_LIMIT` and `TINA4_RATE_WINDOW` before you deploy.
+
 ## 3.13.169 - 2026-12-02
 
 ### Breaking
