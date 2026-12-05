@@ -322,6 +322,21 @@ def test_a_failure_faster_than_the_bound_is_not_a_timeout():
     assert connect_timeout_failure("db.internal", 5432, 1.999, 2.0) is None
 
 
+def test_the_drivers_own_timeout_is_a_timeout_inside_the_bound():
+    """libpq gave up 1.56s into a 2s bound (it times itself on the wall clock):
+    its "timeout expired" still becomes the Tina4 message naming the variable."""
+    cause = Exception("connection to server failed: timeout expired")
+    error = connect_timeout_failure("db.internal", 5432, 1.56, 2, cause)
+    assert isinstance(error, DatabaseConnectTimeout)
+    assert "db.internal:5432 timed out after 1.6s" in str(error)
+    assert CONNECT_TIMEOUT_VARIABLE in str(error)
+    assert connect_timeout_failure("db.internal", 5432, 0.4, 2, Exception("server closed: timed out")) is not None
+    # A fast failure the driver does NOT call a timeout stays a real error.
+    assert connect_timeout_failure("db.internal", 5432, 0.4, 2, Exception("Connection refused")) is None
+    # Unbounded: never a timeout, whatever the driver says.
+    assert connect_timeout_failure("db.internal", 5432, 0.4, None, Exception("timeout expired")) is None
+
+
 def test_an_unbounded_connect_is_never_reported_as_a_timeout():
     """``TINA4_DATABASE_CONNECT_TIMEOUT=0`` means wait forever: nothing can be exceeded."""
     assert connect_timeout_failure("db.internal", 5432, 9999.0, None) is None

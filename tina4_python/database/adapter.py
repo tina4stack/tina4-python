@@ -84,8 +84,14 @@ def driver_connect_timeout_seconds(seconds: float | None) -> int | None:
     return None if seconds is None else max(1, math.floor(seconds) + 1)
 
 
+# A driver's own words for an expiry ("timeout expired", "timed out"). The same
+# pattern in all four frameworks (PHP ConnectTimeoutTrait).
+_DRIVER_TIMEOUT_TEXT = re.compile(r"\b(?:timed\s+out|timeout(?:\s+expired)?)\b", re.IGNORECASE)
+
+
 def connect_timeout_failure(host, port, elapsed_monotonic: float,
-                          seconds: float | None) -> "DatabaseConnectTimeout | None":
+                            seconds: float | None,
+                            cause: BaseException | None = None) -> "DatabaseConnectTimeout | None":
     """The error a failed connect becomes, or None when it was not a timeout.
 
     Decided and reported on the MONOTONIC clock only (the same in all four
@@ -96,9 +102,17 @@ def connect_timeout_failure(host, port, elapsed_monotonic: float,
     connect never took. This used to take the larger of the monotonic and wall
     readings, so a wall step reported a refusal as a timeout of several seconds.
 
+    A failure the DRIVER itself calls a timeout ("timeout expired", "timed
+    out") is a timeout too, even before the monotonic reading reaches the bound:
+    libpq times its own deadline on the wall clock and can give up first, and
+    the caller should get the Tina4 message naming the variable, not the bare
+    driver text. The same rule as PHP, Ruby and Node.
+
     Pure: it reads no clock, so every case is testable with plain numbers.
     """
-    if seconds is None or elapsed_monotonic < seconds:
+    if seconds is None:
+        return None
+    if elapsed_monotonic < seconds and not (cause is not None and _DRIVER_TIMEOUT_TEXT.search(str(cause))):
         return None
     return DatabaseConnectTimeout(
         f"Database connect to {host}:{port} timed out after {elapsed_monotonic:.1f}s "
@@ -155,7 +169,7 @@ def connect_deadline(host, port):
     try:
         yield seconds
     except Exception as failure:
-        timeout = connect_timeout_failure(host, port, time.monotonic() - started, seconds)
+        timeout = connect_timeout_failure(host, port, time.monotonic() - started, seconds, failure)
         if timeout is not None:
             raise timeout from failure
         raise

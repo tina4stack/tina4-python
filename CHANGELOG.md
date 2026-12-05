@@ -13,6 +13,7 @@ authority for shipped versions.
 
 ### Changed
 
+- A connect failure the database driver itself calls a timeout ("timeout expired", "timed out") is now reported as the Tina4 connect-timeout error naming `TINA4_DATABASE_CONNECT_TIMEOUT`, even when it arrives before the bound (libpq times itself on the wall clock). PHP already did this; the driver's error is kept as the cause.
 - A database connect timeout is decided and reported on the monotonic clock only (as in PHP, Ruby and Node). It took the larger of the monotonic and wall-clock readings, so a wall-clock step (NTP, a resumed VM, WSL2, Docker Desktop) turned a fast connect failure into a "timeout" with a wrong elapsed time. `bound_was_reached` is removed; the pure `connect_timeout_failure(host, port, elapsed_monotonic, seconds)` no longer takes a wall-clock reading.
 - A route parameter never carries a `..` segment: `/files/..`, `/files/%2e%2e` and `/files/a%2F..` now get 404 instead of reaching a `/files/{name}` route with `..` in the parameter (same in all four frameworks).
 - New `Auth.needs_rehash(hashed)`: after the password check passes, it says whether the stored hash should be replaced with a fresh `Auth.hash_password(password)` (it is not in the `pbkdf2_sha256$iterations$salt$hash` form, or uses fewer iterations than new hashes). The generated `/api/auth/login` route now does this.
