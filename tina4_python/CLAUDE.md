@@ -1811,6 +1811,9 @@ This auto-generates per model:
 
 Write routes are secure by default (they require a valid token); pass `public=True`
 to `register` / `discover` to open them.
+Read routes are public by default; pass `secure_reads=True` to `register` / `discover`
+to require a token on the list and get-by-id routes as well (route lists and Swagger
+show them as secured).
 
 ### ORM Table Creation
 
