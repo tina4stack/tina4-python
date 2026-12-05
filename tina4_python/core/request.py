@@ -562,6 +562,26 @@ def _extract_ip(scope: dict, headers: dict, peer: str = "") -> str:
     return real_ip or peer
 
 
+def _has_unpaired_surrogate(value) -> bool:
+    """True when a string (or object key) in a parsed JSON value cannot be
+    encoded as UTF-8, which only an escaped half of a surrogate pair produces.
+    Iterative, so a deeply nested body cannot exhaust the stack."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 def _parse_body(body: bytes, content_type: str) -> dict | str | None:
     """Parse request body based on content type."""
     if not body:
@@ -569,9 +589,17 @@ def _parse_body(body: bytes, content_type: str) -> dict | str | None:
 
     if "application/json" in content_type:
         try:
-            return json.loads(body)
+            parsed = json.loads(body)
         except (json.JSONDecodeError, ValueError):
             return body.decode(errors="replace")
+        # An escaped half of a surrogate pair (a high one with no low one after
+        # it, or a low one alone) holds no valid text, so the body is read as
+        # malformed JSON - the raw string - instead of handing the route a value
+        # that cannot be encoded. Only an escape can produce one, hence the
+        # cheap check first.
+        if b"\\u" in body and _has_unpaired_surrogate(parsed):
+            return body.decode(errors="replace")
+        return parsed
 
     if "application/x-www-form-urlencoded" in content_type:
         return _nest_form_fields(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))

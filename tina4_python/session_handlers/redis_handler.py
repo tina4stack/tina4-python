@@ -165,11 +165,17 @@ class RedisSessionHandler(SessionHandler):
             self._socket = None
 
     def _send_command(self, *args: str):
-        """Send a RESP command and read the reply."""
-        cmd = f"*{len(args)}\r\n"
+        """Send a RESP command and read the reply.
+
+        A bulk string's length is its length in BYTES. Counting characters
+        broke every command once a password or key prefix held a non-ASCII
+        character: the server read the wrong number of bytes.
+        """
+        cmd = f"*{len(args)}\r\n".encode("ascii")
         for arg in args:
-            cmd += f"${len(arg)}\r\n{arg}\r\n"
-        self._socket.sendall(cmd.encode("utf-8"))
+            data = str(arg).encode("utf-8")
+            cmd += b"$" + str(len(data)).encode("ascii") + b"\r\n" + data + b"\r\n"
+        self._socket.sendall(cmd)
         return self._read_reply()
 
     def _read_reply(self):

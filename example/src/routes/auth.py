@@ -36,6 +36,7 @@ async def login(request, response):
 
     role = customer.role or "customer"
     token = get_token({"customer_id": customer.id, "role": role})
+    request.session.regenerate()  # a new session id at sign-in
     request.session.set("token", token)
     request.session.set("customer_id", customer.id)
     request.session.set("customer_name", customer.name)
@@ -75,6 +76,7 @@ async def register(request, response):
     emit("customer.registered", {"customer_id": customer.id, "name": name, "email": email})
 
     token = get_token({"customer_id": customer.id, "role": "customer"})
+    request.session.regenerate()  # a new session id at sign-in
     request.session.set("token", token)
     request.session.set("customer_id", customer.id)
     request.session.set("customer_name", name)

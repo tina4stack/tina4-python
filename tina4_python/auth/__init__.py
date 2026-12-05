@@ -564,6 +564,12 @@ def _resolve_algorithm(algorithm: str = None) -> str:
 class Auth:
     """JWT authentication and password hashing — zero dependencies."""
 
+    # The largest PBKDF2 iteration count a stored password hash may carry, and
+    # that hash_password will write. 260000 is the default; the ceiling leaves
+    # room for a stronger setting while keeping one check to a few seconds, so
+    # a stored value can never make a sign-in run for minutes.
+    MAX_PASSWORD_ITERATIONS = 5_000_000
+
     def __init__(self, secret: str = None, algorithm: str = None,
                  expires_in: int = None):
         """
@@ -799,8 +805,14 @@ class Auth:
         Args:
             password:   Plaintext password to hash.
             salt:       Hex-encoded salt; auto-generated if None.
-            iterations: PBKDF2 iteration count (default 260000).
+            iterations: PBKDF2 iteration count (default 260000), a whole number
+                        from 1 to MAX_PASSWORD_ITERATIONS; anything else raises
+                        ValueError.
         """
+        if (isinstance(iterations, bool) or not isinstance(iterations, int)
+                or not 1 <= iterations <= Auth.MAX_PASSWORD_ITERATIONS):
+            raise ValueError(
+                f"iterations must be a whole number from 1 to {Auth.MAX_PASSWORD_ITERATIONS}")
         if salt is None:
             salt = secrets.token_hex(16)
         dk = hashlib.pbkdf2_hmac(
@@ -815,7 +827,14 @@ class Auth:
             parts = hashed.split("$")
             if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
                 return False
+            # Plain ASCII digits within 1..MAX_PASSWORD_ITERATIONS, refused before
+            # any hashing work. int() alone also read a sign, blanks, underscores
+            # and other scripts' digits, and a stored count had no upper bound.
+            if not (parts[1].isascii() and parts[1].isdigit()):
+                return False
             iterations = int(parts[1])
+            if not 1 <= iterations <= Auth.MAX_PASSWORD_ITERATIONS:
+                return False
             salt = parts[2]
             expected = parts[3]
             dk = hashlib.pbkdf2_hmac(

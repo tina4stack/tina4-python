@@ -400,7 +400,8 @@ token = get_token({"user_id": 1}, expires_in=60)       # 60 minutes
 payload = valid_token(token)                            # dict | None (only a JSON object payload; a form token too - gate on is_identity_payload)
 payload = get_payload(token)                            # decode without verifying
 Auth.hash_password("secret") -> str                     # PBKDF2-SHA256, 260000 iterations, $ delimiter
-Auth.check_password("secret", hashed) -> bool           # timing-safe comparison
+Auth.check_password("secret", hashed) -> bool           # timing-safe; a stored count must be plain digits 1..Auth.MAX_PASSWORD_ITERATIONS (5000000), else False
+                                                        # hash_password raises ValueError for iterations outside 1..5000000
 Auth.validate_api_key(provided, expected=None) -> bool  # reads TINA4_API_KEY from env
 Auth.authenticate_request(headers) -> dict | None       # Bearer JWT (scheme in any case), falls back to API key; refuses form tokens
 ```
@@ -418,7 +419,7 @@ session.has(key) -> bool                    # Check existence
 session.all() -> dict                       # All data (excludes internals)
 session.clear()                             # Wipe data
 session.destroy()                           # Destroy session entirely
-session.regenerate() -> str                 # New ID, returns it
+session.regenerate() -> str                 # New ID, returns it - call it at sign-in
 session.flash(key, value=None)              # Dual-mode: set with value, get+remove without
 session.get_flash(key, default=None)        # Explicit getter alias for flash()
 session.save()                              # Persist to backend (lazy — called if dirty)
@@ -430,7 +431,15 @@ Backends: file (default), redis, valkey, mongodb, memcached, database. Set via `
 
 **An unrecognised backend name RAISES at startup**, naming the bad value and the valid ones. It used to fall through to the file backend silently, so a typo in `TINA4_SESSION_BACKEND` produced a running app writing sessions to local disk while the operator believed they were in Redis. The name is normalised (trimmed + lowercased), so ` Redis ` resolves; unset or blank still means file. Aliases: `filesystem`, `mongo`, `memcache`, `db`.
 
-**Backend-failure policy (all 4 frameworks): log-loud + degrade.** If a backend (Redis/Valkey/Mongo/DB) becomes unreachable mid-request, the session layer logs an error and degrades rather than crashing the whole app or losing data silently: a read failure yields an empty session (the request still serves), and `save()` returns `False` (best-effort, dirty flag retained for retry) — both are logged via `Log.error`. A genuinely empty session (no data yet) is NOT an error and is never logged. Set `TINA4_SESSION_STRICT=true` to re-raise instead (the same escape hatch as the `strict` flag on events/seeding) when a failed persist should surface loudly. Call `session.regenerate()` right after a successful login or privilege change to defeat session fixation.
+**Backend-failure policy (all 4 frameworks): log-loud + degrade.** If a backend (Redis/Valkey/Mongo/DB) becomes unreachable mid-request, the session layer logs an error and degrades rather than crashing the whole app or losing data silently: a read failure yields an empty session (the request still serves), and `save()` returns `False` (best-effort, dirty flag retained for retry) — both are logged via `Log.error`. A genuinely empty session (no data yet) is NOT an error and is never logged. Set `TINA4_SESSION_STRICT=true` to re-raise instead (the same escape hatch as the `strict` flag on events/seeding) when a failed persist should surface loudly.
+
+**Sign-in calls `session.regenerate()`** right after the credentials check and before the identity is stored (and on any privilege change), so the id the browser had before signing in stops working. Every sign-in example must show it.
+
+**`TINA4_SESSION_NAME` must be an HTTP token** (ADR-0068). Any other value (`=`, `;`, a space, a line break) is logged once as `Cookie name must be a valid HTTP token [...]` and `tina4_session` is used instead. Blank means the default.
+
+**MongoDB logins go through pymongo.** Credentials in `TINA4_SESSION_MONGO_URI` or `TINA4_SESSION_MONGO_USERNAME` / `TINA4_SESSION_MONGO_PASSWORD` are only ever sent by pymongo; without it every operation fails with an error naming the package. The built-in client fails loudly on any reply that is not `ok: 1`.
+
+**A public form page creates sessions.** Rendering `{{ form_token() }}` for a visitor without a cookie stores a session so the form's post can be checked against it: one record per such visitor, kept for `TINA4_SESSION_TTL`. The rate limiter caps how fast one client can create them.
 
 **Session cookie (all 4 frameworks).** Every response for a stored session sends the cookie again, so its lifetime slides with the stored deadline (`TINA4_SESSION_TTL` seconds of inactivity; `0` = never expires, sent with no Max-Age so the browser keeps it until it closes; a value that is not a whole number of 0 or more uses 3600 and logs a warning). `destroy()` sends an expired cookie. When the store fails to answer the read, the cookie's id is kept (ADR-0021: an outage never rotates ids) but the session is marked unconfirmed: nothing is written under that id and no cookie of any kind is sent for that request, so the browser keeps its cookie and resumes once the store answers. `Secure` follows the real connection, or `X-Forwarded-Proto` only from a proxy listed in `TINA4_TRUSTED_PROXIES`; behind a TLS proxy that is not listed, set `TINA4_SESSION_SECURE=true`. Two saves of one session at the same instant in one process both keep their changes; across processes the record is always whole, but the later save can drop the earlier one's change (last writer wins).
 
