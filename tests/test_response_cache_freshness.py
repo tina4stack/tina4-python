@@ -12,7 +12,8 @@ response that is stale on arrival (``max-age=0``, ``s-maxage=0``,
 ``Expires: 0``) is never stored, and an entry never outlives the lifetime the
 response states. ADR-0020's opt-in for a response to an authorised request
 (``public`` / ``s-maxage`` / ``must-revalidate``) is unchanged for a response
-that is still fresh - the positive control below pins it.
+that is still fresh - the positive control below pins it - and since the
+2026-12-05 amendment such an entry is served to the same credential only.
 
 Real dispatch through ``core.server.app``, real tokens, the real cache
 backend. Case names match tina4-php, tina4-ruby and tina4-nodejs.
@@ -75,17 +76,20 @@ def test_response_cache_does_not_store_a_response_that_is_stale_on_arrival(clien
 
 def test_response_cache_keeps_an_entry_no_longer_than_its_own_lifetime(client):
     path = _route("s-maxage-one", {"Cache-Control": "public, s-maxage=1"})
-    assert client.get(path, headers=_as("alice")).json() == {"page_for": "alice"}
-    # Still fresh: the opt-in stands, the stored page is served.
-    assert client.get(path, headers=_as("bob")).json() == {"page_for": "alice"}
+    alice = _as("alice")
+    assert client.get(path, headers=alice).headers.get("X-Cache") == "MISS"
+    # Still fresh: the opt-in stands, the stored page is served (to the same
+    # credential only, ADR-0020 rule 1 as amended 2026-12-05).
+    assert client.get(path, headers=alice).headers.get("X-Cache") == "HIT"
     time.sleep(1.3)
     # Past its own lifetime (the configured TTL is 60): never served stale.
-    assert client.get(path, headers=_as("bob")).json() == {"page_for": "bob"}
+    assert client.get(path, headers=alice).headers.get("X-Cache") == "MISS"
 
 
 def test_response_cache_still_serves_a_fresh_public_response(client):
     path = _route("public-fresh", {"Cache-Control": "public, max-age=60"})
-    assert client.get(path, headers=_as("alice")).json() == {"page_for": "alice"}
-    second = client.get(path, headers=_as("bob"))
+    alice = _as("alice")
+    assert client.get(path, headers=alice).json() == {"page_for": "alice"}
+    second = client.get(path, headers=alice)
     assert second.json() == {"page_for": "alice"}
     assert second.headers.get("X-Cache") == "HIT"
