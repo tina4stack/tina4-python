@@ -39,7 +39,7 @@ from tina4_python.database.adapter import (
     CONNECT_TIMEOUT_VARIABLE,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     DatabaseConnectTimeout,
-    bound_was_reached,
+    connect_timeout_error,
     call_with_deadline,
     driver_connect_timeout_seconds,
     resolve_connect_timeout,
@@ -296,61 +296,35 @@ def test_driver_option_is_strictly_longer_than_the_configured_bound():
         )
 
 
-# ── The bound counts as reached on EITHER clock, because the driver uses the other ──
+# ── The bound is decided and reported on the monotonic clock only ──
 
 
-def test_bound_reached_on_the_monotonic_reading_is_a_timeout():
-    """The ordinary case: the clocks agree and monotonic alone settles it."""
-    assert bound_was_reached(2.0, 2.0, 2.0)
-    assert bound_was_reached(2.5, 2.5, 2.0)
+def test_a_wall_clock_step_does_not_make_a_fast_failure_a_timeout():
+    """A refusal 1.2s in, while the wall clock jumped to read 4.7s, is not a timeout.
 
-
-def test_bound_reached_on_the_realtime_reading_alone_is_still_a_timeout():
-    """The case that was leaking the driver's own message to operators.
-
-    libpq measures its ``connect_timeout`` with ``gettimeofday`` —
-    CLOCK_REALTIME — while a duration in Python belongs on
-    ``time.monotonic()``. NTP slews and steps realtime and never touches
-    monotonic, so realtime can reach the bound while a monotonic reading over
-    the very same connect is still short of it. By then the driver has already
-    aborted; returning False here hands the caller libpq's "timeout expired",
-    which names nothing they can tune.
-
-    The numbers are the ones measured against a real wedged PostgreSQL socket
-    with the two clocks made to diverge: the driver gave up 1.56s into a 2s
-    bound, by which time realtime had run on to 2.03s.
+    The wall reading is not an input at all: only monotonic time decides. Taking
+    the larger of the two readings used to report this refusal as a 4.7s timeout.
     """
-    assert bound_was_reached(1.56, 2.03, 2.0)
+    assert connect_timeout_error("db.internal", 5432, 1.2, 2) is None
 
 
-def test_a_backward_realtime_step_cannot_hide_a_real_timeout():
-    """Why the monotonic reading stays in the comparison.
-
-    A backward step leaves the realtime reading small, or negative. Trusting
-    realtime alone would then swallow an expiry that really did take the whole
-    bound — so the comparison keeps both and takes the larger.
-    """
-    assert bound_was_reached(2.01, -30.0, 2.0)
+def test_a_timeout_reports_the_monotonic_time_it_took():
+    """Monotonic 2.01s against a 2s bound is a timeout, reported as 2.0s (never a wall 4.7s)."""
+    error = connect_timeout_error("db.internal", 5432, 2.01, 2)
+    assert isinstance(error, DatabaseConnectTimeout)
+    assert "db.internal:5432 timed out after 2.0s" in str(error)
+    assert CONNECT_TIMEOUT_VARIABLE in str(error)
 
 
-def test_a_failure_faster_than_the_bound_is_a_timeout_on_neither_clock():
-    """A refusal, bad credentials, an unknown database.
-
-    These arrive in milliseconds on both clocks and have to be re-raised
-    untouched: dressing one up as an expiry sends an operator hunting a network
-    stall that never happened.
-    """
-    assert not bound_was_reached(0.001, 0.001, 2.0)
-    assert not bound_was_reached(1.999, 1.999, 2.0)
+def test_a_failure_faster_than_the_bound_is_not_a_timeout():
+    """A refusal, bad credentials, an unknown database: re-raised untouched."""
+    assert connect_timeout_error("db.internal", 5432, 0.001, 2.0) is None
+    assert connect_timeout_error("db.internal", 5432, 1.999, 2.0) is None
 
 
 def test_an_unbounded_connect_is_never_reported_as_a_timeout():
-    """``TINA4_DATABASE_CONNECT_TIMEOUT=0`` means wait forever.
-
-    With no bound there is nothing a failure can have exceeded, however long it
-    took, so the driver's own error must survive untranslated.
-    """
-    assert not bound_was_reached(9999.0, 9999.0, None)
+    """``TINA4_DATABASE_CONNECT_TIMEOUT=0`` means wait forever: nothing can be exceeded."""
+    assert connect_timeout_error("db.internal", 5432, 9999.0, None) is None
 
 
 # ── NEGATIVE: a fast failure must NOT be dressed up as a timeout ──
