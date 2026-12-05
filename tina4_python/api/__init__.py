@@ -872,7 +872,11 @@ class Api:
         # bearer token / session cookie to an attacker-chosen host -- the same
         # cross-origin strip already applied to followed redirects.
         same_origin_as_base = _same_origin(url, self.base_url)
-        if self.auth_header and same_origin_as_base:
+        # A client built without a base URL has no origin to bind its
+        # Authorization header to, so it goes to the URL each call names - the
+        # same rule as the configured headers above. A redirect to another
+        # origin still drops it (_AuthStripRedirectHandler).
+        if self.auth_header and (same_origin_as_base or not self.base_url):
             headers["Authorization"] = self.auth_header
 
         # Cookie jar: attach the accumulated Cookie header when enabled.
@@ -896,7 +900,9 @@ class Api:
             _label_body(headers, content_type)
 
         # Match redirect policy after every configured/per-call header merge.
-        if not _same_origin(url, self.base_url):
+        # Only a client WITH a base URL has an origin to hold its credentials
+        # to; without one, the URL the call names is the origin.
+        if self.base_url and not _same_origin(url, self.base_url):
             headers = {key: value for key, value in headers.items()
                        if key.lower() not in ("authorization", "cookie")}
         return Request(url, data=data, headers=headers, method=method)
