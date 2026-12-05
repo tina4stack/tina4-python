@@ -98,7 +98,7 @@ def test_autocrud_secure_reads_serves_an_authorised_read(database):
     assert one.json()["name"] == "first row"
 
 
-def test_autocrud_secure_reads_is_reported_in_route_lists_and_swagger(database):
+def test_autocrud_secure_reads_shows_in_route_lists_and_swagger(database):
     AutoCrud.register(SecureReadItem, secure_reads=True)
     assert _route("GET", "/api/secure_read_item")["auth_required"] is True
     assert _route("GET", "/api/secure_read_item/{id}")["auth_required"] is True
