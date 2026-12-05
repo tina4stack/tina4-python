@@ -39,8 +39,8 @@ from tina4_python.database.adapter import (
     CONNECT_TIMEOUT_VARIABLE,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     DatabaseConnectTimeout,
-    connect_timeout_error,
     call_with_deadline,
+    connect_timeout_failure,
     driver_connect_timeout_seconds,
     resolve_connect_timeout,
 )
@@ -305,12 +305,12 @@ def test_a_wall_clock_step_does_not_make_a_fast_failure_a_timeout():
     The wall reading is not an input at all: only monotonic time decides. Taking
     the larger of the two readings used to report this refusal as a 4.7s timeout.
     """
-    assert connect_timeout_error("db.internal", 5432, 1.2, 2) is None
+    assert connect_timeout_failure("db.internal", 5432, 1.2, 2) is None
 
 
 def test_a_timeout_reports_the_monotonic_time_it_took():
     """Monotonic 2.01s against a 2s bound is a timeout, reported as 2.0s (never a wall 4.7s)."""
-    error = connect_timeout_error("db.internal", 5432, 2.01, 2)
+    error = connect_timeout_failure("db.internal", 5432, 2.01, 2)
     assert isinstance(error, DatabaseConnectTimeout)
     assert "db.internal:5432 timed out after 2.0s" in str(error)
     assert CONNECT_TIMEOUT_VARIABLE in str(error)
@@ -318,13 +318,26 @@ def test_a_timeout_reports_the_monotonic_time_it_took():
 
 def test_a_failure_faster_than_the_bound_is_not_a_timeout():
     """A refusal, bad credentials, an unknown database: re-raised untouched."""
-    assert connect_timeout_error("db.internal", 5432, 0.001, 2.0) is None
-    assert connect_timeout_error("db.internal", 5432, 1.999, 2.0) is None
+    assert connect_timeout_failure("db.internal", 5432, 0.001, 2.0) is None
+    assert connect_timeout_failure("db.internal", 5432, 1.999, 2.0) is None
 
 
 def test_an_unbounded_connect_is_never_reported_as_a_timeout():
     """``TINA4_DATABASE_CONNECT_TIMEOUT=0`` means wait forever: nothing can be exceeded."""
-    assert connect_timeout_error("db.internal", 5432, 9999.0, None) is None
+    assert connect_timeout_failure("db.internal", 5432, 9999.0, None) is None
+
+
+# -- The time the message reports is the time the connect really took --
+
+
+def test_the_reported_time_is_the_monotonic_reading_when_the_wall_clock_steps_forward():
+    """MEASURED on WSL2: the MSSQL watchdog fired at its 2s bound, the wall clock
+    stepped during the connect, and the message said "timed out after 4.7s" -- a
+    time the connect never took. Only the monotonic 2.01s is an input."""
+    error = connect_timeout_failure("db.example", 1433, 2.01, 2.0)
+    assert isinstance(error, DatabaseConnectTimeout)
+    assert "timed out after 2.0s" in str(error), str(error)
+    assert "4.7" not in str(error)
 
 
 # ── NEGATIVE: a fast failure must NOT be dressed up as a timeout ──

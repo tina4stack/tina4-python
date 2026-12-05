@@ -13,7 +13,7 @@ authority for shipped versions.
 
 ### Changed
 
-- A database connect timeout is decided and reported on the monotonic clock only (as in PHP, Ruby and Node). It took the larger of the monotonic and wall-clock readings, so a wall-clock step (NTP, a resumed VM, WSL2, Docker Desktop) turned a fast connect failure into a "timeout" with a wrong elapsed time. `bound_was_reached` is replaced by the pure `connect_timeout_error(host, port, elapsed_monotonic, seconds)`.
+- A database connect timeout is decided and reported on the monotonic clock only (as in PHP, Ruby and Node). It took the larger of the monotonic and wall-clock readings, so a wall-clock step (NTP, a resumed VM, WSL2, Docker Desktop) turned a fast connect failure into a "timeout" with a wrong elapsed time. `bound_was_reached` is removed; the pure `connect_timeout_failure(host, port, elapsed_monotonic, seconds)` no longer takes a wall-clock reading.
 - **The gallery has moved to [tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos)** (ADR-0120) (the `python/` folder). If you deployed a gallery demo into `src/`, delete it; [`demos/README.md`](demos/README.md) lists the files. The package no longer ships `tina4_python/gallery/`, the dev admin no longer serves `/__dev/api/gallery` or `/__dev/api/gallery/deploy`, and the welcome page shows a short Demos section with links to the demos repository instead of the gallery cards and **Try It** buttons. The welcome page makes no request of its own.
 
 ## 3.13.170 - 2026-12-05

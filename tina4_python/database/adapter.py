@@ -84,7 +84,7 @@ def driver_connect_timeout_seconds(seconds: float | None) -> int | None:
     return None if seconds is None else max(1, math.floor(seconds) + 1)
 
 
-def connect_timeout_error(host, port, elapsed_monotonic: float,
+def connect_timeout_failure(host, port, elapsed_monotonic: float,
                           seconds: float | None) -> "DatabaseConnectTimeout | None":
     """The error a failed connect becomes, or None when it was not a timeout.
 
@@ -146,7 +146,7 @@ def connect_deadline(host, port):
     :func:`driver_connect_timeout_seconds` returns ``floor(s) + 1`` for that
     reason; ``ceil`` left a whole-second bound with no separation at all, and
     the default bound is a whole number. Whether the bound was reached is read
-    on the monotonic clock only (:func:`connect_timeout_error`).
+    on the monotonic clock only (:func:`connect_timeout_failure`).
 
     Break that and a bare driver message reaches the caller instead of ours.
     """
@@ -155,7 +155,7 @@ def connect_deadline(host, port):
     try:
         yield seconds
     except Exception as failure:
-        timeout = connect_timeout_error(host, port, time.monotonic() - started, seconds)
+        timeout = connect_timeout_failure(host, port, time.monotonic() - started, seconds)
         if timeout is not None:
             raise timeout from failure
         raise
