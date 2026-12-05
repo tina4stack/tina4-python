@@ -31,6 +31,11 @@ Write routes (POST/PUT/DELETE) are SECURE BY DEFAULT — they require a valid
 token, matching Tina4's framework-wide default (the router gates writes unless a
 route is @noauth). Pass ``public=True`` to open them explicitly, e.g.
 ``AutoCrud.register(Note, public=True)``.
+
+The read routes (GET list, GET by id) are public by default (ADR-0094). Pass
+``secure_reads=True`` to require a token on them too, exactly as a ``@secured()``
+route does; route lists and Swagger then show them as secured, e.g.
+``AutoCrud.register(Note, secure_reads=True)``.
 """
 import importlib
 import inspect
@@ -166,7 +171,7 @@ class AutoCrud:
         return example
 
     @staticmethod
-    def register(model_class, prefix: str = "/api", public: bool = False):
+    def register(model_class, prefix: str = "/api", public: bool = False, secure_reads: bool = False):
         """Register REST endpoints for a single ORM model class.
 
         Args:
@@ -175,6 +180,9 @@ class AutoCrud:
             public: If True, the write routes (POST/PUT/DELETE) are OPEN (no auth).
                 Default False keeps them **secure-by-default** — a valid token is
                 required, matching the framework's write-gating.
+            secure_reads: If True, the read routes (GET list and GET by id)
+                require a valid token as well, as a ``@secured()`` route does.
+                Default False keeps reads public (ADR-0094).
 
         Returns:
             List of dicts describing the generated routes.
@@ -230,6 +238,8 @@ class AutoCrud:
         list_handler._swagger_tags = [table]
         list_handler._swagger_model = model_class
         list_handler._swagger_model_list = True
+        if secure_reads:                 # opt-in: reads need a token too
+            list_handler._secured = True
         Router.add("GET", base_path, list_handler)
         generated.append({"method": "GET", "path": base_path, "table": table})
 
@@ -246,6 +256,8 @@ class AutoCrud:
         get_handler._swagger_summary = f"Get {pretty_name} by ID"
         get_handler._swagger_tags = [table]
         get_handler._swagger_model = model_class
+        if secure_reads:
+            get_handler._secured = True
         Router.add("GET", f"{base_path}/{{id}}", get_handler)
         generated.append({"method": "GET", "path": f"{base_path}/{{id}}", "table": table})
 
@@ -373,7 +385,8 @@ class AutoCrud:
         return generated
 
     @staticmethod
-    def discover(models_dir: str = "src/orm", prefix: str = "/api", public: bool = False):
+    def discover(models_dir: str = "src/orm", prefix: str = "/api", public: bool = False,
+                 secure_reads: bool = False):
         """Auto-discover all ORM models in a directory and register CRUD routes.
 
         Scans .py files in the given directory, imports them, and registers
@@ -382,6 +395,9 @@ class AutoCrud:
         Args:
             models_dir: Path to the directory containing ORM model files.
             prefix: URL prefix for all generated routes.
+            public: Open the write routes of every discovered model (see register).
+            secure_reads: Require a token on the read routes of every discovered
+                model (see register).
 
         Returns:
             List of discovered model class names.
@@ -444,7 +460,7 @@ class AutoCrud:
                     and attr._get_table()  # Has a table name
                     and attr._get_table() not in AutoCrud._registered
                 ):
-                    AutoCrud.register(attr, prefix=prefix, public=public)
+                    AutoCrud.register(attr, prefix=prefix, public=public, secure_reads=secure_reads)
                     discovered.append(attr.__name__)
 
         if discovered:
