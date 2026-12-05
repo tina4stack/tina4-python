@@ -11,7 +11,7 @@ authority for shipped versions.
 
 ## 3.13.170 - 2026-12-05
 
-### Security-related behaviour changes
+### Hardening and behaviour changes
 
 - **A token always expires.** A lifetime of 0 now means the default lifetime (`TINA4_TOKEN_EXPIRES_IN`, then `TINA4_TOKEN_LIMIT`, then 60 minutes); a lifetime of 0 or less used to mint a token with no `exp`. A negative lifetime logs one warning. Every helper (`Auth().get_token`, `Auth.get_token`, `Auth.get_token_static`, module `get_token`, `refresh_token`, Frond form tokens) follows this rule; the static and module helpers used to ignore both settings. A setting that is not a positive whole number falls back to 60 with one warning (#390).
 - **A failed Bearer token is a 401.** When the `Authorization: Bearer` token fails verification, the route gate answers 401 even if a body token, the session token or a live SSO session would authenticate the request (#390).
