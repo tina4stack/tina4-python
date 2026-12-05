@@ -401,6 +401,7 @@ payload = valid_token(token)                            # dict | None (only a JS
 payload = get_payload(token)                            # decode without verifying
 Auth.hash_password("secret") -> str                     # PBKDF2-SHA256, 260000 iterations, $ delimiter
 Auth.check_password("secret", hashed) -> bool           # timing-safe; a stored count must be plain digits 1..Auth.MAX_PASSWORD_ITERATIONS (5000000), else False
+Auth.needs_rehash(hashed, iterations=260000) -> bool  # True when not pbkdf2_sha256$iter$salt$hash or fewer iterations: after check_password passes, store Auth.hash_password(password)
                                                         # hash_password raises ValueError for iterations outside 1..5000000
 Auth.validate_api_key(provided, expected=None) -> bool  # reads TINA4_API_KEY from env
 Auth.authenticate_request(headers) -> dict | None       # Bearer JWT (scheme in any case), falls back to API key; refuses form tokens

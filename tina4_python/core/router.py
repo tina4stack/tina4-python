@@ -261,7 +261,7 @@ class Router:
         """Find a WebSocket route matching the given path. Returns (route, params)."""
         path = _matchable_path(path)
         for route in _ws_routes:
-            m = route["pattern"].match(path)
+            m = _route_match(route, path)
             if m:
                 return route, _route_params(route, m)
         return None, {}
@@ -492,7 +492,7 @@ class Router:
             for route in _routes:
                 if route["method"] not in methods:
                     continue
-                m = route["pattern"].match(path)
+                m = _route_match(route, path)
                 if m:
                     return route, _route_params(route, m)
 
@@ -518,7 +518,7 @@ class Router:
         path = _matchable_path(path)
 
         for route in _routes:
-            if not route["pattern"].match(path):
+            if not _route_match(route, path):
                 continue
             m = route["method"]
             if m == "ANY":
@@ -613,6 +613,23 @@ _SLASH_RUN = re.compile(r"/+")
 # (``routing_path``), so the path every middleware reads and the path the
 # router matches come from the same function.
 _matchable_path = routing_path
+
+
+def _route_match(route: dict, path: str) -> "re.Match | None":
+    """The route's pattern matched against ``path``, or None.
+
+    A path is matched as sent: dot segments are never resolved first, so
+    "/x/../users" is not "/users". A route whose captured parameter, once
+    decoded, has a ".." segment does not match either ("/files/..",
+    "/files/%2e%2e", "/files/a%2F.."), so a parameter can never carry a
+    step up the directory tree into a handler.
+    """
+    m = route["pattern"].match(path)
+    # A loop, not any(): this module rebinds the name any to the ANY-route decorator.
+    for group in m.groups() if m else ():
+        if group is not None and ".." in unquote(group).split("/"):
+            return None
+    return m
 
 
 def _route_params(route: dict, m: "re.Match") -> dict:
