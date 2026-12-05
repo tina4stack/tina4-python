@@ -55,10 +55,11 @@ RED -- the AI port opened anyway. Reverted.
 import base64
 import http.client
 import os
+import random
 import socket
 import time
 
-from conftest import boot_child_server, free_port, port_open, read_child_log
+from conftest import boot_child_server, port_open, read_child_log
 
 
 def _write_app(project_dir, port):
@@ -95,13 +96,29 @@ def _ws_upgrade_status_line(host: str, port: int, path: str, timeout: float = 5.
         sock.close()
 
 
+def _bindable(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
 def _free_base_with_headroom() -> int:
-    """A free port whose derived AI port (base + 1000) is still a legal port."""
-    for _ in range(20):
-        candidate = free_port()
-        if candidate + 1000 <= 65535:
+    """A free port whose derived AI port (base + 1000) is a legal, free port.
+
+    Not an OS-assigned ephemeral port: Windows hands those out in sequence, and
+    on a busy box a run of them sat above 64535, so twenty draws in a row had no
+    room for +1000 (measured: "could not find a free base port"). Pick from a
+    range that always has the headroom, and check both ports.
+    """
+    rng = random.Random()
+    for _ in range(200):
+        candidate = rng.randrange(20000, 60000)
+        if _bindable(candidate) and _bindable(candidate + 1000):
             return candidate
-    raise AssertionError("could not find a free base port with room for +1000")
+    raise AssertionError("could not find a free base port with a free +1000 between 20000 and 61000")
 
 
 def _free_base_without_headroom() -> int:

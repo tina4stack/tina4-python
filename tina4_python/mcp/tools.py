@@ -51,6 +51,17 @@ def _agent_log(project_root: Path, category: str, message: str) -> None:
     print(f"  [agent {category}] {message}", file=sys.stderr)
 
 
+def _venv_python(project_root: Path) -> Path | None:
+    """The project venv's interpreter: .venv/Scripts/python.exe on Windows, .venv/bin/ on
+    POSIX. Looking only in bin/ meant the import check never ran on Windows."""
+    for candidate in (project_root / ".venv" / "Scripts" / "python.exe",
+                      project_root / ".venv" / "bin" / "python3",
+                      project_root / ".venv" / "bin" / "python"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def _verify_python_import(project_root: Path, rel_path: str) -> str | None:
     """Try importing a freshly-written Python module to catch hallucinated
     framework APIs (NameError, ImportError, AttributeError) BEFORE the
@@ -79,12 +90,7 @@ def _verify_python_import(project_root: Path, rel_path: str) -> str | None:
         return None
     # Convert "src/routes/foo.py" → "src.routes.foo"
     module = rel_path[:-3].replace("/", ".")
-    # The venv's interpreter: bin/ on POSIX, Scripts\python.exe on Windows (looking
-    # only in bin/ meant the check never ran on Windows).
-    candidates = (project_root / ".venv" / "Scripts" / "python.exe",
-                  project_root / ".venv" / "bin" / "python3",
-                  project_root / ".venv" / "bin" / "python")
-    venv_py = next((c for c in candidates if c.exists()), None)
+    venv_py = _venv_python(project_root)
     if venv_py is None:
         return None  # no venv → can't verify reliably; skip silently
     import subprocess
