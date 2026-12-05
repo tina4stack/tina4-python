@@ -84,25 +84,42 @@ def driver_connect_timeout_seconds(seconds: float | None) -> int | None:
     return None if seconds is None else max(1, math.floor(seconds) + 1)
 
 
-def bound_was_reached(elapsed_monotonic: float, elapsed_realtime: float,
-                      seconds: float | None) -> bool:
-    """Did a connect that failed take at least the configured bound?
+# A driver's own words for an expiry ("timeout expired", "timed out"). The same
+# pattern in all four frameworks (PHP ConnectTimeoutTrait).
+_DRIVER_TIMEOUT_TEXT = re.compile(r"\b(?:timed\s+out|timeout(?:\s+expired)?)\b", re.IGNORECASE)
 
-    Two readings, because the framework and the driver do not share a clock.
-    :func:`connect_deadline` times on ``time.monotonic()``; libpq times its own
-    ``connect_timeout`` on ``gettimeofday()``. NTP moves the wall clock and
-    never touches the monotonic one, so a forward step or slew can make the
-    driver abort before a monotonic reading has reached the bound.
 
-    Taking the LARGER of the two readings covers both directions: the realtime
-    reading catches a forward jump, and keeping the monotonic reading means a
-    BACKWARD jump cannot hide a timeout that really did happen.
+def connect_timeout_failure(host, port, elapsed_monotonic: float,
+                            seconds: float | None,
+                            cause: BaseException | None = None) -> "DatabaseConnectTimeout | None":
+    """The error a failed connect becomes, or None when it was not a timeout.
 
-    Pure, so the decision is testable without faking a clock.
+    Decided and reported on the MONOTONIC clock only (the same in all four
+    frameworks): a connect that took at least ``seconds`` of monotonic time is
+    a timeout, and the message states that monotonic duration. A wall-clock
+    step during the connect (NTP, a resumed VM, WSL2, Docker Desktop) can
+    neither turn a fast failure into a "timeout" nor print a duration the
+    connect never took. This used to take the larger of the monotonic and wall
+    readings, so a wall step reported a refusal as a timeout of several seconds.
+
+    A failure the DRIVER itself calls a timeout ("timeout expired", "timed
+    out") is a timeout too, even before the monotonic reading reaches the bound:
+    libpq times its own deadline on the wall clock and can give up first, and
+    the caller should get the Tina4 message naming the variable, not the bare
+    driver text. The same rule as PHP, Ruby and Node.
+
+    Pure: it reads no clock, so every case is testable with plain numbers.
     """
     if seconds is None:
-        return False
-    return max(elapsed_monotonic, elapsed_realtime) >= seconds
+        return None
+    if elapsed_monotonic < seconds and not (cause is not None and _DRIVER_TIMEOUT_TEXT.search(str(cause))):
+        return None
+    return DatabaseConnectTimeout(
+        f"Database connect to {host}:{port} timed out after {elapsed_monotonic:.1f}s "
+        f"({CONNECT_TIMEOUT_VARIABLE}={seconds:g} seconds). "
+        f"Raise {CONNECT_TIMEOUT_VARIABLE} if the server is simply slow, "
+        f"or set it to 0 to wait indefinitely."
+    )
 
 
 @contextlib.contextmanager
@@ -136,63 +153,26 @@ def connect_deadline(host, port):
     throws away the driver's own diagnosis, and for the watchdog adapters it
     would abandon a thread the driver could have unwound itself.
 
-    THE INVARIANT, AND WHY IT TAKES TWO CLOCKS
-    ------------------------------------------
-    What decides the race is not the driver's OPTION against our bound — it
-    is the driver's ABORT INSTANT against our reading of a clock. Two things
-    have to hold, and each of them was broken:
+    THE INVARIANT
+    -------------
+    The driver's option must be STRICTLY greater than our bound, so its
+    deadline lands after ours instead of on top of it.
+    :func:`driver_connect_timeout_seconds` returns ``floor(s) + 1`` for that
+    reason; ``ceil`` left a whole-second bound with no separation at all, and
+    the default bound is a whole number. Whether the bound was reached is read
+    on the monotonic clock only (:func:`connect_timeout_failure`).
 
-    * The driver's option must be STRICTLY greater than our bound, so its
-      deadline lands after ours instead of on top of it.
-      :func:`driver_connect_timeout_seconds` returns ``floor(s) + 1`` for that
-      reason; ``ceil`` left a whole-second bound with no separation at all, and
-      the default bound is a whole number.
-
-    * The comparison has to be made on the clock the DRIVER used. libpq times
-      ``connect_timeout`` with ``gettimeofday()`` — CLOCK_REALTIME — while a
-      duration in Python belongs on ``time.monotonic()``. NTP slews and steps
-      realtime and never touches monotonic, so a monotonic reading can still
-      sit below the bound at the instant the driver has already given up, and
-      then the driver's own message — which names no tunable — reaches
-      the caller. :func:`bound_was_reached` compares both readings.
-
-    Break either half and a bare driver message reaches the caller instead of
-    ours.
+    Break that and a bare driver message reaches the caller instead of ours.
     """
     seconds = resolve_connect_timeout()
     started = time.monotonic()
-    started_realtime = time.time()
     try:
         yield seconds
     except Exception as failure:
-        timeout = connect_timeout_failure(host, port, time.monotonic() - started,
-                                          time.time() - started_realtime, seconds)
+        timeout = connect_timeout_failure(host, port, time.monotonic() - started, seconds, failure)
         if timeout is not None:
             raise timeout from failure
         raise
-
-
-def connect_timeout_failure(host, port, elapsed_monotonic: float, elapsed_realtime: float,
-                            seconds: float | None) -> DatabaseConnectTimeout | None:
-    """The error a failed connect becomes, or ``None`` when it was not a timeout.
-
-    Whether the bound was reached is decided on both clocks
-    (:func:`bound_was_reached`). The seconds the message reports are the
-    monotonic reading only: that is the time the connect really took. The
-    realtime reading moves with every wall-clock step, so reporting it (or the
-    larger of the two) could name a time the connect never took: a VM whose
-    clock stepped forward during a 2s connect reported 4.7s.
-
-    Pure, so the reported time is testable without faking a clock.
-    """
-    if not bound_was_reached(elapsed_monotonic, elapsed_realtime, seconds):
-        return None
-    return DatabaseConnectTimeout(
-        f"Database connect to {host}:{port} timed out after {elapsed_monotonic:.1f}s "
-        f"({CONNECT_TIMEOUT_VARIABLE}={seconds:g} seconds). "
-        f"Raise {CONNECT_TIMEOUT_VARIABLE} if the server is simply slow, "
-        f"or set it to 0 to wait indefinitely."
-    )
 
 
 def call_with_deadline(operation, seconds: float | None):
