@@ -147,6 +147,8 @@ def test_debug_mode_opens_the_ai_port_at_base_plus_1000(tmp_path):
         tmp_path, _write_app,
         unset_env=("TINA4_NO_AI_PORT",),
         extra_env={"TINA4_DEBUG": "true"},
+        # The AI port is base + 1000: an ephemeral base above 64535 has none.
+        fixed_port=_free_base_with_headroom(),
     )
     try:
         assert proc.poll() is None, "server exited during startup"
@@ -164,6 +166,8 @@ def test_the_ai_port_refuses_a_reload_websocket_upgrade(tmp_path):
         tmp_path, _write_app,
         unset_env=("TINA4_NO_AI_PORT",),
         extra_env={"TINA4_DEBUG": "true"},
+        # The AI port is base + 1000: an ephemeral base above 64535 has none.
+        fixed_port=_free_base_with_headroom(),
     )
     try:
         assert proc.poll() is None, "server exited during startup"
