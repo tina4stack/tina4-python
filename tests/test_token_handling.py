@@ -24,11 +24,9 @@
 #     token that was presented.
 #   * The Bearer scheme is matched without regard to case or extra blanks.
 #   * The API-key check compares bytes, so any text is refused, never raised.
-#   * The gallery Auth demo signs with its own demo key, not the app secret.
 import base64
 import hashlib
 import hmac
-import importlib.util
 import json
 import os
 
@@ -319,22 +317,3 @@ def test_api_key_check_refuses_any_text_without_raising(value):
 def test_api_key_check_still_accepts_the_key():
     assert Auth.validate_api_key(API_KEY) is True
     assert Auth.validate_api_key("clé-ü", expected="clé-ü") is True
-
-
-# ── Gallery Auth demo ──────────────────────────────────────────
-
-def test_gallery_auth_demo_token_does_not_open_application_routes():
-    _set_env("TINA4_DEBUG", "false")
-    path = os.path.join(os.path.dirname(auth_module.__file__), "..", "gallery", "auth", "src",
-                        "routes", "api", "gallery_auth.py")
-    spec = importlib.util.spec_from_file_location("gallery_auth_demo", os.path.abspath(path))
-    spec.loader.exec_module(importlib.util.module_from_spec(spec))
-    client = TestClient()
-    login = client.post("/api/gallery/auth/login", json={"username": "anyone", "password": "x"})
-    assert login.status == 200
-    token = login.json()["token"]
-    assert Auth.valid_token_static(token) is None
-    assert client.post("/__tok/write", json={}, headers=_bearer(token)).status == 401
-    assert client.get("/__tok/secure", headers=_bearer(token)).status == 401
-    # The demo's own verify endpoint still accepts its own token.
-    assert client.get("/api/gallery/auth/verify?token=" + token).json()["valid"]

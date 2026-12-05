@@ -1981,5 +1981,5 @@ async def dashboard(request, response):
 - **WebSocket backplane** (Redis pub/sub) for horizontal scaling
 - **SameSite=Lax** default on session cookies (`TINA4_SESSION_SAMESITE`)
 - **`tina4 init`** generates Dockerfile and .dockerignore
-- **Gallery**: 7 interactive examples with Try It deploy at `/__dev/`
+- **Demos**: none ship with the framework. They live in https://github.com/tina4stack/tina4-demos (`python/` folder); the welcome page links to them
 - **SSE/Streaming**: `response.stream()` for Server-Sent Events — pass an async generator, framework handles chunked transfer encoding and keep-alive

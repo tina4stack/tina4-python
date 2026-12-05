@@ -702,9 +702,13 @@ from tina4_python.frond import Frond
 Frond.clear_cache()
 ```
 
-### Gallery
+### Demos
 
-7 interactive examples with **Try It** deploy. Visit the dev admin at `/__dev/` to explore.
+Working example apps (REST API, ORM, Auth, Queue, Templates, Database, error overlay) live in
+[tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos), in the
+[`python/`](https://github.com/tina4stack/tina4-demos/tree/main/python) folder. Each one is a
+standalone app you run with `tina4 serve`. [`demos/README.md`](demos/README.md) shows how to
+download one.
 
 ## Environment
 

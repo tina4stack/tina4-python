@@ -366,8 +366,11 @@ class TestGetAPIHandlers:
         # /__dev/api/chat (base 40→39), /__dev/api/thoughts (dropped the
         # thoughts stub from the ollama group 7→6), the 5 supervise/* +
         # /execute proxies (−6), and the 2 /threads routes (−2): 85→75.
+        #
+        # 3.13.171 removed the gallery list + deploy endpoints (the demos
+        # moved to tina4stack/tina4-demos): 75→73.
         handlers = get_api_handlers()
-        assert len(handlers) == 75
+        assert len(handlers) == 73
 
     def test_mcp_jsonrpc_endpoint_registered(self):
         # The MCP transport surface real clients speak — must be mounted so
