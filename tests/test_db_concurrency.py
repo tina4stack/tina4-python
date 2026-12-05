@@ -47,7 +47,12 @@ SLOW = {
     "sqlite": "SELECT t4_sleep(2) AS s",
     "postgres": "SELECT pg_sleep(2) AS s",
     "odbc": "SELECT pg_sleep(2) AS s",
-    "mysql": "SELECT SLEEP(2) AS s",
+    # MySQL's SLEEP() waits until an absolute time on the SERVER's clock, so it
+    # returns early whenever that clock is stepped forward. MEASURED on the
+    # Windows lab: the Docker VM's clock ran ~6% slow and was stepped forward
+    # periodically, and SLEEP(2) came back after 0.65-1.4s on 5 of 5 runs. A row
+    # lock held for 2s by the test (timed on THIS host) is slow on any clock.
+    "mysql": "EXEC:UPDATE t4conc_lock SET v = v + 1 WHERE id = 1",
     "mssql": "EXEC:WAITFOR DELAY '00:00:02'",
     "firebird": "EXEC:UPDATE t4conc_lock SET v = v + 1 WHERE id = 1",
     "mongodb": "MONGO:2000",
@@ -286,9 +291,14 @@ def served(request, tmp_path_factory):
         _stop(proc)
 
 
+#: Engines whose slow statement waits on a row lock the test holds (see SLOW).
+LOCK_HELD_SLOW = {"firebird", "mysql"}
+
+
 def _lock_holder(served):
-    """Firebird has no sleep: hold the probe row's lock for 2s from our own connection."""
-    if served["engine"] != "firebird":
+    """Firebird has no sleep, and MySQL's follows the server clock: hold the probe
+    row's lock for 2s from our own connection instead."""
+    if served["engine"] not in LOCK_HELD_SLOW:
         return None
 
     def hold():
