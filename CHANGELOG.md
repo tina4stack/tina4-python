@@ -40,6 +40,15 @@ authority for shipped versions.
 - A header, query string or form byte that is not valid UTF-8 reads as U+FFFD instead of ending the request with an exception (#392).
 - The rate limiter sweeps idle addresses once a window instead of once a minute (#389).
 
+### Windows
+
+- **Port takeover:** the `netstat` holder lookup matches the local port exactly. A listener on 51230, or a connection whose far end was 5123, used to count as holding port 5123, so a free port was refused (#395).
+- **Boot port probe:** the probe binds the host the server is about to bind, with the server's own options, and only binds (a listening probe accepted and dropped early clients). It used to probe 127.0.0.1, so a stale server on `TINA4_HOST` went unseen and the real bind failed with "address already in use"; this also affected Linux (#395).
+- **ArangoDB connect timeout:** the adapter makes one connect attempt bounded by `TINA4_GRAPH_CONNECT_TIMEOUT` and raises `GraphConnectTimeout`. The driver's own retries held a connect to a down server for 18 to over 50 seconds (#395).
+- **Dev-admin metrics:** `GET /__dev/api/metrics/file` starts `tina4 metrics` through the same spawn helper as the other dev-admin commands, so when the client is a batch file on Windows the path is not re-parsed by a shell (#395).
+- **MCP import check:** the check after `file_write` now runs on Windows (it looked only for `.venv/bin/python3` and missed `\` paths), `file_write` reports `/` paths on every OS, and the module name is passed as an argument instead of being placed in the `python -c` code (#395).
+- The full suite runs on Windows against the lab services, and never writes the real user home (#395).
+
 ### Behaviour changes users will notice
 
 - **Rate-limit settings are checked at startup.** A `TINA4_RATE_LIMIT` or `TINA4_RATE_WINDOW` that is not a positive whole number raises `RateLimitConfigError` naming the setting, and `run()`/`asgi()` exit 1. `false`, `0`, `no` or `off` switches every limiter off (logged once); `0` used to refuse every request. The policy is read once, at startup. Health and readiness probes are never counted (#389).
