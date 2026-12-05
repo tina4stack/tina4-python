@@ -14,6 +14,9 @@ authority for shipped versions.
 ### Changed
 
 - A database connect timeout is decided and reported on the monotonic clock only (as in PHP, Ruby and Node). It took the larger of the monotonic and wall-clock readings, so a wall-clock step (NTP, a resumed VM, WSL2, Docker Desktop) turned a fast connect failure into a "timeout" with a wrong elapsed time. `bound_was_reached` is removed; the pure `connect_timeout_failure(host, port, elapsed_monotonic, seconds)` no longer takes a wall-clock reading.
+- A route parameter never carries a `..` segment: `/files/..`, `/files/%2e%2e` and `/files/a%2F..` now get 404 instead of reaching a `/files/{name}` route with `..` in the parameter (same in all four frameworks).
+- New `Auth.needs_rehash(hashed)`: after the password check passes, it says whether the stored hash should be replaced with a fresh `Auth.hash_password(password)` (it is not in the `pbkdf2_sha256$iterations$salt$hash` form, or uses fewer iterations than new hashes). The generated `/api/auth/login` route now does this.
+- The Api client treats a path as an absolute URL only when it starts with `http://` or `https://`; `httpbin/x` is now joined to the base URL (it was sent as the URL itself).
 - **The gallery has moved to [tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos)** (ADR-0120) (the `python/` folder). If you deployed a gallery demo into `src/`, delete it; [`demos/README.md`](demos/README.md) lists the files. The package no longer ships `tina4_python/gallery/`, the dev admin no longer serves `/__dev/api/gallery` or `/__dev/api/gallery/deploy`, and the welcome page shows a short Demos section with links to the demos repository instead of the gallery cards and **Try It** buttons. The welcome page makes no request of its own.
 
 ## 3.13.170 - 2026-12-05

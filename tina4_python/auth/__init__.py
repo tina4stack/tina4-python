@@ -844,6 +844,24 @@ class Auth:
         except Exception:
             return False
 
+    @staticmethod
+    def needs_rehash(hashed: str, iterations: int = 260000) -> bool:
+        """True when a stored hash should be replaced at the next sign-in.
+
+        After ``check_password`` accepts a password, store
+        ``hash_password(password)`` in place of the old hash when this is True:
+        the stored value is not in the ``pbkdf2_sha256$iterations$salt$hash``
+        form, or it uses fewer iterations than ``iterations`` (the default
+        260000). A hash already at or above the count is left alone.
+        """
+        parts = hashed.split("$") if isinstance(hashed, str) else []
+        if len(parts) != 4 or parts[0] != "pbkdf2_sha256" or not parts[2] or not parts[3]:
+            return True
+        if not (parts[1].isascii() and parts[1].isdigit()):
+            return True
+        count = int(parts[1])
+        return count < iterations or count > Auth.MAX_PASSWORD_ITERATIONS
+
     # ── API Key Auth ──────────────────────────────────────────────
 
     @staticmethod
