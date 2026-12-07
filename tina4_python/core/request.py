@@ -106,6 +106,23 @@ class PayloadTooLarge(Exception):
     pass
 
 
+def _refuse_oversized_body(content_length: str | None, body: bytes,
+                           body_limit: int | None, limit_source: str) -> None:
+    """Raise PayloadTooLarge when the declared or actual body passes the cap.
+
+    ``body_limit`` is the matched route's ``max_body_size`` (ADR-0121) and
+    ``limit_source`` the name the 413 reports it under; None means
+    TINA4_MAX_UPLOAD_SIZE.
+    """
+    declared = int(content_length or 0)
+    upload_limit = max_upload_size() if body_limit is None else body_limit
+    if declared > upload_limit or len(body) > upload_limit:
+        raise PayloadTooLarge(
+            f"Request body ({max(declared, len(body))} bytes) exceeds "
+            f"{limit_source} ({upload_limit} bytes)"
+        )
+
+
 class CaseInsensitiveDict(dict):
     """Dict subclass for HTTP headers — string keys are case-insensitive.
 
@@ -319,14 +336,7 @@ class Request:
             url = f"{url}?{req.query_string}"
         req.url = url
 
-        # Check upload size limit
-        content_length = int(req.headers.get("content-length", 0) or 0)
-        upload_limit = max_upload_size() if body_limit is None else body_limit
-        if content_length > upload_limit or len(body) > upload_limit:
-            raise PayloadTooLarge(
-                f"Request body ({max(content_length, len(body))} bytes) exceeds "
-                f"{limit_source} ({upload_limit} bytes)"
-            )
+        _refuse_oversized_body(req.headers.get("content-length"), body, body_limit, limit_source)
 
         # Parse query params. `params` is NOT seeded here — it is route-only
         # (REQ-PARAM-POLLUTION, 3.13.99) and is attached later, by the router,
