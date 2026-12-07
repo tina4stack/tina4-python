@@ -331,6 +331,23 @@ async def admin_stats(request, response):
 
 Path parameter types: `{id}` (string), `{id:int}`, `{price:float}`, `{path:path}` (greedy).
 
+A route can set its own request body limit in bytes, in place of `TINA4_MAX_UPLOAD_SIZE`, so the
+global cap stays small and only upload routes raise it:
+
+```python
+from tina4_python.core.router import post, noauth, max_body_size
+
+@max_body_size(150 * 1024 * 1024)  # or Router.post(...).max_body_size(n), or max_body_size= on the route
+@noauth()
+@post("/api/files")
+async def upload(request, response):
+    return response({"bytes": len(request.raw_body)})
+```
+
+A body over the route's limit gets a 413 naming `the route's max_body_size` before it is read. The
+limit is decided from the request head, before the auth gate, so a secured route that raises it
+takes that many bytes from a client with no token before answering 401 (ADR-0121).
+
 ### ORM
 
 Active Record with typed fields, validation, soft delete, relationships, scopes, and multi-database support.
