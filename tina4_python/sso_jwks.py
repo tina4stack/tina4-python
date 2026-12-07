@@ -4,12 +4,14 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""ID-token verification against the provider's JWKS (ADR-0114, TINA4_SSO_VERIFY=jwks).
+"""ID-token verification against the provider's JWKS (ADR-0114).
 
-Python's standard library has no RSA or ECDSA, so this uses the ``cryptography``
-package when the application has installed it: the same opt-in Auth RS256 uses.
-Tina4 never declares it. This module only parses and checks; the signature maths
-is cryptography's.
+TINA4_SSO_VERIFY=jwks checks the signature and the claims. Python's standard
+library has no RSA or ECDSA, so the signature uses the ``cryptography`` package
+when the application has installed it: the same opt-in Auth RS256 uses. Tina4
+never declares it. Introspection mode checks the claims only (verify(...,
+signature=False)), which needs no package. This module only parses and checks;
+the signature maths is cryptography's.
 """
 from __future__ import annotations
 
@@ -81,12 +83,17 @@ class JwksVerifier:
         self._loaded_at = None
         self._refetched_at = None
 
-    def verify(self, token, nonce=None):
-        """The verified claims of an ID token, or SsoError. nonce=None skips the nonce check."""
-        parts, header, claims, signature = self._parse(token)
-        alg, kid = self._algorithm(header)
-        key = self._public_key(self._signing_key(kid, alg), alg)
-        self._check_signature(alg, key, f"{parts[0]}.{parts[1]}".encode(), signature)
+    def verify(self, token, nonce=None, signature=True):
+        """The verified claims of an ID token, or SsoError. nonce=None skips the nonce check.
+
+        signature=False checks the claims only and leaves the signature to TLS, for a
+        token received straight from the token endpoint (OIDC Core 3.1.3.7).
+        """
+        parts, header, claims, raw_signature = self._parse(token)
+        if signature:
+            alg, kid = self._algorithm(header)
+            key = self._public_key(self._signing_key(kid, alg), alg)
+            self._check_signature(alg, key, f"{parts[0]}.{parts[1]}".encode(), raw_signature)
         self._check_claims(claims, nonce)
         return claims
 
@@ -211,6 +218,10 @@ class JwksVerifier:
             raise SsoError("OIDC ID token exp is missing or invalid")
         if now >= claims["exp"] + self.clock_skew:
             raise SsoError("OIDC ID token has expired")
+        if not _numeric(claims.get("iat")):
+            raise SsoError("OIDC ID token iat is missing or invalid")
+        if claims["iat"] > now + self.clock_skew:
+            raise SsoError("OIDC ID token was issued in the future")
         if "nbf" not in claims:
             return
         if not _numeric(claims["nbf"]):

@@ -30,6 +30,8 @@ import uuid
 
 import pytest
 
+from conftest import service_address
+
 from tina4_python.database import Database
 from tina4_python.session import DatabaseSessionHandler
 
@@ -44,6 +46,11 @@ MYSQL_PASSWORD = os.environ.get("TINA4_TEST_MYSQL_PASSWORD", "tina4")
 # TINA4_TEST_FIREBIRD_URL; when it is set, Firebird MUST be one of the engines
 # that round-trips - excluding it is how the gap hid.
 FB_URL = os.environ.get("TINA4_TEST_FIREBIRD_URL")
+# The canonical URLs (ADR-0038) when set - the lab gives each framework its own
+# database on its own port; the CI coordinates are the fallback.
+PG_URL = os.environ.get("TINA4_TEST_PG_URL") or f"postgres://{PG_USER}:{PG_PASSWORD}@{PG_HOST}:{PG_PORT}/tina4_py"
+MYSQL_URL = os.environ.get("TINA4_TEST_MYSQL_URL") or f"mysql://{MYSQL_USER}:{MYSQL_PASSWORD}@127.0.0.1:3306/tina4"
+MYSQL_HOST, MYSQL_PORT = service_address("TINA4_TEST_MYSQL_URL", "mysql://127.0.0.1:3306")
 
 
 def _reachable(host: str, port: int) -> bool:
@@ -66,12 +73,12 @@ def _require(service: str, host: str, port: int) -> None:
 def test_the_database_session_backend_works_on_every_engine_it_claims(tmp_path):
     """A real round trip on every engine, each verified on a SECOND connection."""
     _require("postgresql", PG_HOST, PG_PORT)
-    _require("mysql", "127.0.0.1", 3306)
+    _require("mysql", MYSQL_HOST, MYSQL_PORT or 3306)
 
     engines = {
         "sqlite": f"sqlite://{tmp_path / 'engines.db'}",
-        "postgres": f"postgres://{PG_USER}:{PG_PASSWORD}@{PG_HOST}:{PG_PORT}/tina4_py",
-        "mysql": f"mysql://{MYSQL_USER}:{MYSQL_PASSWORD}@127.0.0.1:3306/tina4",
+        "postgres": PG_URL,
+        "mysql": MYSQL_URL,
     }
     # Firebird when the lab provides it. It folds unquoted identifiers to UPPER and
     # has no TEXT type, so it exercises both the per-engine DDL (VARCHAR payload)

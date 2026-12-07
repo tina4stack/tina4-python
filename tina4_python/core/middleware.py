@@ -539,8 +539,10 @@ class CorsMiddleware:
 class RateLimiterMiddleware:
     """Static rate limiter middleware — tracks requests per IP, returns 429 when exceeded.
 
-    Config via env: TINA4_RATE_LIMIT (default 100), TINA4_RATE_WINDOW (default 60s).
-    Delegates to the RateLimiter class for the actual sliding window logic.
+    Config via env: TINA4_RATE_LIMIT (default 100; false, 0, no or off switches
+    it off), TINA4_RATE_WINDOW (default 60s). A value that cannot work raises
+    RateLimitConfigError. Delegates to the RateLimiter class for the actual
+    sliding window logic.
     """
 
     _limiter = None
@@ -556,6 +558,9 @@ class RateLimiterMiddleware:
     @staticmethod
     def before_rate_limit(request, response):
         """Middleware hook — enforces rate limiting before the route handler."""
+        from tina4_python.core.rate_limiter import current_policy
+        if current_policy().off:
+            return request, response
         return RateLimiterMiddleware._get_limiter().apply(request, response)
 
     @staticmethod
@@ -713,7 +718,9 @@ class CsrfMiddleware:
           blank (there is NO built-in default), and a blank HMAC key is
           publicly reproducible — so no token can be trusted and every write is
           rejected (403). This is the SEC-01 no-default-secret guarantee.
-        - Skips requests with a valid Authorization: Bearer header (API clients).
+        - Skips requests whose Authorization: Bearer value is a valid identity
+          token or the TINA4_API_KEY (API clients), read exactly as the route
+          gate reads it: a value with surrounding whitespace does not skip.
         - Checks request.body["formToken"] then request.headers["X-Form-Token"].
         - Rejects if token found in request.query["formToken"] (log warning, 403).
         - Validates token with Auth.valid_token using the resolved SECRET, and
@@ -776,12 +783,21 @@ class CsrfMiddleware:
         elif hasattr(headers, "get"):
             auth_header = headers.get("authorization", "")
 
-        if auth_header.startswith("Bearer "):
-            bearer_token = auth_header[7:].strip()
+        # The scheme is read with the shared helper, so "bearer" and "BEARER"
+        # count like "Bearer" (RFC 9110 s11.1). A value with whitespace around
+        # it still does not excuse the request from the form-token check: only
+        # "<scheme> <token>" with exactly one space and no padding skips it.
+        from tina4_python.auth import bearer_token_from_header
+        bearer_token = bearer_token_from_header(auth_header)
+        if bearer_token and isinstance(auth_header, str) and auth_header == auth_header[:6] + " " + bearer_token:
             # Only an IDENTITY token marks an API client; a form token in the
             # Bearer slot is not one and does not skip the check (ADR-0079 s1).
             from tina4_python.auth import is_identity_payload
-            if bearer_token and is_identity_payload(auth.valid_token(bearer_token)):
+            if is_identity_payload(auth.valid_token(bearer_token)):
+                return request, response
+            # The TINA4_API_KEY authenticates a client, not a browser: no
+            # form token is asked of it either.
+            if _csrf_api_key_matches(_CsrfAuth, bearer_token):
                 return request, response
 
         # Reject if token is in query string (security risk — log warning).
@@ -852,6 +868,14 @@ class CsrfMiddleware:
             )
 
         return request, response
+
+
+def _csrf_api_key_matches(auth_cls, token) -> bool:
+    """Whether ``token`` is the configured TINA4_API_KEY. Never raises."""
+    try:
+        return bool(auth_cls.validate_api_key(token))
+    except (TypeError, ValueError):
+        return False
 
 
 def _csrf_current_session_id(request):

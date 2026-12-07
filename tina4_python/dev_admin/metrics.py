@@ -11,6 +11,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tina4_python.core.batch_spawn import run_allowing_batch
+
 
 class MetricsEngineError(RuntimeError):
     """The native CLI could not provide a usable metrics payload."""
@@ -43,7 +45,10 @@ def _run(path: str) -> dict:
     if binary is None:
         raise MetricsEngineError(f"tina4 not found on PATH - {_INSTALL_HINT}")
     try:
-        process = subprocess.run(
+        # The path comes from the request. A `tina4` that is a batch file on
+        # Windows runs through cmd.exe, which re-parses the line; run_allowing_batch
+        # escapes every argument for it, so a file name cannot start a second command.
+        process = run_allowing_batch(
             # --no-history: a dashboard READ must never write .tina4-metrics.json.
             # Without it every scan records history, the file watcher sees the
             # write and reloads the page, which re-scans - a self-inflicted

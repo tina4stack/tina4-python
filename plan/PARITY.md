@@ -142,7 +142,7 @@ This checklist tracks feature parity across all 4 Tina4 frameworks. Every featur
 | DevAdmin dashboard | [x] | [x] | `dev_admin/__init__.py` — 1965 lines |
 | DevMailbox | [x] | [x] | |
 | DevReload (live-reload + hot-patch) | [x] | [x] | |
-| Gallery (7 interactive examples) | [x] | [x] | |
+| Demos (moved to tina4stack/tina4-demos in 3.13.171) | n/a | n/a | the framework ships no demo code |
 | Metrics (AST-based code analysis) | [x] | [x] | `dev_admin/metrics.py` |
 | Version check (proxy) | [x] | [x] | |
 

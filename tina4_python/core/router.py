@@ -26,6 +26,7 @@ import inspect
 import functools
 from urllib.parse import unquote
 from tina4_python.debug import Log
+from tina4_python.core.request import routing_path
 
 
 # Global route registry
@@ -54,8 +55,13 @@ class RouteRef:
         return self
 
     def no_auth(self):
-        """Mark this route as public — no authentication required."""
-        self._route["auth_required"] = False
+        """Mark this route as public — no authentication required.
+
+        A role or permission guard on the same route still applies and still
+        needs a token, in whichever order the two are chained.
+        """
+        guarded = bool(self._route.get("required_roles") or self._route.get("required_perms"))
+        self._route["auth_required"] = guarded
         # An ANY route opened explicitly is open for writes too.
         self._route["auth_write_methods"] = False
         return self
@@ -262,7 +268,7 @@ class Router:
         """Find a WebSocket route matching the given path. Returns (route, params)."""
         path = _matchable_path(path)
         for route in _ws_routes:
-            m = route["pattern"].match(path)
+            m = _route_match(route, path)
             if m:
                 return route, _route_params(route, m)
         return None, {}
@@ -406,17 +412,20 @@ class Router:
         # .secure()/.role()/.can() lock every method; .no_auth()/@noauth()
         # open every method.
         auth_write_methods = False
-        if "auth_required" in options:
+        if getattr(handler, "_required_roles", None) or getattr(handler, "_required_perms", None):
+            # A role/permission guard (Feature 138) implies auth — a guarded GET
+            # still requires a token, and so does a guarded route also marked
+            # @noauth() or registered with auth_required=False: the gate asks
+            # for a token, so the route (and the Swagger document read from it)
+            # must say so. This branch only fires in the unusual innermost-order
+            # case (guard BELOW @get); the documented order puts the guard
+            # ABOVE, where it flips auth_required via the RouteRef.
+            auth_required = True
+        elif "auth_required" in options:
             auth_required = options["auth_required"]
         elif hasattr(handler, "_noauth"):
             auth_required = False
         elif hasattr(handler, "_secured"):
-            auth_required = True
-        elif hasattr(handler, "_required_roles") or hasattr(handler, "_required_perms"):
-            # A role/permission guard (Feature 138) implies auth — a guarded GET
-            # still requires a token. This branch only fires in the unusual
-            # innermost-order case (guard BELOW @get); the documented order puts
-            # the guard ABOVE, where it flips auth_required via the RouteRef.
             auth_required = True
         else:
             # GET, HEAD, OPTIONS, and ANY are public by default. HEAD and
@@ -493,7 +502,7 @@ class Router:
             for route in _routes:
                 if route["method"] not in methods:
                     continue
-                m = route["pattern"].match(path)
+                m = _route_match(route, path)
                 if m:
                     return route, _route_params(route, m)
 
@@ -530,7 +539,7 @@ class Router:
         path = _matchable_path(path)
 
         for route in _routes:
-            if not route["pattern"].match(path):
+            if not _route_match(route, path):
                 continue
             m = route["method"]
             if m == "ANY":
@@ -621,26 +630,27 @@ _TYPE_CASTS = {
 
 _SLASH_RUN = re.compile(r"/+")
 
-# The two escapes that stay encoded while a path is matched: an encoded "/"
-# must stay inside its segment (``/f/a%2Fb`` is ONE segment, so it can never
-# reach ``/f/{x}/{y}``), and an encoded "%" must not turn into the start of a
-# new escape (``%252F`` is the text ``%2F``, never a slash).
-_KEPT_ESCAPES = re.compile(r"(%2[fF]|%25)")
+# How a request path is decoded before it is matched lives beside the Request
+# (``routing_path``), so the path every middleware reads and the path the
+# router matches come from the same function.
+_matchable_path = routing_path
 
 
-def _matchable_path(path: str) -> str:
-    """The form of a request path that route patterns are matched against.
+def _route_match(route: dict, path: str) -> "re.Match | None":
+    """The route's pattern matched against ``path``, or None.
 
-    ``path`` is the path as it arrived (ASGI ``raw_path``). Every escape is
-    decoded except ``%2F`` and ``%25``, so a route still matches an encoded
-    literal segment (``/caf%C3%A9`` reaches ``/café``) while an encoded slash
-    can never cross a segment boundary. Each captured param is then decoded
-    exactly once by :func:`_route_params`.
+    A path is matched as sent: dot segments are never resolved first, so
+    "/x/../users" is not "/users". A route whose captured parameter, once
+    decoded, has a ".." segment does not match either ("/files/..",
+    "/files/%2e%2e", "/files/a%2F.."), so a parameter can never carry a
+    step up the directory tree into a handler.
     """
-    if "%" not in path:
-        return path
-    pieces = _KEPT_ESCAPES.split(path)
-    return "".join(piece if i % 2 else unquote(piece) for i, piece in enumerate(pieces))
+    m = route["pattern"].match(path)
+    # A loop, not any(): this module rebinds the name any to the ANY-route decorator.
+    for group in m.groups() if m else ():
+        if group is not None and ".." in unquote(group).split("/"):
+            return None
+    return m
 
 
 def _route_params(route: dict, m: "re.Match") -> dict:
@@ -904,7 +914,11 @@ def websocket(path: str):
 # ── Auth Decorators ────────────────────────────────────────────
 
 def noauth():
-    """Make a write route (POST/PUT/PATCH/DELETE) public — no auth required."""
+    """Make a write route (POST/PUT/PATCH/DELETE) public — no auth required.
+
+    A ``@role()``/``@can()`` guard on the same handler still applies and still
+    needs a token, in whichever order the decorators are written.
+    """
     def decorator(fn):
         fn._noauth = True
         # If route was already registered (decorator applied after @get/@post),
@@ -919,9 +933,10 @@ def noauth():
         if hasattr(fn, "_route_ref"):
             route = fn._route_ref._route
             was_required = route.get("auth_required", False) or route.get("auth_write_methods", False)
-            route["auth_required"] = False
+            guarded = bool(route.get("required_roles") or route.get("required_perms"))
+            route["auth_required"] = guarded
             route["auth_write_methods"] = False
-            if was_required:
+            if was_required and not guarded:
                 Log.debug(
                     f"Route auth updated: {route['method']} {route['path']} "
                     f"(auth=public via @noauth)"

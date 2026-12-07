@@ -1661,8 +1661,8 @@ Key `.env` settings:
 ```bash
 # Authentication
 TINA4_SECRET=your-jwt-secret      # JWT signing. In DEV (TINA4_DEBUG truthy, not CI/prod) a blank value auto-generates a per-machine secret saved to gitignored .env.local; in CI/prod a blank value warns actionably (set it with `openssl rand -hex 32`)
-TINA4_API_KEY=your-api-key        # Static bearer token for API auth (API_KEY fallback supported)
-TINA4_TOKEN_LIMIT=60              # Token lifetime in minutes (default: 60)
+TINA4_API_KEY=your-api-key        # Static bearer token for API auth: opens a secured route with no user attached, so role/permission guards refuse it
+TINA4_TOKEN_EXPIRES_IN=60         # Token lifetime in minutes (default: 60; TINA4_TOKEN_LIMIT is the older name). Not a positive whole number -> 60
 
 # Database
 TINA4_DATABASE_URL=sqlite:///app.db     # Connection URL (driver://host:port/database)
@@ -1811,6 +1811,9 @@ This auto-generates per model:
 
 Write routes are secure by default (they require a valid token); pass `public=True`
 to `register` / `discover` to open them.
+Read routes are public by default; pass `secure_reads=True` to `register` / `discover`
+to require a token on the list and get-by-id routes as well (route lists and Swagger
+show them as secured).
 
 ### ORM Table Creation
 
@@ -1981,5 +1984,5 @@ async def dashboard(request, response):
 - **WebSocket backplane** (Redis pub/sub) for horizontal scaling
 - **SameSite=Lax** default on session cookies (`TINA4_SESSION_SAMESITE`)
 - **`tina4 init`** generates Dockerfile and .dockerignore
-- **Gallery**: 7 interactive examples with Try It deploy at `/__dev/`
+- **Demos**: none ship with the framework. They live in https://github.com/tina4stack/tina4-demos (`python/` folder); the welcome page links to them
 - **SSE/Streaming**: `response.stream()` for Server-Sent Events — pass an async generator, framework handles chunked transfer encoding and keep-alive

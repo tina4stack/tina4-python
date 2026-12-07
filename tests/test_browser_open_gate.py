@@ -19,18 +19,20 @@ The rule: open a browser only when ALL of these hold -
 No mocks: each case boots the real server in a child process. The "browser" is
 Python's own webbrowser module driven by the standard BROWSER variable, pointed
 at a real script that appends the URL to a marker file - so an open is observed
-as a real process writing a real file.
+as a real process writing a real file. The opener is a Python script run by this
+interpreter, so the same test runs on POSIX and Windows. webbrowser shlex-splits
+a BROWSER command line in POSIX mode, which eats backslashes, so both paths go in
+as forward-slash paths (Windows' CreateProcess accepts them).
 """
 import os
-import stat
+import shlex
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from conftest import boot_child_server
-
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="[needs:posix] the marker opener is a POSIX shell script")
 
 # ADR-0070's CI list: a CI runner running this suite sets one of them, and the
 # positive case must not inherit it.
@@ -42,9 +44,14 @@ WAIT_FOR_OPEN = 8.0   # generous: a slow lab still opens well inside this
 
 def _boot(tmp_path, *, debug: bool, no_browser_flag: bool = False, extra=None, unset=()):
     marker = tmp_path / "opened.txt"
-    opener = tmp_path / "opener.sh"
-    opener.write_text(f'#!/bin/sh\necho "$1" >> "{marker}"\n')
-    opener.chmod(opener.stat().st_mode | stat.S_IXUSR)
+    opener = tmp_path / "opener.py"
+    opener.write_text(
+        "import sys\n"
+        f"with open({str(marker)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(sys.argv[1] + '\\n')\n",
+        encoding="utf-8",
+    )
+    browser = " ".join(shlex.quote(Path(p).as_posix()) for p in (sys.executable, opener)) + " %s"
 
     def write_app(project, port):
         (project / "app.py").write_text(
@@ -52,7 +59,7 @@ def _boot(tmp_path, *, debug: bool, no_browser_flag: bool = False, extra=None, u
             f"run(host='127.0.0.1', port={port}, no_browser={no_browser_flag!r}, no_reload=True)\n"
         )
 
-    env = {"TINA4_DEBUG": "true" if debug else "false", "BROWSER": f"{opener} %s"}
+    env = {"TINA4_DEBUG": "true" if debug else "false", "BROWSER": browser}
     env.update(extra or {})
     proc, port = boot_child_server(
         tmp_path, write_app, extra_env=env,

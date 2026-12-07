@@ -1240,10 +1240,88 @@ def _cache_control_tokens(carrier) -> set:
     return {token.split("=", 1)[0].strip().lower() for token in raw.split(",") if token.strip()}
 
 
+def _credential_hash(request) -> "str | None":
+    """A hash of the credentials a request carries, or None for an anonymous one.
+
+    ADR-0020 rule 1 (amended 2026-12-05): a stored response to a request that
+    carried credentials is only ever served to that same credential. The
+    credentials are the Authorization header (a Bearer token or the API key)
+    and a session that holds an authenticated identity: a live SSO identity or
+    a login token, the same two session slots the auth gate reads. Only this
+    SHA-256 digest enters the cache key, never the raw value. A cookie whose
+    session holds neither is anonymous, and its responses keep the old rules.
+    """
+    parts = []
+    authorization = _header_value(request, "Authorization")
+    if authorization is not None:
+        parts.append("authorization\0" + authorization)
+    session = getattr(request, "session", None)
+    if session is not None and hasattr(session, "get"):
+        if session.get("_tina4_sso") or session.get("token"):
+            session_id = getattr(session, "session_id", None)
+            if session_id:
+                parts.append("session\0" + str(session_id))
+    if not parts:
+        return None
+    return hashlib.sha256(("tina4-response-cache\0" + "\0".join(parts)).encode("utf-8")).hexdigest()
+
+
 def _shared_cache_allowed(response) -> bool:
     """Does the response carry a directive that lets a shared cache store it?"""
     cc = (_header_value(response, "Cache-Control") or "").lower()
     return any(directive in cc for directive in _SHARED_CACHE_DIRECTIVES)
+
+
+def _freshness_lifetime(response) -> "int | None":
+    """The response's own freshness lifetime in seconds, for a SHARED cache.
+
+    RFC 9111 s4.2.1: ``s-maxage`` first, then ``max-age``, then ``Expires``.
+    None when the response states none, which leaves the cache's configured
+    TTL to decide. A value that cannot be read counts as already stale (0):
+    s4.2.1 asks a cache to treat invalid freshness information as stale, and
+    s5.3 says an ``Expires`` that is not a valid date ("0" above all) is in
+    the past.
+
+    The cache can neither revalidate nor serve a stale response (s4.2.4), so
+    an entry never outlives this lifetime and a response that is stale on
+    arrival (``max-age=0``, ``s-maxage=0``, ``Expires: 0``) is not stored at
+    all, whatever ``public`` or ``must-revalidate`` says.
+    """
+    directives = _cache_control_values(response)
+    for name in ("s-maxage", "max-age"):
+        if name in directives:
+            value = directives[name]
+            return int(value) if value.isascii() and value.isdigit() else 0
+    expires = _header_value(response, "Expires")
+    return None if expires is None else _seconds_until(expires)
+
+
+def _cache_control_values(carrier) -> dict:
+    """The Cache-Control directives as ``{name: value}``; the first of a repeat wins."""
+    directives: dict = {}
+    for token in (_header_value(carrier, "Cache-Control") or "").split(","):
+        name, _, value = token.partition("=")
+        name = name.strip().lower()
+        if name and name not in directives:
+            directives[name] = value.strip().strip('"')
+    return directives
+
+
+def _seconds_until(http_date: str) -> int:
+    """Seconds from now to an HTTP-date, never below 0; 0 when it is not a date."""
+    from email.utils import parsedate_to_datetime
+    try:
+        stamp = parsedate_to_datetime(http_date.strip()).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 0
+    return max(0, int(stamp - time.time()))
+
+
+def _store_ttl(response, cache_ttl: int) -> int:
+    """How long a response may be stored: the cache's TTL cut to the response's
+    own freshness lifetime. 0 means it must not be stored."""
+    lifetime = _freshness_lifetime(response)
+    return cache_ttl if lifetime is None else min(cache_ttl, lifetime)
 
 
 # ── ResponseCache middleware ───────────────────────────────────────
@@ -1253,7 +1331,10 @@ class ResponseCache:
     """
     Middleware that caches GET responses using a pluggable backend.
 
-    Cache key: method + URL (including query string).
+    Cache key: method + URL (including query string). A response to a request
+    that carried credentials (Authorization, or a session holding a signed-in
+    identity) is stored under that key plus a hash of the credentials, so only
+    the same credentials are ever served it (ADR-0020 rule 1).
     Configurable via constructor kwargs or environment variables.
 
     Parameters
@@ -1333,10 +1414,21 @@ class ResponseCache:
         if method.upper() != "GET":
             return request, response
 
-        cache_key = self.cache_key(request)
-        entry = _CacheEntry.from_dict(self._backend.get(cache_key))
+        # A caller with credentials reads its own entry first. An entry stored
+        # for an anonymous request is public by construction and is still
+        # served to it (ADR-0020 rule 1); an entry stored for one credential is
+        # never served to anyone else, because no other caller can build its key.
+        keys = [self.cache_key(request)]
+        if _credential_hash(request) is not None:
+            keys.insert(0, self._stored_key(request))
+        entry = None
+        for cache_key in keys:
+            entry = _CacheEntry.from_dict(self._backend.get(cache_key))
+            if entry is not None and time.time() < entry.expires_at and self._vary_matches(entry, request):
+                break
+            entry = None
 
-        if entry is not None and time.time() < entry.expires_at and self._vary_matches(entry, request):
+        if entry is not None:
             with self._lock:
                 self._hits += 1
             remaining = max(0, int(round(entry.expires_at - time.time())))
@@ -1390,6 +1482,10 @@ class ResponseCache:
         if not self._may_store(request, response):
             return request, response
 
+        cache_ttl = _store_ttl(response, cache_ttl)
+        if cache_ttl <= 0:
+            return request, response
+
         vary = _vary_fields(response)
         entry = _CacheEntry(
             body=self._extract_body(response),
@@ -1399,7 +1495,7 @@ class ResponseCache:
             vary=vary,
             vary_values={field: _header_value(request, field) for field in vary},
         )
-        self._backend.set(self.cache_key(request), entry.to_dict(), cache_ttl)
+        self._backend.set(self._stored_key(request), entry.to_dict(), cache_ttl)
 
         # The handler ran for this request → MISS. Advertise the TTL the
         # entry was just stored with so clients can see how long the next
@@ -1483,6 +1579,18 @@ class ResponseCache:
             qs = "&".join(f"{k}={v}" for k, v in sorted(params.items()))
             return f"GET:{url}?{qs}"
         return f"GET:{url}"
+
+    def _stored_key(self, request) -> str:
+        """The key a response to this request is stored under.
+
+        The URL key for an anonymous request; for one with credentials, the URL
+        key plus a hash of those credentials (see ``_credential_hash``), so the
+        entry can only be found again by a request carrying the same ones.
+        """
+        credential = _credential_hash(request)
+        if credential is None:
+            return self.cache_key(request)
+        return f"{self.cache_key(request)}#credential={credential}"
 
     # ── Public API ───────────────────────────────────────────────
 

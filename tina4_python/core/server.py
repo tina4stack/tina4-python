@@ -43,7 +43,20 @@ from tina4_python import __version__
 
 # Middleware singletons — created once on import
 _cors = CorsMiddleware()
-_rate_limiter = RateLimiter()
+# Built with fixed numbers so importing never reads (or rejects) the environment;
+# _refresh_rate_limit_from_env() applies the policy at startup.
+_rate_limiter = RateLimiter(100, 60)
+
+
+def _refresh_rate_limit_from_env() -> None:
+    """Read the rate-limit policy once, at startup (run(), asgi(), TestClient).
+
+    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT or
+    TINA4_RATE_WINDOW holds a value that cannot work.
+    """
+    from tina4_python.core.rate_limiter import load_policy
+    policy = load_policy()
+    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
 
 
 def _refresh_cors_from_env() -> None:
@@ -1008,32 +1021,10 @@ def _build_template_cache() -> None:
             _template_cache[url_path] = rel
 
 
-def _is_gallery_deployed(name: str) -> bool:
-    """Check if a gallery item's files exist in the project's src/ folder."""
-    import json
-    gallery_dir = Path(__file__).resolve().parent.parent / "gallery" / name
-    meta_file = gallery_dir / "meta.json"
-    if not meta_file.exists():
-        return False
-    src_dir = gallery_dir / "src"
-    if not src_dir.exists():
-        return False
-    project_src = Path.cwd() / "src"
-    for f in src_dir.rglob("*"):
-        if f.is_file():
-            rel = f.relative_to(src_dir)
-            if not (project_src / rel).exists():
-                return False
-    return True
-
-
-def _gallery_btn(name: str, try_url: str) -> str:
-    """Render a Try It or View button depending on deployment state."""
-    if _is_gallery_deployed(name):
-        return (f'<button class="try-btn try-btn-deployed" data-name="{name}" '
-                f'data-try-url="{try_url}" data-deployed="1">View &#8599;</button>')
-    return (f'<button class="try-btn" data-name="{name}" '
-            f'data-try-url="{try_url}">Try It</button>')
+# ADR-0120: the demos live in their own repository. The landing page links to
+# them and makes no request of its own.
+DEMOS_REPO_URL = "https://github.com/tina4stack/tina4-demos"
+DEMOS_URL = DEMOS_REPO_URL + "/tree/main/python"
 
 
 def _render_landing_page() -> str:
@@ -1067,27 +1058,11 @@ h1{{font-size:3rem;font-weight:700;margin-bottom:0.25rem;letter-spacing:-1px}}
 .card{{background:#1e293b;border-radius:0.75rem;padding:2rem;border:1px solid #334155}}
 .card h2{{font-size:1.4rem;font-weight:600;margin-bottom:1.25rem;color:#e2e8f0}}
 .code-block{{background:#0f172a;border-radius:0.5rem;padding:1.25rem;overflow-x:auto;font-family:'SF Mono',SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace;font-size:0.85rem;line-height:1.6;color:#4ade80;border:1px solid #1e293b}}
-.gallery{{z-index:1;width:100%;max-width:800px;padding:0 2rem;margin-bottom:3rem}}
-.gallery h2{{font-size:1.4rem;font-weight:600;margin-bottom:1.25rem;color:#e2e8f0;text-align:center}}
-.gallery-grid{{display:flex;gap:1rem;flex-wrap:wrap}}
-.gallery-card{{flex:1 1 220px;background:#1e293b;border:1px solid #334155;border-radius:0.75rem;padding:1.5rem;position:relative;overflow:hidden}}
-.gallery-card .accent{{position:absolute;top:0;left:0;right:0;height:3px}}
-.gallery-card .accent-blue{{background:#3572A5}}
-.gallery-card .accent-green{{background:#22c55e}}
-.gallery-card .accent-purple{{background:#a78bfa}}
-.gallery-card .icon{{font-size:1.5rem;margin-bottom:0.75rem}}
-.gallery-card h3{{font-size:1rem;font-weight:600;margin-bottom:0.5rem;color:#e2e8f0}}
-.gallery-card p{{font-size:0.85rem;color:#94a3b8;line-height:1.5}}
-.gallery-card .try-btn{{display:inline-block;margin-top:0.75rem;padding:0.3rem 0.8rem;background:#3572A5;color:#fff;border:none;border-radius:0.375rem;font-size:0.75rem;font-weight:600;cursor:pointer;transition:opacity 0.15s}}
-.gallery-card .try-btn:hover{{opacity:0.85}}
+.demos p{{color:#94a3b8;font-size:0.9rem;line-height:1.6;margin-bottom:1rem}}
+.demos code{{color:#4ade80}}
+.demo-links{{display:flex;gap:0.75rem;flex-wrap:wrap}}
 @keyframes wiggle{{0%{{transform:rotate(0deg)}}15%{{transform:rotate(14deg)}}30%{{transform:rotate(-10deg)}}45%{{transform:rotate(8deg)}}60%{{transform:rotate(-4deg)}}75%{{transform:rotate(2deg)}}100%{{transform:rotate(0deg)}}}}
 .star-wiggle{{display:inline-block;transform-origin:center}}
-.try-btn-deployed{{background:#22c55e}}
-.gallery-hint{{color:#64748b;font-size:0.85rem;text-align:center;margin-bottom:1.25rem}}
-.gallery-hint strong{{color:#94a3b8}}
-.gallery-hint code{{color:#4ade80}}
-.gallery-cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}}
-.card-code{{background:#0f172a;color:#4ade80;padding:0.75rem;border-radius:0.375rem;font-size:0.75rem;overflow-x:auto;margin-top:0.5rem;font-family:'SF Mono',SFMono-Regular,Consolas,monospace}}
 .tok-comment{{color:#64748b}}
 .tok-kw{{color:#c084fc}}
 .tok-str{{color:#4ade80}}
@@ -1104,7 +1079,7 @@ h1{{font-size:3rem;font-weight:700;margin-bottom:0.25rem;letter-spacing:-1px}}
     <div class="actions">
         <a href="https://tina4.com/python" class="btn" target="_blank">Website</a>
         <a href="/__dev" class="btn">Dev Admin</a>
-        <a href="#gallery" class="btn">Gallery</a>
+        <a href="#demos" class="btn">Demos</a>
         <a href="https://github.com/tina4stack/tina4-python" class="btn" target="_blank">GitHub</a>
         <a href="https://github.com/tina4stack/tina4-python/stargazers" class="btn" target="_blank"><span class="star-wiggle">&#9734;</span> Star</a>
     </div>
@@ -1129,131 +1104,17 @@ h1{{font-size:3rem;font-weight:700;margin-bottom:0.25rem;letter-spacing:-1px}}
 run()  <span class="tok-comment"># starts on port 7146</span></code></pre>
     </div>
 </div>
-<div class="gallery">
-    <h2 id="gallery">What You Can Build</h2>
-    <p class="gallery-hint">Click <strong>Try It</strong> to deploy working example code into your <code>src/</code> folder</p>
-    <div class="gallery-cards">
-        <div class="gallery-card">
-            <div class="accent accent-blue"></div>
-            <div class="icon">&#128640;</div>
-            <h3>REST API</h3>
-            <p>Define routes with one decorator</p>
-            <pre class="card-code">@get("/api/users")
-async def users(req, res):
-    return res({{"users": []}})</pre>
-            {_gallery_btn('rest-api', '/api/gallery/hello')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-green"></div>
-            <div class="icon">&#128451;</div>
-            <h3>ORM</h3>
-            <p>Active record models, zero config</p>
-            <pre class="card-code">class User(ORM):
-    id = IntegerField(primary_key=True)
-    name = StringField()</pre>
-            {_gallery_btn('orm', '/api/gallery/products')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-purple"></div>
-            <div class="icon">&#128274;</div>
-            <h3>Auth</h3>
-            <p>JWT tokens built-in</p>
-            <pre class="card-code">token = Auth.get_token({{"user_id": 1}})
-valid = Auth.valid_token(token)</pre>
-            {_gallery_btn('auth', '/gallery/auth')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-blue"></div>
-            <div class="icon">&#9889;</div>
-            <h3>Queue</h3>
-            <p>Background jobs, no Redis needed</p>
-            <pre class="card-code">queue = Queue(topic="emails")
-queue.produce("emails", {{"to": "a@b.com"}})</pre>
-            {_gallery_btn('queue', '/api/gallery/queue/status')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-green"></div>
-            <div class="icon">&#128196;</div>
-            <h3>Templates</h3>
-            <p>Twig templates with auto-reload</p>
-            <pre class="card-code">@template("dashboard.twig")
-@get("/dashboard")
-async def dash(req, res):
-    return {{"title": "Home"}}</pre>
-            {_gallery_btn('templates', '/gallery/page')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-purple"></div>
-            <div class="icon">&#128225;</div>
-            <h3>Database</h3>
-            <p>Multi-engine, one API</p>
-            <pre class="card-code">db = Database("sqlite:///app.db")
-result = db.fetch("SELECT * FROM users")
-for row in result: print(row["name"])</pre>
-            {_gallery_btn('database', '/api/gallery/db/tables')}
-        </div>
-        <div class="gallery-card">
-            <div class="accent accent-blue"></div>
-            <div class="icon">&#128680;</div>
-            <h3>Error Overlay</h3>
-            <p>Rich debug page with source code</p>
-            <pre class="card-code">user = {{"name": "Alice"}}
-role = user["role"]  # KeyError!</pre>
-            {_gallery_btn('error-overlay', '/api/gallery/crash')}
+<div class="section demos">
+    <div class="card">
+        <h2 id="demos">Demos</h2>
+        <p>Working example apps (REST API, ORM, Auth, Queue, Templates, Database and the error overlay) live in their own repository. Each one is a standalone app you clone and run with <code>tina4 serve</code>.</p>
+        <div class="demo-links">
+            <a href="{DEMOS_URL}" class="btn btn-primary" target="_blank" rel="noopener">Python demos</a>
+            <a href="{DEMOS_REPO_URL}" class="btn" target="_blank" rel="noopener">All demos</a>
         </div>
     </div>
 </div>
 <script nonce="{nonce}">
-function deployGallery(btn, name, tryUrl) {{
-    if (btn.dataset.deployed) {{
-        window.open(tryUrl, '_blank');
-        return;
-    }}
-    if (!confirm('This will add example code to your src/ folder. Continue?')) return;
-    btn.textContent = 'Deploying...';
-    btn.disabled = true;
-    fetch('/__dev/api/gallery/deploy', {{
-        method: 'POST',
-        headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify({{name: name}})
-    }})
-    .then(function(r) {{ return r.json(); }})
-    .then(function(d) {{
-        if (d.error) {{
-            btn.textContent = 'Try It';
-            btn.disabled = false;
-            alert('Deploy failed: ' + d.error);
-        }} else {{
-            btn.textContent = 'View \u2197';
-            btn.style.background = '#22c55e';
-            btn.disabled = false;
-            btn.dataset.deployed = '1';
-            // Wait for the newly deployed route to become reachable, then
-            // open it in a new tab so the dev-admin / gallery home stays
-            // open (fixes tina4-book#115).
-            var attempts = 0;
-            var maxAttempts = 5;
-            function pollRoute() {{
-                fetch(tryUrl, {{method: 'HEAD'}}).then(function() {{
-                    window.open(tryUrl, '_blank');
-                }}).catch(function() {{
-                    attempts++;
-                    if (attempts < maxAttempts) {{
-                        setTimeout(pollRoute, 500);
-                    }} else {{
-                        window.open(tryUrl, '_blank');
-                    }}
-                }});
-            }}
-            setTimeout(pollRoute, 500);
-        }}
-    }})
-    .catch(function(e) {{
-        btn.textContent = 'Try It';
-        btn.disabled = false;
-        alert('Deploy failed: ' + e.message);
-    }});
-}}
 (function(){{
     var star=document.querySelector('.star-wiggle');
     if(!star)return;
@@ -1268,14 +1129,6 @@ function deployGallery(btn, name, tryUrl) {{
     }}
     setTimeout(doWiggle,3000);
 }})();
-// CSP-clean wiring: no inline onclick handlers — bind every Try It / View
-// button from its data-* attributes (a nonce covers script elements, not
-// event-handler attributes).
-document.querySelectorAll('.try-btn').forEach(function(btn){{
-    btn.addEventListener('click', function(){{
-        deployGallery(btn, btn.dataset.name, btn.dataset.tryUrl);
-    }});
-}});
 </script>
 </body>
 </html>"""
@@ -1333,7 +1186,8 @@ async def _handle_asgi_websocket(scope: dict, receive, send):
     # so existing deployments are unaffected. Shared with the standalone server
     # via websocket.origin_allowed().
     from tina4_python.websocket import origin_allowed, ws_authorized
-    _ws_headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+    _ws_headers = {k.decode("utf-8", errors="replace").lower(): v.decode("utf-8", errors="replace")
+                   for k, v in scope.get("headers", [])}
     _ws_client = scope.get("client")
     if path.startswith("/__dev") and not _dev_socket_host_ok(
             _ws_headers, _ws_client[0] if _ws_client else ""):
@@ -1348,7 +1202,7 @@ async def _handle_asgi_websocket(scope: dict, receive, send):
     # (Authorization header, "bearer" subprotocol, or ?token=). Public by default.
     _ws_subproto = _ws_headers.get("sec-websocket-protocol", "")
     _ws_payload, _ws_ok = ws_authorized(
-        route, _ws_headers, scope.get("query_string", b"").decode(), _ws_subproto)
+        route, _ws_headers, scope.get("query_string", b"").decode("utf-8", errors="replace"), _ws_subproto)
     if not _ws_ok:
         await send({"type": "websocket.close", "code": 1008})
         return
@@ -1426,7 +1280,7 @@ class _AsgiWebSocketConnection(RoomMemberMixin):
         self.params = params
         self.auth = None   # verified JWT payload on a @secured WS route, else None
         self.headers = {
-            k.decode(): v.decode()
+            k.decode("utf-8", errors="replace"): v.decode("utf-8", errors="replace")
             for k, v in scope.get("headers", [])
         }
         self._scope = scope
@@ -1695,6 +1549,9 @@ def _init_session(request: Request) -> None:
         else:
             sess = Session()
             sess.start(sid_match)
+            # The cookie the browser holds: if this request ends that session,
+            # the response tells the browser to drop it (_stage_session_save).
+            sess._incoming_cookie = sid_match
 
         request.session = sess
         # Probabilistic garbage collection (1% of requests)
@@ -1727,11 +1584,17 @@ def _init_session(request: Request) -> None:
 
 
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
-    """Check rate limit. Returns an error Response if blocked, else None."""
-    rate_enabled = os.environ.get("TINA4_RATE_LIMIT", "")
-    if not rate_enabled:
+    """Check rate limit. Returns an error Response if blocked, else None.
+
+    Runs when TINA4_RATE_LIMIT is set (to anything but false, 0, no or off).
+    The policy is read once at startup; health and readiness probes are never
+    counted. See core/rate_limiter.py.
+    """
+    from tina4_python.core.rate_limiter import current_policy, is_probe
+    policy = current_policy()
+    if not policy.enabled or is_probe(request):
         return None
-    _rate_limiter.configure_from_env()
+    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
     allowed, info = _rate_limiter.check(request.ip)
     _rate_limiter.apply_headers(response, info)
     if not allowed:
@@ -1898,9 +1761,10 @@ def _route_needs_auth(route: dict, request: Request) -> bool:
     """Whether this request must carry a token on this route.
 
     A bare ANY route is public for reads and secured for writes (ADR-0019);
-    every other route says so with auth_required.
+    every other route says so with auth_required. A role or permission guard
+    always needs a token, whatever order @noauth()/.no_auth() was applied in.
     """
-    if route.get("auth_required"):
+    if route.get("auth_required") or route.get("required_roles") or route.get("required_perms"):
         return True
     return bool(route.get("auth_write_methods")) and \
         str(request.method).upper() not in ("GET", "HEAD", "OPTIONS")
@@ -1909,56 +1773,68 @@ def _route_needs_auth(route: dict, request: Request) -> bool:
 def _check_auth(request: Request, response: Response, route: dict) -> bool:
     """Validate auth on a route. Returns True if handler should be skipped.
 
-    Token slots in order: Bearer header, body formToken, session token. Each
-    slot is accepted only when it carries an IDENTITY token: a Frond form token
-    ("type": "form") proves where a write came from, not who sent it, so it is
-    skipped and the search moves on to the next slot (ADR-0079 s1).
+    Token slots in order: Bearer header, body formToken, session (a live SSO
+    identity, then the session token). A Bearer token that fails verification
+    is always a 401, even when the body, the session or a live SSO session
+    would authenticate the request: a credential that is presented and fails
+    is never skipped in favour of another. The body slot is the one carve-out
+    (ADR-0079 s1.3): it carries Frond form tokens, so a body token that is a
+    valid form token, or that fails verification (an expired or invalid form
+    token), does not end the search; the gate moves on as if no body token
+    had been sent.
+
+    TINA4_API_KEY is accepted in the Bearer slot only. It attaches no user, so
+    a route with a role or permission guard still refuses it.
     """
     if not _route_needs_auth(route, request):
         return False
-    from tina4_python.auth import Auth, is_identity_payload
-    _auth_header = request.headers.get("authorization", "")
+    from tina4_python.auth import Auth, is_identity_payload, bearer_token_from_header
     _auth_ok = False
-    if _auth_header and _auth_header.startswith("Bearer "):
-        _token = _auth_header[7:]
+    _failed = False
+
+    def _judge(token):
+        """'ok' (identity, request.user set), 'skip' (valid form token) or 'fail'."""
         try:
-            # The API-key bypass goes through validate_api_key, which compares
-            # with hmac.compare_digest. A plain `==` on a secret returns as soon
-            # as two bytes differ, so response timing leaks the key prefix and
-            # the key can be recovered a character at a time.
-            if Auth.validate_api_key(_token):
-                _auth_ok = True
-            else:
-                _payload = Auth.valid_token_static(_token)
-                if is_identity_payload(_payload):
-                    _auth_ok = True
-                    # Stash the authenticated payload on the request
-                    # (REQ-PY-NO-USER, 3.13.99) — a handler/downstream
-                    # middleware reads it back via request.user.
-                    request.user = _payload
+            _payload = Auth.valid_token_static(token)
         except Exception:
-            pass
-    # Fall back to formToken in request body (frond.js puts the auth token
-    # it received as a FreshToken here; a Frond form token is not accepted)
-    if not _auth_ok:
+            return "fail"
+        if _payload is None:
+            return "fail"
+        if not is_identity_payload(_payload):
+            return "skip"
+        # Stash the authenticated payload on the request (REQ-PY-NO-USER,
+        # 3.13.99) — a handler/downstream middleware reads it back via
+        # request.user.
+        request.user = _payload
+        return "ok"
+
+    _token = bearer_token_from_header(request.headers.get("authorization", ""))
+    if _token:
+        # The API-key check goes through validate_api_key, which compares
+        # bytes with hmac.compare_digest. A plain `==` on a secret returns as
+        # soon as two bytes differ, so response timing leaks the key prefix.
+        if Auth.validate_api_key(_token):
+            _auth_ok = True
+        else:
+            _verdict = _judge(_token)
+            _auth_ok = _verdict == "ok"
+            _failed = _verdict == "fail"
+    # Then formToken in the request body (frond.js puts the auth token it
+    # received as a FreshToken here; a Frond form token is skipped)
+    if not _auth_ok and not _failed:
         _body = getattr(request, "body", None) or {}
         _form_token = _body.get("formToken", "") if isinstance(_body, dict) else ""
-        if _form_token:
-            try:
-                _payload = Auth.valid_token_static(_form_token)
-                if is_identity_payload(_payload):
-                    _auth_ok = True
-                    request.user = _payload
-                    # Return a FreshToken header so frond.js can use
-                    # the Authorization header on subsequent requests
-                    from tina4_python.auth import refresh_token as _refresh
-                    _fresh = _refresh(_form_token)
-                    if _fresh:
-                        response.add_header("FreshToken", _fresh)
-            except Exception:
-                pass
+        if _form_token and isinstance(_form_token, str):
+            # A failed body token is skipped, not refused (ADR-0079 s1.3).
+            _auth_ok = _judge(_form_token) == "ok"
+            if _auth_ok:
+                # Hand the same token back as FreshToken so frond.js can send it
+                # in the Authorization header from now on. It is NOT re-signed
+                # with a new lifetime: renewal here would let one token be kept
+                # alive for ever, so it keeps the expiry it arrived with.
+                response.add_header("FreshToken", _form_token)
     # Fall back to session token (for @secured() GET routes after login)
-    if not _auth_ok:
+    if not _auth_ok and not _failed:
         _session = getattr(request, "session", None)
         if _session:
             # A provider-verified OIDC identity is handed into the SAME auth
@@ -2584,8 +2460,8 @@ def _handle_no_route(request: Request, response: Response, request_id: str) -> R
          TINA4_TEMPLATE_ROUTING)
       3. Framework landing page — only at "/", and only in dev
          (``TINA4_DEBUG=true``). Production never shows it, so the
-         framework version, dev-admin link, and gallery never leak
-         to real users.
+         framework version and dev-admin link never leak to real
+         users.
       4. 404
     """
     static = _try_static(request.path)
@@ -2748,7 +2624,10 @@ async def _stage_trailing_slash_redirect(ctx: DispatchContext) -> Response | Non
 
     if not is_truthy(os.environ.get("TINA4_TRAILING_SLASH_REDIRECT", "")):
         return None
-    if len(ctx.request.path) <= 1 or not ctx.request.path.endswith("/"):
+    # The target is built from the path as sent, so it keeps its
+    # percent-encoding (request.path is the decoded form the router matches).
+    sent = ctx.request.raw_path or ctx.request.path
+    if len(sent) <= 1 or not sent.endswith("/"):
         return None
 
     # Collapse any leading run of "/" or "\" so the redirect target stays a
@@ -2756,7 +2635,7 @@ async def _stage_trailing_slash_redirect(ctx: DispatchContext) -> Response | Non
     # normalises to "//evil.com", which a browser treats as the
     # protocol-relative absolute URL of another host — a trailing-slash
     # convenience must never double as an open redirect (security F3).
-    canonical = "/" + ctx.request.path.rstrip("/").lstrip("/\\")
+    canonical = "/" + sent.rstrip("/").lstrip("/\\")
     return ctx.response.status(301).header("location", canonical)
 
 
@@ -2908,6 +2787,11 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
         )
         if not skip:
             skip = _check_auth(ctx.request, ctx.response, route)
+        # Whether the route's OWN middleware was entered. When a global hook
+        # or the auth gate stopped the request first, none of its before-hooks
+        # ran, so none of its after-hooks may run either: an after-hook
+        # releases what its before-hook acquired.
+        route_entered = not skip
         if not skip:
             ctx.request, ctx.response, skip = await _run_before_middleware_async(
                 ctx.request, ctx.response, route, include_globals=False
@@ -2941,7 +2825,7 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
         # No double-run: when the pre-match pass short-circuits, handle()
         # returns before ever reaching this.
         _after_route = {
-            "middleware": list(_Mw_pre()) + list(route.get("middleware", [])),
+            "middleware": list(_Mw_pre()) + (list(route.get("middleware", [])) if route_entered else []),
             "handler": route.get("handler"),
         }
         ctx.request, ctx.response = await _run_after_middleware_async(ctx.request, ctx.response, _after_route)
@@ -3133,8 +3017,29 @@ def _session_needs_cookie(session) -> bool:
     sid = getattr(session, "session_id", None) or getattr(session, "id", None)
     if not sid:
         return False
+    # Only a session the store holds: one whose write failed (an outage) would
+    # replace the cookie the browser holds with an id that names nothing.
+    is_stored = getattr(session, "is_stored", None)
+    if callable(is_stored):
+        return is_stored()
     is_fresh = getattr(session, "is_fresh", None)
     return not (callable(is_fresh) and is_fresh())
+
+
+def _session_ended_in_browser(session) -> bool:
+    """Whether the request brought a session cookie and called destroy() on that
+    session. A session save() found ended by another request is forgotten with
+    no cookie (ADR-0087)."""
+    destroyed = getattr(session, "is_destroyed", None)
+    if not (callable(destroyed) and destroyed()):
+        return False
+    sid = getattr(session, "session_id", None)
+    # A session whose id was kept through a failed store read gets no cookie at
+    # all, not even an expiring one (ADR-0021 s6).
+    unconfirmed = getattr(session, "is_unconfirmed", None)
+    if callable(unconfirmed) and unconfirmed():
+        return False
+    return not sid and bool(getattr(session, "_incoming_cookie", None)) and hasattr(session, "clear_cookie_header")
 
 
 def _stage_session_save(ctx: DispatchContext) -> None:
@@ -3163,6 +3068,12 @@ def _stage_session_save(ctx: DispatchContext) -> None:
                 # TINA4_SESSION_SECURE a silent no-op (#95).
                 ctx.response.header(
                     "set-cookie", session.cookie_header(request=ctx.request)
+                )
+            elif _session_ended_in_browser(session):
+                # The request called destroy() on the session its cookie named:
+                # an expired cookie, so the browser stops presenting the dead id.
+                ctx.response.header(
+                    "set-cookie", session.clear_cookie_header(request=ctx.request)
                 )
         # Probabilistic GC (~1% of requests). INSIDE the try and AFTER the save,
         # exactly as before: a session that failed to save does not then get
@@ -4197,22 +4108,23 @@ def _kill_port(port: int) -> None:
     # NOTHING / SKIPPED_CONTAINER: nothing to reclaim -- let the real bind decide.
 
 
-def _find_available_port(start: int, max_tries: int = 10) -> int:
-    """Check if *start* is available; if not, kill the process on it and return *start*.
+def _find_available_port(start: int, host: str = "127.0.0.1") -> int:
+    """Check if *start* is available on *host*; if not, reclaim it and return *start*.
 
     The auto-increment behaviour is intentionally removed — the server always
     claims the requested port.  If killing fails a RuntimeError is raised.
+
+    The probe binds the address the server is about to bind, with the server's
+    own socket options (port_takeover._bindable). It used to bind 127.0.0.1
+    with SO_REUSEADDR whatever the host, so a stale server on TINA4_HOST went
+    unseen and the real bind died with "address already in use"; on Windows,
+    where a specific-address bind succeeds beside a wildcard listener, every
+    0.0.0.0 server missed its takeover that way.
     """
-    import socket
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", start))
-        s.close()
-        return start
-    except OSError:
+    from tina4_python.core.port_takeover import _bindable
+    if not _bindable(host, start):
         _kill_port(start)
-        return start
+    return start
 
 
 #: ADR-0070: a CI runner sets one of these. It counts as set when its value,
@@ -4640,6 +4552,15 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     # and make an operator's env unable to override the framework's own guess.
     Log.configure()
 
+    # The rate-limit policy is read once, here. A value that cannot work stops
+    # the boot with a message naming the setting, like the secret check above.
+    from tina4_python.core.rate_limiter import RateLimitConfigError
+    try:
+        _refresh_rate_limit_from_env()
+    except RateLimitConfigError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
+
     # Install a top-level exception hook so uncaught exceptions bubbling
     # out of anything (a route handler, a background task, the event
     # loop itself on startup) land in logs/error.log. Without this,
@@ -4768,7 +4689,7 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
     host, port = resolve_config(cli_host=host, cli_port=port)
 
     # Claim the requested port — reclaim it only from a stale Tina4 dev server
-    port = _find_available_port(port)
+    port = _find_available_port(port, host)
 
     # Record THIS process as the Tina4 dev server on this port, so a later
     # `tina4 serve` can identify it as reclaimable (the identity signal behind
@@ -4955,6 +4876,11 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
                 "type": "http",
                 "method": method,
                 "path": path,
+                # The path exactly as the request line carried it, still
+                # percent-encoded - what ASGI servers put in raw_path, and what
+                # Request.from_scope decodes once for both the router and
+                # every middleware.
+                "raw_path": path.encode(),
                 "query_string": qs.encode(),
                 "headers": headers,
                 "server": (host, port),

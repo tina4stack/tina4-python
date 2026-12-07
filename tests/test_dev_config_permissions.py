@@ -16,7 +16,7 @@ from tina4_python.core.response import Response
 from tina4_python.dev_admin import _api_connections_save
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX permission contract")
+@pytest.mark.skipif(os.name != "posix", reason="[needs:os=posix] POSIX permission bits (Windows has ACLs, no 0o600)")
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.asyncio
 async def test_saved_database_credentials_are_owner_only(tmp_path, monkeypatch, existing):
@@ -34,8 +34,14 @@ async def test_saved_database_credentials_are_owner_only(tmp_path, monkeypatch, 
         assert "OTHER=keep" in target.read_text()
 
 
-@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="Requires no-follow file opens")
-@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+# The hardlink case runs everywhere: the writers refuse a multiply-linked file
+# by its link count, which Windows reports too (measured). The symlink case needs
+# O_NOFOLLOW to refuse the link at open, which Windows does not have.
+@pytest.mark.parametrize("link_kind", [
+    pytest.param("symlink", marks=pytest.mark.skipif(
+        not hasattr(os, "O_NOFOLLOW"), reason="[needs:os=posix] O_NOFOLLOW refuses a symlinked target at open")),
+    "hardlink",
+])
 @pytest.mark.asyncio
 async def test_config_writers_refuse_linked_targets(tmp_path, monkeypatch, link_kind):
     monkeypatch.chdir(tmp_path)
@@ -57,7 +63,7 @@ async def test_config_writers_refuse_linked_targets(tmp_path, monkeypatch, link_
     assert target.read_text() == "original"
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo") or not hasattr(os, "O_NOFOLLOW"), reason="POSIX FIFO and no-follow contract")
+@pytest.mark.skipif(not hasattr(os, "mkfifo") or not hasattr(os, "O_NOFOLLOW"), reason="[needs:os=posix] POSIX FIFOs and O_NOFOLLOW")
 @pytest.mark.parametrize("writer", ["bootstrap", "connections"])
 def test_linked_fifo_is_refused_before_reading(tmp_path, writer):
     # A path-based pre-read would block on this FIFO before reaching open guards.

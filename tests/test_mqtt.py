@@ -18,26 +18,31 @@ TINA4_REQUIRE_SERVICES gate (conftest) turns that skip into a failure in CI.
 """
 from __future__ import annotations
 
+import os
 import socket
 import time
 import uuid
+
+from urllib.parse import urlsplit
 
 import pytest
 
 from tina4_python.mqtt import Mqtt, MqttMessage, MqttError
 
-BROKER = "mqtt://127.0.0.1:1883"
+# The canonical TINA4_TEST_MQTT_URL (ADR-0038); CI's anonymous Mosquitto is the fallback.
+BROKER = os.environ.get("TINA4_TEST_MQTT_URL") or "mqtt://127.0.0.1:1883"
+_BROKER_ADDRESS = (urlsplit(BROKER).hostname or "127.0.0.1", urlsplit(BROKER).port or 1883)
 
 
-def _broker_up(host: str = "127.0.0.1", port: int = 1883) -> bool:
+def _broker_up() -> bool:
     try:
-        with socket.create_connection((host, port), timeout=1):
+        with socket.create_connection(_BROKER_ADDRESS, timeout=1):
             return True
     except OSError:
         return False
 
 
-requires_broker = pytest.mark.skipif(not _broker_up(), reason="no MQTT broker on 127.0.0.1:1883")
+requires_broker = pytest.mark.skipif(not _broker_up(), reason=f"[needs:mqtt] no MQTT broker at {BROKER}")
 
 
 def _topic(suffix: str) -> str:

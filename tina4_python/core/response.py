@@ -168,7 +168,7 @@ class Response:
         from tina4_python.core.csp import generate_nonce
         self.csp_nonce: str = generate_nonce()
 
-    def __call__(self, data=None, status_code: int = 200, content_type: str = None,
+    def __call__(self, data=None, status_code: int = None, content_type: str = None,
                  headers: dict | None = None) -> "Response":
         """Smart callable — auto-detects content type from data.
 
@@ -179,14 +179,16 @@ class Response:
             return response("plain text", HTTP_OK)                   # Plain text
             return response(data, HTTP_OK, APPLICATION_JSON)         # Explicit
             return response(data, headers={"X-Tenant": "acme"})      # One-shot headers
+
+        With no ``status_code`` the response keeps the status it already has:
+        200 for a fresh response, or whatever ``status()`` set before the call.
         """
-        self.status_code = status_code
+        if status_code is not None:
+            self.status_code = status_code
 
         # Optional one-shot headers — equivalent to chaining .header(k, v)
         # for each entry, but lets call sites stay on a single expression.
-        if headers:
-            for k, v in headers.items():
-                self.header(k, v)
+        self._add_headers(headers)
 
         # Normalise ORM models / collections / query results so handlers can
         # `return response(model)` without serialising by hand.
@@ -230,6 +232,11 @@ class Response:
             self.content = str(data).encode()
 
         return self
+
+    def _add_headers(self, headers: dict | None) -> None:
+        """Add each ``name: value`` pair with ``header()``."""
+        for k, v in (headers or {}).items():
+            self.header(k, v)
 
     def _detected_content_type(self, content_type: str) -> None:
         """Use a detected content type unless the route chose one with header()."""

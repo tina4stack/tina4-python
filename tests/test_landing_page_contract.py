@@ -16,7 +16,7 @@ Cases (shared names, all four):
   1. dev_mode_serves_the_branded_landing_page  - TINA4_DEBUG on, no user /
      route -> 200 + the branded banner.
   2. production_returns_404_and_leaks_nothing  - TINA4_DEBUG off -> 404, and
-     the body carries NO framework version, NO /__dev link, NO gallery (the
+     the body carries NO framework version, NO /__dev link, NO demos section (the
      SECURITY case - LAND-PROD-DECIDED; this is the info-leak guard the prior
      doc's "allow it in production" recommendation would have reopened).
   3. a_user_root_route_always_wins - a registered GET / handler wins in BOTH
@@ -60,7 +60,15 @@ def test_dev_mode_serves_the_branded_landing_page(monkeypatch):
     monkeypatch.setenv("TINA4_DEBUG", "true")
     r = TestClient().get("/")
     assert r.status == 200
-    assert "Tina4Python" in r.text()
+    body = r.text()
+    assert "Tina4Python" in body
+    # Fixture v2 (ADR-0120): a Demos section linking to tina4stack/tina4-demos,
+    # and no gallery - no cards, no Try It deploy control, no gallery call.
+    assert 'id="demos"' in body
+    assert "https://github.com/tina4stack/tina4-demos" in body
+    assert 'id="gallery"' not in body and "gallery-card" not in body
+    assert "try it" not in body.lower()
+    assert "/__dev/api/gallery" not in body
 
 
 # ------------------------------------------- 2. prod 404s and leaks nothing
@@ -73,7 +81,7 @@ def test_production_returns_404_and_leaks_nothing(monkeypatch):
     assert "Tina4Python" not in body
     assert __version__ not in body
     assert "/__dev" not in body
-    assert 'id="gallery"' not in body
+    assert 'id="demos"' not in body
 
 
 # --------------------------------------------- 3. a user / route always wins

@@ -11,9 +11,9 @@ per-response nonce, and de-inline every `style="..."` the framework emits. No 'u
 - [x] Frond global `csp_nonce()` registered in engine `_register_builtins`
 - [x] CSP header: inject `'nonce-X'` into style-src AND script-src (default + user TINA4_CSP) in SecurityHeadersMiddleware
 - [x] Update TINA4_CSP one-time warning text (inline now works via nonce)
-- [x] Nonce every framework inline `<style>`/`<script>`: welcome page, swagger, error_overlay, error twigs, crud.twig, gallery
+- [x] Nonce every framework inline `<style>`/`<script>`: welcome page, swagger, error_overlay, error twigs, crud.twig, gallery (the gallery was removed in 3.13.171)
 - [x] De-inline every `style="..."` the framework emits (classes in the page's nonce'd <style> / bundled CSS)
-- [x] De-inline welcome-page + gallery inline `onclick=` → data-* + addEventListener
+- [x] De-inline welcome-page + gallery (removed in 3.13.171) inline `onclick=` → data-* + addEventListener
 - [x] Scaffold auth forms (login/register) de-inlined + nonce'd `<style>` demonstrating csp_nonce()
 - [x] Document csp_nonce() for app developers (tina4_python/CLAUDE.md)
 - [ ] FOLLOW-UP (flagged, out of this scope): de-inline crud.twig's ~6 row-level onclick handlers (dynamic JSON payloads) — its <script> is nonce'd; onclick needs event delegation + its own tests

@@ -14,7 +14,14 @@ Environment variables:
                                      TINA4_SESSION_MONGO_URL is accepted as a legacy alias.
     TINA4_SESSION_MONGO_DB         — database name (default: tina4)
     TINA4_SESSION_MONGO_COLLECTION — collection name (default: sessions)
+    TINA4_SESSION_MONGO_USERNAME   — login user, for a server that requires one
+    TINA4_SESSION_MONGO_PASSWORD   — login password
     TINA4_SESSION_TTL              — session TTL in seconds (default: 3600)
+
+A server that requires a login needs `pymongo`: credentials (in the URI or the
+USERNAME/PASSWORD pair) are only ever sent through pymongo. Without it the store
+refuses every operation with an error that names the package, rather than
+talking to the server without logging in.
 """
 import datetime
 import os
@@ -24,7 +31,7 @@ import struct
 import threading
 import time
 
-from tina4_python.session import SessionHandler
+from tina4_python.session import SessionHandler, session_ttl
 
 #: One pymongo client per URI for the whole process (#136). Every request builds
 #: a Session and every Session a handler, so a client per handler meant a new
@@ -38,17 +45,27 @@ _shared_clients: dict = {}
 _shared_clients_lock = threading.Lock()
 
 
-def _shared_client(url: str):
-    """Return the process-wide pymongo client for ``url``, building it once."""
-    client = _shared_clients.get(url)
+def _shared_client(url: str, username: str | None = None, password: str | None = None):
+    """Return the process-wide pymongo client for ``url`` (and login), building it once."""
+    key = (url, username)
+    client = _shared_clients.get(key)
     if client is None:
         with _shared_clients_lock:
-            client = _shared_clients.get(url)
+            client = _shared_clients.get(key)
             if client is None:
                 import pymongo
-                client = pymongo.MongoClient(url)
-                _shared_clients[url] = client
+                login = {"username": username, "password": password} if username else {}
+                client = pymongo.MongoClient(url, **login)
+                _shared_clients[key] = client
     return client
+
+
+#: What the store says when it has credentials but no driver to log in with.
+NEEDS_DRIVER_MESSAGE = (
+    "the MongoDB session store has login credentials (in TINA4_SESSION_MONGO_URI or "
+    "TINA4_SESSION_MONGO_USERNAME/TINA4_SESSION_MONGO_PASSWORD) but the pymongo package "
+    "is not installed, and the built-in client cannot log in. Install it: pip install pymongo"
+)
 
 
 class MongoDBSessionHandler(SessionHandler):
@@ -66,12 +83,15 @@ class MongoDBSessionHandler(SessionHandler):
                      or "mongodb://localhost:27017")
         self._database = config.get("database", os.environ.get("TINA4_SESSION_MONGO_DB", "tina4"))
         self._collection_name = config.get("collection", os.environ.get("TINA4_SESSION_MONGO_COLLECTION", "sessions"))
-        self._ttl = int(config.get("ttl", os.environ.get("TINA4_SESSION_TTL", "3600")))
+        self._ttl = int(config["ttl"]) if "ttl" in config else session_ttl()
 
         self._pymongo_client = None
         self._collection_cache = None
         self._use_pymongo = False
         self._mongo_url = mongo_url
+        self._username = config.get("username") or os.environ.get("TINA4_SESSION_MONGO_USERNAME") or None
+        self._password = config.get("password") or os.environ.get("TINA4_SESSION_MONGO_PASSWORD") or None
+        self._url_has_login = False
 
         # Raw socket state
         self._socket: socket.socket | None = None
@@ -106,7 +126,7 @@ class MongoDBSessionHandler(SessionHandler):
         up on every access so a handler never holds on to a client another
         handler has since closed.
         """
-        client = _shared_client(self._mongo_url)
+        client = _shared_client(self._mongo_url, self._username, self._password)
         if self._collection_cache is None or self._pymongo_client is not client:
             self._pymongo_client = client
             self._collection_cache = client[self._database][self._collection_name]
@@ -128,6 +148,7 @@ class MongoDBSessionHandler(SessionHandler):
         parsed = parse_url(url, "Session MongoDB URL")
         self._host = parsed.hostname or self._host
         self._port = parsed.port or self._port
+        self._url_has_login = bool(parsed.username)
         self._mongo_url = normalise_url(url, "Session MongoDB URL")
 
     # ── SessionHandler Interface ─────────────────────────────────
@@ -233,9 +254,10 @@ class MongoDBSessionHandler(SessionHandler):
         """
         if self._use_pymongo:
             if self._pymongo_client:
+                key = (self._mongo_url, self._username)
                 with _shared_clients_lock:
-                    if _shared_clients.get(self._mongo_url) is self._pymongo_client:
-                        del _shared_clients[self._mongo_url]
+                    if _shared_clients.get(key) is self._pymongo_client:
+                        del _shared_clients[key]
                 self._pymongo_client.close()
                 self._pymongo_client = None
                 self._collection_cache = None
@@ -245,6 +267,10 @@ class MongoDBSessionHandler(SessionHandler):
     # ── Raw MongoDB Wire Protocol (OP_MSG) ───────────────────────
 
     def _ensure_connected(self):
+        # The built-in client has no login. With credentials configured it
+        # refuses, loudly, instead of talking to the server without them.
+        if self._url_has_login or self._username or self._password:
+            raise RuntimeError(NEEDS_DRIVER_MESSAGE)
         if self._socket is None:
             self._connect_raw()
 
@@ -278,7 +304,17 @@ class MongoDBSessionHandler(SessionHandler):
         )
 
         self._socket.sendall(header + sections)
-        return self._read_response()
+        reply = self._read_response()
+        # A healthy server can still refuse the command (a login it needs, a
+        # name it will not accept). That answer is ok: 0, and it must fail
+        # loudly: ignoring it lost every session without a word in the log.
+        try:
+            ok = float(reply.get("ok", 0) or 0) == 1.0
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            raise RuntimeError(f"MongoDB command failed: {reply.get('errmsg') or reply}")
+        return reply
 
     def _read_response(self) -> dict:
         header_data = self._recv_exact(16)

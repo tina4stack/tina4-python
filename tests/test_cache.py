@@ -907,7 +907,11 @@ class TestSharedCacheAuthorization:
         assert "alice" not in body_of(anon_out)
 
     def test_response_cache_stores_an_authorized_response_when_cache_control_public(self):
-        """s3.5's escape hatch: public / s-maxage / must-revalidate opt back in."""
+        """s3.5's escape hatch: public / s-maxage / must-revalidate opt back in.
+
+        Since the ADR-0020 rule 1 amendment (2026-12-05) the stored entry is
+        served to the same credential only.
+        """
         cache = ResponseCache(ttl=60)
         cache.clear_cache()
 
@@ -917,7 +921,7 @@ class TestSharedCacheAuthorization:
         cache.before_cache(req, resp)
         cache.after_cache(req, resp)
 
-        later = make_request(url="/api/rates", headers={"Authorization": "Bearer other"})
+        later = make_request(url="/api/rates", headers={"Authorization": "Bearer any-token"})
         out = serve(cache, later, make_response())
         assert body_of(out) == '{"usd": 1.0}'
 

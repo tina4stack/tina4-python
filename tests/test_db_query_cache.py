@@ -16,11 +16,19 @@ Layers — BOTH opt-in:
   • persistent (opt-in TINA4_DB_CACHE=true) — cross-request TTL cache, NOT
     cleared per request.
 """
+import os
 import socket
+
+from urllib.parse import urlsplit
 
 import pytest
 
 from tina4_python.database.connection import Database
+
+
+# The canonical TINA4_TEST_REDIS_URL (ADR-0038); CI's port is the fallback.
+_REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL") or "redis://localhost:6379"
+_REDIS_ADDRESS = (urlsplit(_REDIS_URL).hostname or "localhost", urlsplit(_REDIS_URL).port or 6379)
 
 
 def _reachable(host: str, port: int) -> bool:
@@ -239,11 +247,11 @@ class TestPersistentBackend:
         assert db.cache_stats()["mode"] == "persistent"
         assert db.cache_stats()["hits"] >= 1
 
-    @pytest.mark.skipif(not _reachable("localhost", 6379), reason="redis not running")
+    @pytest.mark.skipif(not _reachable(*_REDIS_ADDRESS), reason=f"[needs:redis] redis not reachable at {_REDIS_URL}")
     def test_redis_backend_shared_across_instances(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TINA4_DB_CACHE", "true")
         monkeypatch.setenv("TINA4_DB_CACHE_BACKEND", "redis")
-        monkeypatch.setenv("TINA4_DB_CACHE_URL", "redis://localhost:6379")
+        monkeypatch.setenv("TINA4_DB_CACHE_URL", _REDIS_URL)
         path = "sqlite:///" + str(tmp_path / "shared.db")
         db1 = Database(path)
         db1.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT)")

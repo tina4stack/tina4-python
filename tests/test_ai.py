@@ -90,8 +90,15 @@ class TestInstallSelected:
         assert (tmp_path / "CLAUDE.md").exists()
         assert (tmp_path / ".cursorules").exists()
 
-    def test_install_context_selection(self, tmp_path):
+    def test_install_context_selection(self, tmp_path, monkeypatch, capsys):
+        # "all" also selects the tina4-ai tools, which runs `pip install --upgrade
+        # tina4-ai` with the first pip on PATH: from a developer's machine the
+        # suite installed a PyPI package into the system Python (measured on
+        # Windows: C:/Program Files/Python314). A PATH with no pip on it keeps the
+        # test inside its sandbox and drives the installer's no-pip branch.
+        monkeypatch.setenv("PATH", str(tmp_path / "no-pip-on-path"))
         install_selected(str(tmp_path), "all")
+        assert "Python/pip not available" in capsys.readouterr().out
         assert (tmp_path / "CLAUDE.md").exists()
         assert (tmp_path / ".cursorules").exists()
         assert (tmp_path / ".windsurfrules").exists()

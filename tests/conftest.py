@@ -6,9 +6,12 @@
 
 # Tina4 v3 test configuration
 
+import atexit as _atexit
 import os
 import re as _re
+import shutil as _shutil
 import sys
+import tempfile as _tempfile
 from pathlib import Path
 
 import pytest
@@ -53,6 +56,28 @@ if _loaded_tina4 is not None and not os.path.realpath(_loaded_tina4.__file__).st
 # any test or child server reads it; a test that needs the browser path removes
 # it from its own child's environment explicitly.
 os.environ.setdefault("TINA4_NO_BROWSER", "true")
+
+# ── No test may write into the real user home ─────────────────────────────
+#
+# The AI installer (tina4_python.ai.install_skills, reached from
+# install_context / install_selected / `tina4python ai`) installs the skills
+# into the project AND into Path.home()/.claude/skills, by design. Run from a
+# developer's machine, the suite therefore overwrote that developer's own
+# ~/.claude/skills. MEASURED on Windows 2026-12-04: a full run rewrote the real
+# C:/Users/<user>/.claude/skills. A per-test HOME override did not help there:
+# on Windows Path.home() reads USERPROFILE and ignores HOME.
+#
+# So the whole session, and every child it spawns, gets a throwaway home before
+# any test runs: HOME (POSIX, and git everywhere) and USERPROFILE (Windows'
+# Path.home()). REAL_USER_HOME keeps the original for the regression test
+# (tests/test_suite_home_isolation.py). APPDATA / LOCALAPPDATA stay: the
+# framework never writes there, and nested `uv` / pip calls resolve their
+# caches from them.
+REAL_USER_HOME = os.path.expanduser("~")
+SESSION_HOME = Path(_tempfile.mkdtemp(prefix="tina4-test-home-"))
+os.environ["HOME"] = str(SESSION_HOME)
+os.environ["USERPROFILE"] = str(SESSION_HOME)
+_atexit.register(_shutil.rmtree, str(SESSION_HOME), ignore_errors=True)
 
 
 # ── The TINA4_REQUIRE_SERVICES gate (ADR-0069 addendum F) ────────────────
@@ -420,6 +445,98 @@ needs_symlinks = pytest.mark.skipif(
 )
 
 
+def service_address(url_variable, default_url):
+    """(host, port) of a test service, from its canonical TINA4_TEST_*_URL name.
+
+    ADR-0038: the coordinate comes from the canonical name; the CI default is
+    the fallback only. The runtime names CI also exports (TINA4_KAFKA_BROKERS,
+    TINA4_SESSION_REDIS_HOST, TINA4_RABBITMQ_HOST, ...) are not set on the lab,
+    so a test that read them dialled CI's ports there.
+    """
+    from urllib.parse import urlsplit
+    url = (os.environ.get(url_variable) or "").strip() or default_url
+    parts = urlsplit(url if "://" in url else "//" + url)
+    return parts.hostname or "127.0.0.1", parts.port
+
+
+def memcached_clock_lead(host, port) -> float:
+    """Seconds memcached's own clock runs ahead of this host (negative: behind).
+
+    An exptime above 30 days is an ABSOLUTE timestamp, stamped with this host's
+    clock and expired by memcached's. memcached keeps its own time (start time +
+    a monotonic tick), so it falls behind the wall clock whenever its VM is
+    paused or the host sleeps: MEASURED on the Windows lab, 10-14s behind, then
+    ~184s behind after a lab pause, while the container's `date` agreed with the
+    host. A remaining-lifetime assertion must compare against memcached's clock
+    (`stats` -> `STAT time`), or it measures the drift instead of the conversion.
+    """
+    import socket
+    import time
+    with socket.create_connection((host, port), timeout=3) as sock:
+        sock.sendall(b"stats\r\n")
+        reply = b""
+        while b"END\r\n" not in reply:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+        host_now = time.time()
+    for line in reply.decode(errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[:2] == ["STAT", "time"]:
+            return int(parts[2]) - host_now
+    raise AssertionError(f"memcached `stats` reported no time: {reply[:200]!r}")
+
+
+def _odbc_driver_missing_reason(environ=None):
+    """Why the live ODBC cases cannot run on this host, or None when they can.
+
+    TINA4_TEST_ODBC_DSN names its driver (``DRIVER={PostgreSQL Unicode(x64)}``).
+    The driver is a HOST install, not a lab service: the Windows maintainer box
+    has only the SQL Server drivers, so every ODBC case failed there with
+    IM002 "Data source name not found". On such a host the cases skip with
+    ``[needs:odbc-driver]``. Never under CI: CI installs the driver, so a missing
+    one there is a broken job and must fail, not skip.
+    """
+    environ = os.environ if environ is None else environ
+    dsn = (environ.get("TINA4_TEST_ODBC_DSN") or "").strip()
+    if not dsn or _truthy(environ.get("CI")) or _truthy(environ.get("GITHUB_ACTIONS")):
+        return None
+    match = _re.search(r"DRIVER\s*=\s*\{([^}]*)\}", dsn, _re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        import pyodbc
+    except ImportError:
+        return None  # the ODBC tests report a missing pyodbc themselves
+    installed = pyodbc.drivers()
+    if match.group(1) in installed:
+        return None
+    return (f"[needs:odbc-driver] TINA4_TEST_ODBC_DSN names the ODBC driver {{{match.group(1)}}}, "
+            f"which is not installed on this host (installed: {', '.join(installed) or 'none'})")
+
+
+_ODBC_LIVE_MODULES = {"test_odbcprovider_contract.py"}
+
+
+def _runs_live_odbc(item) -> bool:
+    """A live ODBC case: the ODBC provider contract, or an engine-matrix case
+    whose parameter id names the odbc engine (``odbc``, ``odbc-builtin``, ...)."""
+    if item.path.name in _ODBC_LIVE_MODULES:
+        return True
+    callspec = getattr(item, "callspec", None)
+    return bool(callspec) and "odbc" in _re.split(r"[-\[\]]", callspec.id)
+
+
+def pytest_collection_modifyitems(config, items):
+    reason = _odbc_driver_missing_reason()
+    if reason:
+        skip = pytest.mark.skip(reason=reason)
+        for item in items:
+            if _runs_live_odbc(item):
+                item.add_marker(skip)
+
+
 def anchor_pytest_project(project) -> None:
     """Give a throwaway project its OWN pytest config before a nested pytest run.
 
@@ -635,3 +752,19 @@ def _tina4_allow_private_requests_for_local_listeners():
         os.environ.pop("TINA4_ALLOW_PRIVATE_REQUESTS", None)
     else:
         os.environ["TINA4_ALLOW_PRIVATE_REQUESTS"] = saved
+
+
+# ── Rate-limit policy isolation ─────────────────────────────────────────────
+#
+# The server reads its rate-limit policy once, at startup (run(), asgi(),
+# TestClient()). A test that sets TINA4_RATE_LIMIT and starts a TestClient must
+# not leave that policy, or the counts it made, behind for the next test.
+@pytest.fixture(autouse=True)
+def _tina4_fresh_rate_limit_policy():
+    yield
+    limiter_module = sys.modules.get("tina4_python.core.rate_limiter")
+    if limiter_module is not None and hasattr(limiter_module, "reset_policy"):
+        limiter_module.reset_policy()
+    server_module = sys.modules.get("tina4_python.core.server")
+    if server_module is not None:
+        server_module._rate_limiter.reset()

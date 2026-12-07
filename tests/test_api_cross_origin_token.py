@@ -96,6 +96,16 @@ class TestApiCrossOriginToken:
                 f"same-origin token missing/wrong: {base.last_auth}"
             )
 
+    def test_a_path_starting_with_http_is_relative_to_the_base_url(self):
+        # Only http:// or https:// makes a URL absolute: "httpbin/echo" is a path
+        # on the base, and an absolute URL is used as it is.
+        with _RecordingServer() as base, _RecordingServer() as other:
+            api = Api(base.base_url)
+            assert api.get("httpbin/echo")["http_code"] == 200
+            assert base.last_path == "/httpbin/echo"
+            assert api.get(f"{other.base_url}/absolute")["http_code"] == 200
+            assert other.last_path == "/absolute"
+
 
 @pytest.mark.parametrize("mode", ["get", "post", "upload", "download", "stream"])
 @pytest.mark.parametrize("off_origin", [False, True])
@@ -167,3 +177,24 @@ def test_baseless_client_sends_configured_header_only_to_the_url_it_names():
         assert named.last_headers.get("x-api-key") == "synthetic-key"
         api.get(named.base_url + _redirect(f"{other.base_url}/landed"))
         assert "x-api-key" not in other.last_headers, "baseless key followed a redirect to another origin"
+
+
+# A client built without a base URL has no origin to bind its Authorization
+# header to, so the header goes to the URL each call names - the same rule its
+# configured headers already follow. A redirect to another origin still drops it.
+
+class TestApiWithoutBaseUrl:
+    def test_a_client_without_a_base_url_sends_its_authorization_header(self):
+        with _RecordingServer() as target:
+            api = Api(auth_header="Bearer s3cret-token")
+            assert api.get(f"{target.base_url}/me")["http_code"] == 200
+            assert target.last_auth == "Bearer s3cret-token"
+
+    def test_a_client_without_a_base_url_drops_it_on_a_cross_origin_redirect(self):
+        with _RecordingServer() as first, _RecordingServer() as second:
+            api = Api(auth_header="Bearer s3cret-token")
+            result = api.get(first.base_url + _redirect(f"{second.base_url}/landing"))
+            assert result["http_code"] == 200
+            assert first.last_auth == "Bearer s3cret-token"
+            assert second.last_path == "/landing"
+            assert second.last_auth is None

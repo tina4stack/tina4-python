@@ -21,7 +21,7 @@ import json
 import os
 import socket
 
-from tina4_python.session import SessionHandler
+from tina4_python.session import SessionHandler, session_ttl
 
 
 class RedisSessionHandler(SessionHandler):
@@ -44,7 +44,7 @@ class RedisSessionHandler(SessionHandler):
         self._port = int(config.get("port", os.environ.get(f"TINA4_SESSION_{env}_PORT", "6379")))
         self._password = config.get("password") or os.environ.get(f"TINA4_SESSION_{env}_PASSWORD") or None
         self._db = int(config.get("db", os.environ.get(f"TINA4_SESSION_{env}_DB", "0")))
-        self._ttl = int(config.get("ttl", os.environ.get("TINA4_SESSION_TTL", "3600")))
+        self._ttl = int(config["ttl"]) if "ttl" in config else session_ttl()
         self._prefix = config.get(
             "prefix", os.environ.get(f"TINA4_SESSION_{env}_PREFIX", "tina4:session:")
         )
@@ -165,11 +165,17 @@ class RedisSessionHandler(SessionHandler):
             self._socket = None
 
     def _send_command(self, *args: str):
-        """Send a RESP command and read the reply."""
-        cmd = f"*{len(args)}\r\n"
+        """Send a RESP command and read the reply.
+
+        A bulk string's length is its length in BYTES. Counting characters
+        broke every command once a password or key prefix held a non-ASCII
+        character: the server read the wrong number of bytes.
+        """
+        cmd = f"*{len(args)}\r\n".encode("ascii")
         for arg in args:
-            cmd += f"${len(arg)}\r\n{arg}\r\n"
-        self._socket.sendall(cmd.encode("utf-8"))
+            data = str(arg).encode("utf-8")
+            cmd += b"$" + str(len(data)).encode("ascii") + b"\r\n" + data + b"\r\n"
+        self._socket.sendall(cmd)
         return self._read_reply()
 
     def _read_reply(self):

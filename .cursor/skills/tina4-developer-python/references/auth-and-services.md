@@ -14,7 +14,9 @@ TINA4_SSO_VERIFY=introspection
 ```
 
 When configured, Tina4 mounts `GET /auth/login`, `GET /auth/callback`, and
-`POST /auth/logout`. A route collision stops startup. Existing secured routes receive the
+`POST /auth/logout`. A route collision stops startup. A provider that cannot be reached at start-up only logs a warning: the
+application serves, ordinary routes never contact the provider, and the SSO routes answer 503
+`SSO_PROVIDER_UNAVAILABLE` until discovery succeeds (retried at most once a minute). Existing secured routes receive the
 normalized identity through `request.user`; provider tokens stay inside reserved Session data.
 
 ```python
@@ -25,8 +27,12 @@ identity = sso.identity(request.session)
 ```
 
 Use a provider recipe only to find its standards-based issuer and client settings. The runtime API
-stays provider-neutral. As of 3.13.105, introspection is the supported verification mode; `jwks` fails
-during configuration until the application supplies a cryptography capability.
+stays provider-neutral. `TINA4_SSO_VERIFY=introspection` (default) asks the provider's introspection endpoint and needs a
+client secret. `TINA4_SSO_VERIFY=jwks` verifies the ID token against the provider's published keys
+(RS256/ES256, strict sub/iss/aud/exp/nonce, `TINA4_SSO_CLOCK_SKEW` default 60, at most 300, keys cached for
+`TINA4_SSO_JWKS_MAX_AGE` seconds, default 3600, at most 86400; a larger or non-digit value fails configuration) and needs no secret;
+use it for providers without introspection, such as Microsoft Entra ID (claim map `{"roles":"roles"}`).
+Python needs the `cryptography` package installed by the app (`uv add cryptography`).
 
 ## JWT Authentication
 
@@ -67,15 +73,18 @@ named exactly `before` is never dispatched (a silent auth bypass):
 
 ```python
 from tina4_python import middleware, get
-from tina4_python.auth import Auth
+from tina4_python.auth import Auth, is_identity_payload
 
 class AuthRequired:
     @staticmethod
     async def before_auth(request, response):
-        token = request.headers.get("Authorization", "").replace("Bearer ", "")
-        if not Auth.valid_token(token):
+        payload = Auth.valid_token(request.bearer_token() or "")
+        # valid_token checks the signature and expiry only, so it also accepts
+        # a Frond form token, which any page with {{ form_token() }} hands to
+        # anonymous visitors. Only an identity token is a login.
+        if not is_identity_payload(payload):
             return request, response.json({"error": "Unauthorized"}, 401)
-        request.user = Auth.get_payload(token)
+        request.user = payload
         return request, response
 
 @middleware(AuthRequired)
@@ -175,7 +184,8 @@ TINA4_SESSION_BACKEND=file    # file, redis, valkey, mongodb, database
 @noauth()
 @post("/login")
 async def login(request, response):
-    # After validating credentials...
+    # After validating credentials, a new session id first:
+    request.session.regenerate()
     request.session.set("user_id", user.id)
     request.session.set("role", "admin")
     return response.redirect("/dashboard")

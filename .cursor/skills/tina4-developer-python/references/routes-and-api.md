@@ -113,15 +113,18 @@ handler, `after_*` run AFTER.
 
 ```python
 from tina4_python import middleware
-from tina4_python.auth import Auth
+from tina4_python.auth import Auth, is_identity_payload
 
 class AuthCheck:
     @staticmethod
     async def before_auth(request, response):        # before_* — runs before the handler
-        token = request.headers.get("Authorization", "").replace("Bearer ", "")
-        if not Auth.valid_token(token):
+        payload = Auth.valid_token(request.bearer_token() or "")
+        # valid_token checks the signature and expiry only, so it also accepts
+        # a Frond form token, which any page with {{ form_token() }} hands to
+        # anonymous visitors. Only an identity token is a login.
+        if not is_identity_payload(payload):
             return request, response.json({"error": "Unauthorized"}, 401)
-        request.user = Auth.get_payload(token)
+        request.user = payload
         return request, response
 
 @middleware(AuthCheck)
@@ -208,9 +211,28 @@ credentials and warns). The other keys are `TINA4_CORS_METHODS`, `TINA4_CORS_HEA
 
 ## Rate Limiting
 
-Built-in. No configuration needed for sensible defaults. Override in `.env` if needed. The
-`RateLimiter` class lives in `tina4_python/core/rate_limiter.py`; a `RateLimiterMiddleware` is
-available for route-level limiting.
+Built-in, and off until you set `TINA4_RATE_LIMIT`. Setting it alone switches the limiter on for
+every request: `TINA4_RATE_LIMIT=100` allows 100 requests per window per client address, and
+`TINA4_RATE_WINDOW` sets the window in seconds (default 60). The policy is read once, at startup.
+
+- `TINA4_RATE_LIMIT=false` (or `0`, `no`, `off`) switches limiting off, including any
+  `RateLimiterMiddleware` you attached, and says so once in the log.
+- Any other value that is not a positive whole number stops startup with a message naming the
+  setting (`RateLimitConfigError`).
+- Every request counts before route matching and before the auth gate, so a 404 and a failed
+  sign-in count too. To slow down sign-in guessing, rely on this global limiter (`TINA4_RATE_LIMIT`):
+  a `RateLimiterMiddleware` attached to one route runs after the auth gate and never sees a
+  refused token.
+- Health and readiness probes
+  (`TINA4_HEALTH_PATH` or `/__health`, `/health`, `/__ready`, `/ready`) are never counted.
+- The client address is `request.ip`, which honours `X-Forwarded-For` only from proxies listed in
+  `TINA4_TRUSTED_PROXIES`. Behind a proxy or load balancer, list it there, or every client shares
+  one limit.
+- Addresses whose window has passed are swept once a window.
+- The `RateLimiter` class lives in `tina4_python/core/rate_limiter.py`; a `RateLimiterMiddleware`
+  attached to a route gives that route its own count.
+- Known limitation until Feature 35 (ADR-0049): counts are kept per process, so each
+  `uvicorn --workers` process counts on its own.
 
 **Hooks:**
 - `before_rate_limit(request, response)` — called before the rate-limit check; returns modified

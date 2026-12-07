@@ -267,14 +267,21 @@ class Request:
         """
         req = cls()
         req.method = scope.get("method", "GET")
-        req.path = scope.get("path", "/")
         req.raw_path = scope_raw_path(scope)
-        req.query_string = scope.get("query_string", b"").decode()
+        # The path middleware and handlers read is the path the router
+        # matches, decoded once from the path as sent (see routing_path).
+        # ASGI's own ``path`` is decoded differently by each server (fully by
+        # uvicorn, not at all by the built-in server), so it is not used.
+        req.path = routing_path(req.raw_path)
+        # A byte that is not valid UTF-8 is read as U+FFFD rather than ending
+        # the request with an exception: a query string, a header and a form
+        # body all come from the client as raw bytes.
+        req.query_string = scope.get("query_string", b"").decode("utf-8", errors="replace")
         req.raw_body = body
 
         # Parse headers (ASGI sends as list of [name, value] byte pairs)
         for name, value in scope.get("headers", []):
-            req.headers[name.decode().lower()] = value.decode()
+            req.headers[name.decode("utf-8", errors="replace").lower()] = value.decode("utf-8", errors="replace")
 
         req.content_type = req.headers.get("content-type", "")
         # Raw socket peer address — NEVER honours X-Forwarded-For, so it can
@@ -306,7 +313,8 @@ class Request:
             else None
         )
         host = forwarded_host or req.headers.get("host") or "localhost"
-        url = f"{scheme}://{host}{req.path}"
+        # Built from the path as sent: a URL keeps its percent-encoding.
+        url = f"{scheme}://{host}{req.raw_path or '/'}"
         if req.query_string:
             url = f"{url}?{req.query_string}"
         req.url = url
@@ -397,11 +405,13 @@ class Request:
         return self.headers.get(name.lower(), None)
 
     def bearer_token(self) -> str | None:
-        """Extract the Bearer token from the Authorization header."""
-        auth = self.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            return auth[7:]
-        return None
+        """Extract the Bearer token from the Authorization header.
+
+        Same reading as the route gate: the scheme is matched without regard
+        to case, and blanks around the token are ignored.
+        """
+        from tina4_python.auth import bearer_token_from_header
+        return bearer_token_from_header(self.headers.get("authorization", ""))
 
     def parse_body(self) -> dict | str | None:
         """Parse the raw body based on content type. Returns the parsed result."""
@@ -411,6 +421,33 @@ class Request:
 # Parsed TINA4_TRUSTED_PROXIES, cached on the raw env string so a change is
 # picked up but the parse does not run per request. (raw_value, networks)
 _trusted_proxy_cache: tuple = (None, ())
+
+
+# The two escapes that stay encoded while a path is matched: an encoded "/"
+# must stay inside its segment (``/f/a%2Fb`` is ONE segment, so it can never
+# reach ``/f/{x}/{y}``), and an encoded "%" must not turn into the start of a
+# new escape (``%252F`` is the text ``%2F``, never a slash).
+_KEPT_ESCAPES = re.compile(r"(%2[fF]|%25)")
+
+
+def routing_path(path: str) -> str:
+    """The form of a request path that routes are matched against.
+
+    ``path`` is the path as it arrived (ASGI ``raw_path``). Every escape is
+    decoded once except ``%2F`` and ``%25``, so a route still matches an
+    encoded literal segment (``/caf%C3%A9`` reaches ``/café``) while an
+    encoded slash can never cross a segment boundary. Each captured param is
+    then decoded exactly once by the router.
+
+    ``Request.path`` holds this same value, so a middleware that decides by
+    path reads exactly the path the router matches: ``/%61dmin`` is
+    ``/admin`` to both. Decoding is done once, from the path as sent; the
+    result is never decoded again.
+    """
+    if "%" not in path:
+        return path
+    pieces = _KEPT_ESCAPES.split(path)
+    return "".join(piece if i % 2 else unquote(piece) for i, piece in enumerate(pieces))
 
 
 def scope_raw_path(scope: dict) -> str:
@@ -530,6 +567,26 @@ def _extract_ip(scope: dict, headers: dict, peer: str = "") -> str:
     return real_ip or peer
 
 
+def _has_unpaired_surrogate(value) -> bool:
+    """True when a string (or object key) in a parsed JSON value cannot be
+    encoded as UTF-8, which only an escaped half of a surrogate pair produces.
+    Iterative, so a deeply nested body cannot exhaust the stack."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 def _parse_body(body: bytes, content_type: str) -> dict | str | None:
     """Parse request body based on content type."""
     if not body:
@@ -537,12 +594,20 @@ def _parse_body(body: bytes, content_type: str) -> dict | str | None:
 
     if "application/json" in content_type:
         try:
-            return json.loads(body)
+            parsed = json.loads(body)
         except (json.JSONDecodeError, ValueError):
             return body.decode(errors="replace")
+        # An escaped half of a surrogate pair (a high one with no low one after
+        # it, or a low one alone) holds no valid text, so the body is read as
+        # malformed JSON - the raw string - instead of handing the route a value
+        # that cannot be encoded. Only an escape can produce one, hence the
+        # cheap check first.
+        if b"\\u" in body and _has_unpaired_surrogate(parsed):
+            return body.decode(errors="replace")
+        return parsed
 
     if "application/x-www-form-urlencoded" in content_type:
-        return _nest_form_fields(parse_qsl(body.decode(), keep_blank_values=True))
+        return _nest_form_fields(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
 
     if "multipart/form-data" in content_type:
         return _parse_multipart(body, content_type)

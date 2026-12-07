@@ -16,7 +16,7 @@ The full discipline lives in `.claude/skills/tina4-maintainer/SKILL.md`; this bl
 
 # Tina4 Python
 
-Version 3.13.169 - Lightweight Python web framework. See https://tina4.com for full documentation.
+Version 3.13.170 - Lightweight Python web framework. See https://tina4.com for full documentation.
 
 ## Build & Test
 
@@ -405,14 +405,18 @@ before middleware and the auth gate; a body over it gets 413 and is never buffer
 ```python
 from tina4_python.auth import Auth, get_token, valid_token, get_payload
 
-# expires_in is in MINUTES (default 60). Reads TINA4_SECRET from env.
+# expires_in is in MINUTES. Omitted: TINA4_TOKEN_EXPIRES_IN, then TINA4_TOKEN_LIMIT,
+# then 60 (the same rule for every helper and for Frond form tokens). Every token
+# carries exp: a lifetime of 0 means that default, and a negative one falls back to it (one warning).
 token = get_token({"user_id": 1}, expires_in=60)       # 60 minutes
-payload = valid_token(token)                            # dict | None
+payload = valid_token(token)                            # dict | None (only a JSON object payload; a form token too - gate on is_identity_payload)
 payload = get_payload(token)                            # decode without verifying
 Auth.hash_password("secret") -> str                     # PBKDF2-SHA256, 260000 iterations, $ delimiter
-Auth.check_password("secret", hashed) -> bool           # timing-safe comparison
+Auth.check_password("secret", hashed) -> bool           # timing-safe; a stored count must be plain digits 1..Auth.MAX_PASSWORD_ITERATIONS (5000000), else False
+Auth.needs_rehash(hashed, iterations=260000) -> bool  # True when not pbkdf2_sha256$iter$salt$hash or fewer iterations: after check_password passes, store Auth.hash_password(password)
+                                                        # hash_password raises ValueError for iterations outside 1..5000000
 Auth.validate_api_key(provided, expected=None) -> bool  # reads TINA4_API_KEY from env
-Auth.authenticate_request(headers) -> dict | None       # Bearer JWT, falls back to API key
+Auth.authenticate_request(headers) -> dict | None       # Bearer JWT (scheme in any case), falls back to API key; refuses form tokens
 ```
 
 ### Session — Multi-backend session management
@@ -428,7 +432,7 @@ session.has(key) -> bool                    # Check existence
 session.all() -> dict                       # All data (excludes internals)
 session.clear()                             # Wipe data
 session.destroy()                           # Destroy session entirely
-session.regenerate() -> str                 # New ID, returns it
+session.regenerate() -> str                 # New ID, returns it - call it at sign-in
 session.flash(key, value=None)              # Dual-mode: set with value, get+remove without
 session.get_flash(key, default=None)        # Explicit getter alias for flash()
 session.save()                              # Persist to backend (lazy — called if dirty)
@@ -440,7 +444,17 @@ Backends: file (default), redis, valkey, mongodb, memcached, database. Set via `
 
 **An unrecognised backend name RAISES at startup**, naming the bad value and the valid ones. It used to fall through to the file backend silently, so a typo in `TINA4_SESSION_BACKEND` produced a running app writing sessions to local disk while the operator believed they were in Redis. The name is normalised (trimmed + lowercased), so ` Redis ` resolves; unset or blank still means file. Aliases: `filesystem`, `mongo`, `memcache`, `db`.
 
-**Backend-failure policy (all 4 frameworks): log-loud + degrade.** If a backend (Redis/Valkey/Mongo/DB) becomes unreachable mid-request, the session layer logs an error and degrades rather than crashing the whole app or losing data silently: a read failure yields an empty session (the request still serves), and `save()` returns `False` (best-effort, dirty flag retained for retry) — both are logged via `Log.error`. A genuinely empty session (no data yet) is NOT an error and is never logged. Set `TINA4_SESSION_STRICT=true` to re-raise instead (the same escape hatch as the `strict` flag on events/seeding) when a failed persist should surface loudly. Call `session.regenerate()` right after a successful login or privilege change to defeat session fixation.
+**Backend-failure policy (all 4 frameworks): log-loud + degrade.** If a backend (Redis/Valkey/Mongo/DB) becomes unreachable mid-request, the session layer logs an error and degrades rather than crashing the whole app or losing data silently: a read failure yields an empty session (the request still serves), and `save()` returns `False` (best-effort, dirty flag retained for retry) — both are logged via `Log.error`. A genuinely empty session (no data yet) is NOT an error and is never logged. Set `TINA4_SESSION_STRICT=true` to re-raise instead (the same escape hatch as the `strict` flag on events/seeding) when a failed persist should surface loudly.
+
+**Sign-in calls `session.regenerate()`** right after the credentials check and before the identity is stored (and on any privilege change), so the id the browser had before signing in stops working. Every sign-in example must show it.
+
+**`TINA4_SESSION_NAME` must be an HTTP token** (ADR-0068). Any other value (`=`, `;`, a space, a line break) is logged once as `Cookie name must be a valid HTTP token [...]` and `tina4_session` is used instead. Blank means the default.
+
+**MongoDB logins go through pymongo.** Credentials in `TINA4_SESSION_MONGO_URI` or `TINA4_SESSION_MONGO_USERNAME` / `TINA4_SESSION_MONGO_PASSWORD` are only ever sent by pymongo; without it every operation fails with an error naming the package. The built-in client fails loudly on any reply that is not `ok: 1`.
+
+**A public form page creates sessions.** Rendering `{{ form_token() }}` for a visitor without a cookie stores a session so the form's post can be checked against it: one record per such visitor, kept for `TINA4_SESSION_TTL`. The rate limiter caps how fast one client can create them.
+
+**Session cookie (all 4 frameworks).** Every response for a stored session sends the cookie again, so its lifetime slides with the stored deadline (`TINA4_SESSION_TTL` seconds of inactivity; `0` = never expires, sent with no Max-Age so the browser keeps it until it closes; a value that is not a whole number of 0 or more uses 3600 and logs a warning). `destroy()` sends an expired cookie. When the store fails to answer the read, the cookie's id is kept (ADR-0021: an outage never rotates ids) but the session is marked unconfirmed: nothing is written under that id and no cookie of any kind is sent for that request, so the browser keeps its cookie and resumes once the store answers. `Secure` follows the real connection, or `X-Forwarded-Proto` only from a proxy listed in `TINA4_TRUSTED_PROXIES`; behind a TLS proxy that is not listed, set `TINA4_SESSION_SECURE=true`. Two saves of one session at the same instant in one process both keep their changes; across processes the record is always whole, but the later save can drop the earlier one's change (last writer wins).
 
 ### DocStore — pymongo-style document store (zero-config SQLite fallback)
 
@@ -471,6 +485,9 @@ Selection and configuration:
 
 ```python
 request.query -> dict      # Query string params only (separate from route params)
+request.path -> str        # The path the router matches: every %XX decoded once except %2F and %25
+                           # ("/%61dmin" -> "/admin"), so a middleware guarding by path reads what the router matches
+request.raw_path -> str    # The path exactly as sent, still percent-encoded
 request.cookies -> dict    # Parsed from Cookie header
 request.content_type -> str
 response.stream(generator, content_type="text/event-stream")  # SSE/streaming response
@@ -784,6 +801,12 @@ Supports: Claude Code, Cursor, GitHub Copilot, Windsurf, Aider, Cline, OpenAI Co
 
 LRU cache middleware for GET responses with configurable TTL.
 
+The cache never keeps an entry longer than the response's own freshness lifetime (RFC 9111 s4.2.1:
+`s-maxage`, then `max-age`, then `Expires`), and does not store a response that is stale on arrival
+(`max-age=0`, `s-maxage=0`, `Expires: 0` or any invalid `Expires`), whatever `public` or `must-revalidate` says.
+A response to a request carrying `Authorization` is still stored only with `public`, `s-maxage` or
+`must-revalidate` (ADR-0020).
+
 ```python
 from tina4_python.cache import ResponseCache, cache_stats, clear_cache
 
@@ -974,13 +997,13 @@ uv run tina4python test   # Discovers @tests in src/**/*.py
 - WebSocket backplane (Redis/NATS pub/sub) for horizontal scaling — wired into the live broadcast path with origin-guard + local-first delivery (see the WebSocket bullet); WS origin allow-list + idle reaper
 - SameSite=Lax default on session cookies (`TINA4_SESSION_SAMESITE`)
 - `tina4 deploy docker` generates Dockerfile and .dockerignore
-- Gallery: 7 interactive examples with Try It deploy at `/__dev/`
+- Demos: none ship with the framework. They live in tina4stack/tina4-demos (`python/` folder), and the welcome page links to them (see `demos/README.md`)
 - Race-safe `get_next_id()` with atomic sequence table (`tina4_sequences`) for SQLite/MySQL/MSSQL; PostgreSQL auto-creates sequences
 - Frond template engine optimizations: pre-compiled regexes, lazy loop context (copy-on-write), filter chain caching, path split caching, inline common filters (11-15% speedup)
 - SSE/Streaming via `response.stream()` — Server-Sent Events support for real-time data push. Pass an async generator; framework handles chunked transfer encoding, `text/event-stream` content type, and connection keep-alive
 - MCP server (`tina4_python.mcp`): built-in dev tools auto-start when MCP is a capability of the deployment. Developer API: `McpServer`, `@mcp_tool`, `@mcp_resource`. JSON-RPC 2.0 over SSE. **Security is a two-layer gate (v3.13.40):** `is_enabled()` is a pure capability gate (explicit `TINA4_MCP` wins, else `TINA4_DEBUG`; host-independent), and `is_request_allowed(remote_ip, has_valid_token)` authorises each request on the RAW socket peer (`request.remote_ip`, never X-Forwarded-For): loopback always; a remote caller needs `TINA4_MCP_REMOTE=true` AND a token matching `TINA4_MCP_TOKEN` (sent as Authorization Bearer / X-MCP-Token). When `TINA4_MCP_TOKEN` is unset the MCP transport alone keeps its documented `TINA4_API_KEY` fallback (ADR-0082 s4); the other `/__dev` routes never accept the API key (ADR-0078). With no token configured at all, remote is always denied. Every `/__dev` request (reads too), the MCP endpoints and the `/__dev_reload` socket also require a loopback Host (`localhost`, `127.0.0.1`, `[::1]` or `TINA4_HOST`) and refuse `Sec-Fetch-Site: same-site`/`cross-site` (ADR-0078). `/health` omits `version` outside debug. All MCP surfaces (REST shim, JSON-RPC, SSE) 404 a disallowed caller. `database_query` is SELECT/WITH-only and rejects stacked statements; the file tools are sandboxed to the project root. `is_localhost()` is informational only, not the gate. **`TINA4_DEV_ALLOWED_PEERS`** (opt-in, default none) is a comma-separated IP/CIDR allow-list of RAW socket peers (v4/v6, never a forwarded header) admitted to `/__dev` - the documented way to reach the dashboard from a Docker dev box whose requests arrive from the container-network gateway, e.g. `172.16.0.0/12` (#279). `/__dev/toolbar.css` and `/__dev/toolbar.js` are static and always load; a viewer the gate would refuse gets no toolbar injected
 - Tests: 6,088 passing, 0 failures, **0 skipped** — measured 2026-09-17 on the lab (Ubuntu 24.04.4 LTS x86_64, Python 3.13.13, live services, `TINA4_REQUIRE_SERVICES=1`, 604s, run as root). **Firebird is NOT excluded.** The lab provisions a live Firebird 5 (`firebirdsql/firebird:5` on :3050, `TINA4_TEST_FIREBIRD_URL`) and those tests run. What IS deliberate is Firebird's absence from the `TINA4_REQUIRE_SERVICES` keyword gate in `tests/conftest.py`: GitHub CI does not provision Firebird, so a Firebird skip has to stay green *there*. Those are two different things and this line used to conflate them into "excluded by design", which read as "the Firebird tests do not run" — they do. **Nothing skips any more.** Reaching 0 skips now also needs the graph engines (Neo4j, Memgraph, ArangoDB, Ultipa, wired via `TINA4_TEST_NEO4J_URL`/`_MEMGRAPH_URL`/`_ARANGO_URL`/`_ULTIPA_URL` + the `graph` extra) and the lab Keycloak OIDC realm (`TINA4_REQUIRE_OIDC=1`), both added after the August baseline; without them `test_graph.py` (Feature 139) and the real OIDC contract test skip. The last skip was `tests/test_session_backend_failure.py` `[needs:no-dac-override]`: the suite runs as root, root holds `CAP_DAC_OVERRIDE`, so a write went straight through a 0400 file and no real `EACCES` was reachable — and as root the second `save()` returned `True`, so that skip was hiding a FAILING assertion, not merely an unrunnable one. The test now stops being root for the length of the failing write (`os.seteuid` to `nobody`; the saved uid stays 0, so a `finally` always restores it) and the kernel raises the genuine errno-13 the test asserts. Two parts of that are load-bearing: the log directory is handed to the same uid, because dropping the uid otherwise denies `Log.error` as well and the EACCES under test goes unrecorded (`_LogWriter.write` swallows `OSError` unless `TINA4_LOG_STRICT`); and the fixture root is its own 0755 `mkdtemp` rather than `tmp_path`, whose 0700 root-owned parents make every denial a directory traversal, which would pass for the wrong reason. Re-measure with `.venv/bin/python -m pytest tests/ -q` and quote the summary line, never the exit code
-- Version: 3.13.169
+- Version: 3.13.170
 
 ## Links
 

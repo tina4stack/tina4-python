@@ -430,11 +430,27 @@ POST/PUT/PATCH/DELETE routes require `Authorization: Bearer <token>` by default.
 ### Sessions
 
 ```python
-request.session.set("user_id", 42)
+@noauth()
+@post("/login")
+async def login(request, response):
+    # ...check the credentials first, then:
+    request.session.regenerate()          # a new session id at sign-in
+    request.session.set("user_id", 42)
+    return response.redirect("/dashboard")
+
 user_id = request.session.get("user_id")
 ```
 
+Call `request.session.regenerate()` at sign-in, before storing who the user is: the id the browser had before
+signing in then no longer opens the signed-in session.
+
 Backends: file (default), Redis, Valkey, MongoDB, database. Set via `TINA4_SESSION_BACKEND` in `.env`.
+A MongoDB server that requires a login needs `pymongo` (credentials go in `TINA4_SESSION_MONGO_URI` or
+`TINA4_SESSION_MONGO_USERNAME` / `TINA4_SESSION_MONGO_PASSWORD`).
+
+A public page that renders `{{ form_token() }}` starts a session for every visitor without a cookie, so the
+form's own post can be checked against it. Each one is stored for `TINA4_SESSION_TTL`; the rate limiter caps how
+fast one client can create them.
 
 ### Queues
 
@@ -686,9 +702,13 @@ from tina4_python.frond import Frond
 Frond.clear_cache()
 ```
 
-### Gallery
+### Demos
 
-7 interactive examples with **Try It** deploy. Visit the dev admin at `/__dev/` to explore.
+Working example apps (REST API, ORM, Auth, Queue, Templates, Database, error overlay) live in
+[tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos), in the
+[`python/`](https://github.com/tina4stack/tina4-demos/tree/main/python) folder. Each one is a
+standalone app you run with `tina4 serve`. [`demos/README.md`](demos/README.md) shows how to
+download one.
 
 ## Environment
 
