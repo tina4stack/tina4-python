@@ -457,8 +457,11 @@ class Router:
             "required_perms": list(getattr(handler, "_required_perms", []) or []),
             "cached": options.get("cached", False),
             # Per-route request-body cap in bytes; None means TINA4_MAX_UPLOAD_SIZE.
-            "max_body_size": _optional_body_limit(
-                options.get("max_body_size", getattr(handler, "_max_body_size", None))),
+            # An explicit max_body_size= option is validated as given (None
+            # included, ADR-0121 s6); without one the handler's decorator value.
+            "max_body_size": (_valid_body_limit(options["max_body_size"])
+                              if "max_body_size" in options
+                              else getattr(handler, "_max_body_size", None)),
             "cache_max_age": options.get("cache_max_age", 60),
             "swagger_meta": swagger_meta or options.get("swagger_meta", {}),
             "template": template or options.get("template"),
@@ -834,6 +837,13 @@ def _register_route(method: str, path: str, fn, **options):
     ref = Router.add(method, path, fn, **options)
     # Propagate handler attributes to the wrapper so stacked decorators still work
     fn._route_ref = ref
+    # Every route this handler is registered on, not just the last: stacked
+    # route decorators (@post('/a') over @put('/b')) register one handler
+    # twice, and a decorator applied after them must reach both (ADR-0121 s7).
+    refs = getattr(fn, "_route_refs", None)
+    if refs is None:
+        refs = fn._route_refs = []
+    refs.append(ref)
 
     # If we folded in middleware via the kwarg, also push it into the route
     # dict so the dispatcher picks it up (mirrors what @middleware does).
@@ -1145,9 +1155,12 @@ def max_body_size(limit: int):
     limit = _valid_body_limit(limit)
 
     def decorator(fn):
+        # Below the route decorators: registration reads this attribute.
         fn._max_body_size = limit
-        if hasattr(fn, "_route_ref"):
-            fn._route_ref._route["max_body_size"] = limit
+        # Above them: every route already registered for this handler, so
+        # stacked route decorators all get the limit (ADR-0121 s7).
+        for ref in getattr(fn, "_route_refs", ()):
+            ref._route["max_body_size"] = limit
         return fn
     return decorator
 
@@ -1156,10 +1169,6 @@ def _valid_body_limit(limit) -> int:
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError(f"max_body_size must be a whole number of bytes >= 0, got {limit!r}")
     return limit
-
-
-def _optional_body_limit(limit) -> int | None:
-    return None if limit is None else _valid_body_limit(limit)
 
 
 def cached(max_age: int = 60):
