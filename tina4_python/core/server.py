@@ -3354,12 +3354,60 @@ def _transport_rejection(status: int, message: str,
     return headers, body
 
 
-def _body_too_large_message(size: int, limit: int) -> str:
-    return f"Request body ({size} bytes) exceeds TINA4_MAX_UPLOAD_SIZE ({limit} bytes)"
+def _body_too_large_message(size: int, limit: int, source: str = "TINA4_MAX_UPLOAD_SIZE") -> str:
+    return f"Request body ({size} bytes) exceeds {source} ({limit} bytes)"
+
+
+def _body_limit_for(method: str, path: str) -> tuple[int, str]:
+    """The body cap for a request, and the name to report it under.
+
+    The route's own ``max_body_size`` when it sets one, else the global
+    TINA4_MAX_UPLOAD_SIZE. ``path`` is the raw (still-encoded) path, the same
+    one the dispatcher routes on, so both agree on which route this is.
+    """
+    route_limit = Router.body_limit(method, path)
+    if route_limit is None:
+        return max_upload_size(), "TINA4_MAX_UPLOAD_SIZE"
+    return route_limit, "the route's max_body_size"
+
+
+class _BodyLimit:
+    """The body cap for one ASGI request, looked up only if a body arrives.
+
+    The route lookup is a second walk of the route table, so a request that
+    carries no body (most GETs) skips it and keeps the global cap, which it can
+    never reach. ``resolve()`` runs the lookup once, before the first body byte
+    is counted; ``current()`` is whatever applies now.
+    """
+
+    __slots__ = ("_resolved", "method", "path")
+
+    def __init__(self, method: str, path: str):
+        self.method = method
+        self.path = path
+        self._resolved = None
+
+    def resolve(self) -> tuple[int, str]:
+        if self._resolved is None:
+            self._resolved = _body_limit_for(self.method, self.path)
+        return self._resolved
+
+    def current(self) -> tuple[int, str]:
+        return self._resolved or (max_upload_size(), "TINA4_MAX_UPLOAD_SIZE")
+
+
+def _carries_body(content_lengths: list[str], transfer_encodings: list[str]) -> bool:
+    """Whether an HTTP/1.1 request head announces a body.
+
+    Without Transfer-Encoding or a non-zero Content-Length there is none
+    (RFC 9112 s6.3), so the built-in server need not look the route up.
+    """
+    return bool(transfer_encodings) or any(value.strip() != "0" for value in content_lengths)
 
 
 
-async def _send_payload_too_large(send, received: int, limit: int) -> None:
+async def _send_payload_too_large(send, received: int, limit: int,
+                                  source: str = "TINA4_MAX_UPLOAD_SIZE") -> None:
     """Answer 413 for a body over TINA4_MAX_UPLOAD_SIZE on the ASGI path.
 
     Written straight to the ASGI `send` rather than routed through the normal
@@ -3367,7 +3415,8 @@ async def _send_payload_too_large(send, received: int, limit: int) -> None:
     route, no middleware and no session to run it through. Same bytes as the
     built-in server's refusal.
     """
-    headers, body = _transport_rejection(413, _body_too_large_message(received, limit), close=False)
+    headers, body = _transport_rejection(
+        413, _body_too_large_message(received, limit, source), close=False)
     await send({"type": "http.response.start", "status": 413, "headers": headers})
     await send({"type": "http.response.body", "body": body, "more_body": False})
 
@@ -3398,7 +3447,8 @@ class _ConnectionDone(Exception):
 
 
 def _declared_body_length(content_lengths: list[str], transfer_encodings: list[str],
-                          body_limit: int) -> int | None:
+                          body_limit: int,
+                          limit_source: str = "TINA4_MAX_UPLOAD_SIZE") -> int | None:
     """The declared body length, or None for a chunked body.
 
     Refuses framing the server cannot read unambiguously, and a declared length
@@ -3419,7 +3469,7 @@ def _declared_body_length(content_lengths: list[str], transfer_encodings: list[s
         raise _RequestRejected(400, "Invalid Content-Length")
     declared = int(content_lengths[0])
     if declared > body_limit:
-        raise _RequestRejected(413, _body_too_large_message(declared, body_limit))
+        raise _RequestRejected(413, _body_too_large_message(declared, body_limit, limit_source))
     return declared
 
 
@@ -3435,6 +3485,7 @@ class _BoundedRequestReader:
         self.reader = reader
         self.header_limit = header_limit
         self.body_limit = body_limit
+        self.body_limit_source = "TINA4_MAX_UPLOAD_SIZE"
         self.idle_timeout = idle_timeout
         self.buffer = bytearray()
         self.received_any = False
@@ -3505,7 +3556,8 @@ class _BoundedRequestReader:
                 break
             received += size
             if received > self.body_limit:
-                raise _RequestRejected(413, _body_too_large_message(received, self.body_limit))
+                raise _RequestRejected(413, _body_too_large_message(
+                    received, self.body_limit, self.body_limit_source))
             chunks.append(await self._take(size))
             if await self._take(2) != b"\r\n":
                 raise _RequestRejected(*bad_framing)
@@ -3625,17 +3677,19 @@ async def app(scope: dict, receive, send):
     if scope["type"] != "http":
         return
 
-    body = await _read_bounded_body(scope, receive, send)
+    body_limit = _BodyLimit(scope.get("method", "GET"), scope_raw_path(scope))
+    body = await _read_bounded_body(scope, receive, send, body_limit)
     if body is None:
         return  # over the limit — a 413 was already sent
 
     # Build request and dispatch. from_scope ALSO refuses on a declared
     # content-length over the limit, which the reader never sees when the
     # client lies about the length or sends nothing.
+    upload_limit, limit_source = body_limit.current()
     try:
-        request = Request.from_scope(scope, body)
+        request = Request.from_scope(scope, body, upload_limit, limit_source)
     except PayloadTooLarge:
-        await _send_payload_too_large(send, len(body), max_upload_size())
+        await _send_payload_too_large(send, len(body), upload_limit, limit_source)
         return
     response = await handle(request)
 
@@ -3694,7 +3748,7 @@ async def _handle_lifespan(receive, send):
             return
 
 
-async def _read_bounded_body(scope, receive, send):
+async def _read_bounded_body(scope, receive, send, body_limit: _BodyLimit):
     """Read the request body, bounded by the upload limit. Returns the body
     bytes, or None when a 413 was already sent (the caller then returns).
 
@@ -3703,8 +3757,12 @@ async def _read_bounded_body(scope, receive, send):
     reverse proxy), then caps the ACTUAL bytes per chunk. A list + one join is
     linear; `body += chunk` on immutable bytes is O(N^2) — a 40MB upload once
     took the server from 51MB RSS to 1213MB. Read per request, not at import:
-    .env is loaded after this module (#143)."""
-    upload_limit = max_upload_size()
+    .env is loaded after this module (#143).
+
+    ``body_limit`` carries the request's method and path. The route's own cap
+    (ADR-0121) is looked up when a body is announced or its first byte
+    arrives, before any of it is counted; a request with no body never pays
+    for the lookup."""
     declared = 0
     for _name, _value in scope.get("headers", []):
         if _name.lower() == b"content-length":
@@ -3713,9 +3771,11 @@ async def _read_bounded_body(scope, receive, send):
             except (TypeError, ValueError):
                 declared = 0
             break
-    if declared > upload_limit:
-        await _send_payload_too_large(send, declared, upload_limit)
-        return None
+    if declared > 0:
+        upload_limit, limit_source = body_limit.resolve()
+        if declared > upload_limit:
+            await _send_payload_too_large(send, declared, upload_limit, limit_source)
+            return None
 
     chunks = []
     received = 0
@@ -3724,6 +3784,9 @@ async def _read_bounded_body(scope, receive, send):
         msg = await receive()
         chunk = msg.get("body", b"")
         if chunk and not too_large:
+            # Already resolved when a length was declared; without one
+            # (chunked, or HTTP/2) the first byte is where the cap matters.
+            upload_limit, limit_source = body_limit.resolve()
             received += len(chunk)
             if received > upload_limit:
                 # Stop accumulating but keep draining: an ASGI server expects
@@ -3739,7 +3802,7 @@ async def _read_bounded_body(scope, receive, send):
     if too_large:
         # 413, not 500: an oversized upload once answered "Internal Server
         # Error", telling the caller to retry the request that will fail again.
-        await _send_payload_too_large(send, received, upload_limit)
+        await _send_payload_too_large(send, received, upload_limit, limit_source)
         return None
     return b"".join(chunks)
 
@@ -4784,8 +4847,6 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
 
         async def _serve_one_request(reader, writer, request_reader) -> bool:
             """Serve one request. True when the connection stays open for the next."""
-            upload_limit = max_upload_size()
-            request_reader.body_limit = upload_limit
             try:
                 raw = await request_reader.read_head()
                 # A bare CR, LF or NUL means the head does not split the way
@@ -4836,9 +4897,17 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
 
                 # The cap is enforced BEFORE and WHILE the body is read, never
                 # after: a declared length over it is refused unread, and every
-                # read is bounded.
+                # read is bounded. The head is in, so the route - and its own
+                # max_body_size - is known before a body byte is read. A head
+                # that announces no body skips the route lookup.
+                if _carries_body(content_lengths, transfer_encodings):
+                    upload_limit, limit_source = _body_limit_for(method, path)
+                else:
+                    upload_limit, limit_source = max_upload_size(), "TINA4_MAX_UPLOAD_SIZE"
+                request_reader.body_limit = upload_limit
+                request_reader.body_limit_source = limit_source
                 declared = _declared_body_length(
-                    content_lengths, transfer_encodings, upload_limit)
+                    content_lengths, transfer_encodings, upload_limit, limit_source)
                 body = await request_reader.read_body(declared)
             except _RequestRejected as rejected:
                 await _answer_and_linger(reader, writer, rejected.status, rejected.message)

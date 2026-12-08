@@ -89,6 +89,13 @@ class RouteRef:
         self._route["cached"] = True
         return self
 
+    def max_body_size(self, limit: int):
+        """Cap this route's request body at ``limit`` bytes, in place of
+        TINA4_MAX_UPLOAD_SIZE. Lower it on a JSON endpoint, raise it on an
+        upload route. Enforced while the body is read, before middleware."""
+        self._route["max_body_size"] = _valid_body_limit(limit)
+        return self
+
     def middleware(self, *middleware_classes):
         """Append middleware class(es) to this route.
 
@@ -449,6 +456,12 @@ class Router:
             "required_roles": list(getattr(handler, "_required_roles", []) or []),
             "required_perms": list(getattr(handler, "_required_perms", []) or []),
             "cached": options.get("cached", False),
+            # Per-route request-body cap in bytes; None means TINA4_MAX_UPLOAD_SIZE.
+            # An explicit max_body_size= option is validated as given (None
+            # included, ADR-0121 s6); without one the handler's decorator value.
+            "max_body_size": (_valid_body_limit(options["max_body_size"])
+                              if "max_body_size" in options
+                              else getattr(handler, "_max_body_size", None)),
             "cache_max_age": options.get("cache_max_age", 60),
             "swagger_meta": swagger_meta or options.get("swagger_meta", {}),
             "template": template or options.get("template"),
@@ -497,6 +510,17 @@ class Router:
                     return route, _route_params(route, m)
 
         return None, {}
+
+    @staticmethod
+    def body_limit(method: str, path: str) -> int | None:
+        """The ``max_body_size`` of the route that ``method`` + ``path`` would
+        reach, or None when that route sets none (or nothing matches).
+
+        The server asks this after reading the request head and before reading
+        a byte of the body, so the cap is applied while the body arrives.
+        """
+        route, _params = Router.match(method, path)
+        return route.get("max_body_size") if route else None
 
     @staticmethod
     def methods_allowed_for_path(path: str) -> list[str]:
@@ -813,6 +837,13 @@ def _register_route(method: str, path: str, fn, **options):
     ref = Router.add(method, path, fn, **options)
     # Propagate handler attributes to the wrapper so stacked decorators still work
     fn._route_ref = ref
+    # Every route this handler is registered on, not just the last: stacked
+    # route decorators (@post('/a') over @put('/b')) register one handler
+    # twice, and a decorator applied after them must reach both (ADR-0121 s7).
+    refs = getattr(fn, "_route_refs", None)
+    if refs is None:
+        refs = fn._route_refs = []
+    refs.append(ref)
 
     # If we folded in middleware via the kwarg, also push it into the route
     # dict so the dispatcher picks it up (mirrors what @middleware does).
@@ -1106,6 +1137,39 @@ def middleware(*middleware_classes):
 
 
 # ── Caching Decorator ──────────────────────────────────────────
+
+def max_body_size(limit: int):
+    """Cap this route's request body at ``limit`` bytes, in place of the global
+    TINA4_MAX_UPLOAD_SIZE.
+
+    Set a small TINA4_MAX_UPLOAD_SIZE for the whole app and raise it only where
+    large bodies belong::
+
+        @max_body_size(150 * 1024 * 1024)
+        @post("/api/files")
+        async def upload(request, response): ...
+
+    The limit is enforced while the body is read, before routing middleware or
+    the auth gate run: a body over it is answered 413 and never held in memory.
+    """
+    limit = _valid_body_limit(limit)
+
+    def decorator(fn):
+        # Below the route decorators: registration reads this attribute.
+        fn._max_body_size = limit
+        # Above them: every route already registered for this handler, so
+        # stacked route decorators all get the limit (ADR-0121 s7).
+        for ref in getattr(fn, "_route_refs", ()):
+            ref._route["max_body_size"] = limit
+        return fn
+    return decorator
+
+
+def _valid_body_limit(limit) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"max_body_size must be a whole number of bytes >= 0, got {limit!r}")
+    return limit
+
 
 def cached(max_age: int = 60):
     """Cache the response of this route."""

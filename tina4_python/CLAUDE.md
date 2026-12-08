@@ -473,6 +473,28 @@ async def protected_get(request, response):
 
 **Decorator order** (outermost → innermost): `@noauth`/`@secured` → `@description`/`@tags`/`@example` → `@get`/`@post`/`@put`/`@delete`
 
+### Request body limit per route
+
+`TINA4_MAX_UPLOAD_SIZE` (default 10MB) caps every request body. A route can set its own cap in
+bytes, lower or higher, with `@max_body_size(n)` (above or below the route decorator),
+`.max_body_size(n)` on the route chain, or the `max_body_size=` route option. Keep the global value
+small and raise it only on upload routes:
+
+```python
+from tina4_python.core.router import post, noauth, max_body_size
+
+@max_body_size(150 * 1024 * 1024)
+@noauth()
+@post("/api/files")
+async def upload(request, response):
+    return response({"bytes": len(request.raw_body)})
+```
+
+A body over the route's cap gets a 413 before it is read. The limit is decided from the request
+head, before the auth gate runs, so a secured route that raises its cap will take that many bytes
+from a client with no token before it answers 401. Keep a raised cap on public upload routes, or
+leave secured routes on the global cap.
+
 ## Request Object
 
 ```python

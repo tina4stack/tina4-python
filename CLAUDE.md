@@ -169,7 +169,7 @@ never fatal. `TINA4_STRICT_DISCOVER=true|false` overrides the default either way
 ### Router — Route registration (decorators)
 
 ```python
-from tina4_python.core.router import get, post, put, patch, delete, any_method, noauth, secured, cached, middleware, template
+from tina4_python.core.router import get, post, put, patch, delete, any_method, noauth, secured, cached, max_body_size, middleware, template
 
 @get(path: str | list)           # Public by default
 @post(path: str | list)          # Auth required by default
@@ -181,6 +181,7 @@ from tina4_python.core.router import get, post, put, patch, delete, any_method, 
 @noauth()                        # Make write route public
 @secured()                       # Protect a GET route
 @cached(max_age: int = 60)
+@max_body_size(limit: int)       # Per-route body cap in bytes (replaces TINA4_MAX_UPLOAD_SIZE; applies before the auth gate)
 @middleware(middleware_class, specific_methods: list | None = None)
 @template(twig_file: str)        # Auto-render dict return through Frond template
 ```
@@ -386,7 +387,30 @@ async def upload(request, response):
     return response.json({"ok": True})
 ```
 
-Max upload size: `TINA4_MAX_UPLOAD_SIZE` env var (default 10MB).
+Max upload size: `TINA4_MAX_UPLOAD_SIZE` env var (default 10MB). It is the body cap for every
+route; a route can set its own with `@max_body_size(bytes)` (above or below the route decorator),
+`.max_body_size(bytes)` on a `RouteRef`, or the `max_body_size=` route option, lower or higher
+(ADR-0121). Keep the global value small and raise it only on upload routes:
+
+```python
+@max_body_size(150 * 1024 * 1024)
+@post("/api/files")
+async def upload(request, response): ...
+```
+
+The route is matched from the request head, so the cap is enforced while the body is read,
+before middleware and the auth gate; a body over it gets 413 and is never buffered. The 413 names
+the cap that refused it: `... exceeds the route's max_body_size (<limit> bytes)` on a route with
+its own limit, `... exceeds TINA4_MAX_UPLOAD_SIZE (<limit> bytes)` everywhere else, including a
+path that matches no route. The value must be a whole number of 0 or more (0 means the route
+takes no body); anything else raises `ValueError` when the route is registered. Stacked route
+decorators on one handler (`@post('/a')` over `@put('/b')`) all get the limit, whichever side of
+them `@max_body_size` sits.
+
+**The limit applies before the auth gate (ADR-0121 s8).** It is decided from the head, before the
+dispatcher runs, so a secured route that raises its cap will take that many bytes from a client
+with no token before it answers 401. A route that needs the stricter order keeps the raised cap
+off: raise it on a public upload route, or keep a secured route on the global cap.
 
 ### Auth — JWT tokens and password hashing
 
@@ -943,7 +967,7 @@ uv run tina4python test   # Discovers @tests in src/**/*.py
 - ORM: subclass `ORM`; columns are field objects from `tina4_python.orm` (`StringField`, `IntegerField`, `FloatField`, `BooleanField`, `DateTimeField`, `ForeignKeyField(to=...)`) — NOT `FieldTypes`
 - Templates use Jinja2/Twig syntax
 - Zero external dependencies — stdlib only for all core features
-- Routes via `tina4_python.core.router` (get, post, put, delete, noauth, secured, cached, template)
+- Routes via `tina4_python.core.router` (get, post, put, delete, noauth, secured, cached, max_body_size, template)
 - Server via `tina4_python.core.server` (run, resolve_config)
 - Database via `tina4_python.database` (URL-based: sqlite:///, postgresql://, mysql://, etc.)
 - ORM via `tina4_python.orm` (ORM, Field, bind_database)
