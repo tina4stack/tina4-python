@@ -1696,6 +1696,10 @@ async def _handle_dev_admin(request: Request, response: Response) -> Response:
                 # Expose .header() so handlers can set custom headers
                 # (e.g. Cache-Control on the feedback widget bundle).
                 _resp.header = response.header
+                # Expose .binary() so a proxy handler can forward an upstream
+                # body as-is - bytes, status and content type untouched - via
+                # the validated builder (the AI proxy).
+                _resp.binary = response.binary
                 import inspect
                 _tsig = inspect.signature(handler_info[1])
                 _tpcount = len(_tsig.parameters)

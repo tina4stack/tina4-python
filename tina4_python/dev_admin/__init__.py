@@ -1550,20 +1550,22 @@ async def _api_ai_proxy(request, response):
         return urllib.request.Request(ai_url, data=raw_bytes,
                                       headers={"Content-Type": "application/json"})
 
-    # Single-shot: buffer and return one JSON.
+    # Single-shot: forward the gateway's reply untouched. A proxy never parses
+    # and re-serialises what the backend sent: the bytes, status and content
+    # type go out as received, so a value strict JSON would refuse (an integer
+    # beyond 2**53-1, say) reaches the SPA intact instead of becoming a 500.
     if not wants_stream:
         try:
             with urllib.request.urlopen(_make_request(), timeout=120) as r:
                 body = r.read()
+                status = r.status
+                content_type = r.headers.get("Content-Type") or "application/json"
         except urllib.error.HTTPError as e:
             err_body = e.read().decode() if e.fp else str(e)
             return response({"error": f"AI backend {e.code}: {err_body[:200]}"}, 502)
         except Exception as e:
             return response({"error": f"AI backend unreachable: {e}"}, 502)
-        try:
-            return response(json.loads(body))
-        except Exception:
-            return response(body.decode("utf-8", errors="replace"))
+        return response.binary(body, status, content_type)
 
     # Streaming: relay the gateway's NDJSON line by line. urllib is blocking, so
     # read it on a worker thread and hand each line to the async generator through
