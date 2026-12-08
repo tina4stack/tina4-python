@@ -3198,14 +3198,17 @@ def _mcp_session_header(request) -> str:
 
 def _mcp_apply(response, outcome):
     """Apply a dispatch_http/dispatch_sse_message result dict (status,
-    headers, body) onto the dev-admin response."""
-    import json as _json
+    headers, body) onto the dev-admin response.
+
+    The body is the JSON-RPC text the MCP server already encoded; it is sent
+    as those bytes, never parsed and re-serialised (a client-chosen id beyond
+    2**53-1 is legal JSON-RPC, and strict JSON would refuse it)."""
     for name, value in outcome["headers"].items():
         response.header(name, value)
     body = outcome["body"]
     if not body:
         return response("", outcome["status"])
-    return response(_json.loads(body), outcome["status"])
+    return response.binary(body.encode("utf-8"), outcome["status"], "application/json")
 
 
 async def _api_mcp_endpoint(request, response):
