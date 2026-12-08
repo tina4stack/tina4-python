@@ -129,7 +129,7 @@ class TestFirebirdLivePrimaryKeyPosition:
         from tina4_python.database import Database
 
         d = Database(os.environ["TINA4_TEST_FIREBIRD_URL"], "SYSDBA", "masterkey")
-        for table in ("pk_order_probe", "pk_single_probe"):
+        for table in ("pk_order_probe", "pk_single_probe", "pk_table_order_probe"):
             try:
                 d.execute(f"DROP TABLE {table}")
             except Exception:  # noqa: BLE001 - first run has nothing to drop
@@ -143,8 +143,11 @@ class TestFirebirdLivePrimaryKeyPosition:
             ")"
         )
         d.execute("CREATE TABLE pk_single_probe (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))")
+        d.execute(
+            "CREATE TABLE pk_table_order_probe (x INTEGER NOT NULL, y INTEGER NOT NULL, PRIMARY KEY (x, y))"
+        )
         yield d
-        for table in ("pk_order_probe", "pk_single_probe"):
+        for table in ("pk_order_probe", "pk_single_probe", "pk_table_order_probe"):
             try:
                 d.execute(f"DROP TABLE {table}")
             except Exception:  # noqa: BLE001
@@ -160,6 +163,9 @@ class TestFirebirdLivePrimaryKeyPosition:
 
     def test_primary_key_returns_the_declared_order(self, db):
         assert [c.lower() for c in db.primary_key("pk_order_probe")] == ["b", "a"]
+
+    def test_a_table_order_composite_key_keeps_that_order(self, db):
+        assert [c.lower() for c in db.primary_key("pk_table_order_probe")] == ["x", "y"]
 
     def test_a_single_column_key_is_position_one(self, db):
         cols = {c["name"].lower(): c for c in db.get_columns("pk_single_probe")}
