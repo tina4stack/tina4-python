@@ -20,6 +20,7 @@ import pytest
 
 from tina4_python.database import Database
 from tina4_python.orm import ORM, BlobField, IntegerField, bind_database
+from tina4_python.orm import model as orm_model
 
 SMALL = b"\x00\x01\xffab\x00cd\x00"
 
@@ -47,7 +48,9 @@ def db():
     database.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)")
     database.execute("CREATE TABLE blob_nul_item (id INTEGER PRIMARY KEY, data BLOB)")
     database.commit()
+    bound = orm_model._database  # the ORM test rebinds; put the suite's binding back
     yield database
+    orm_model._database = bound
     database.close()
     shutil.rmtree(tmp, ignore_errors=True)
 
