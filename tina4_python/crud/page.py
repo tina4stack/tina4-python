@@ -23,7 +23,7 @@ Usage::
 
     @get("/admin/users")
     async def users_admin(request, response):
-        return response(Crud.to_crud(request, model=User, title="Users"))
+        return response.html(Crud.to_crud(request, model=User, title="Users"))
 
 A custom ``sql`` only shapes the LISTING grid (a filter/join/projection); the
 model still drives the columns, the primary key, and every write path, so a

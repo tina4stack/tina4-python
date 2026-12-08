@@ -298,10 +298,19 @@ class DatabaseResult:
         """Return list of row dicts (alias for records)."""
         return self.records
 
+    def to_response_data(self) -> list:
+        """What ``response(result)`` serialises: the record list (ADR-0050)."""
+        return self.records
+
     def to_json(self) -> str:
-        """Return JSON string of records."""
-        import json
-        return json.dumps(self.records)
+        """Return the records as JSON - the same bytes ``response(result)`` sends.
+
+        Compact and strict (ADR-0050): datetimes are ISO 8601, bytes base64,
+        Decimals exact strings; a value JSON cannot hold raises
+        ResponseSerializationError instead of failing half-way.
+        """
+        from tina4_python.core.response_data import dumps
+        return dumps(self.records)
 
     def to_csv(self) -> str:
         """Return CSV string with header row."""

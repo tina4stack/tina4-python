@@ -548,13 +548,13 @@ Twig-compatible, 35+ filters, macros, inheritance, fragment caching, sandboxing:
 ### CRUD Scaffolding
 
 ```python
+from tina4_python.crud import Crud
+from src.orm.User import User
+
+@secured()
 @get("/admin/users")
 async def admin_users(request, response):
-    return response(CRUD.to_crud(request, {
-        "sql": "SELECT id, name, email FROM users",
-        "title": "User Management",
-        "primary_key": "id",
-    }))
+    return response.html(Crud.to_crud(request, model=User, title="User Management"))
 ```
 
 ### WSDL / SOAP

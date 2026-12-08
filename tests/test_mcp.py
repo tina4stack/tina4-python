@@ -467,26 +467,30 @@ class TestMcpEndpointMounted:
             "method": method, "headers": headers or {}, "remote_ip": "127.0.0.1",
         })()
 
-    async def test_initialize_issues_session_header(self, monkeypatch):
+    # The two POST round trips go through the REAL front controller, so they
+    # see the real response builder and the bytes on the wire.
+    def test_initialize_issues_session_header(self, monkeypatch):
         monkeypatch.setenv("TINA4_DEBUG", "true")
-        from tina4_python.dev_admin import _api_mcp_endpoint
-        resp = self._resp()
-        req = self._req({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        await _api_mcp_endpoint(req, resp)
-        data, code, _ = resp.last
+        from test_dev_admin_conformance import _dispatch
+        code, body, headers = _dispatch(
+            "POST", "/__dev/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         assert code == 200
+        data = json.loads(body)
         assert data["result"]["serverInfo"]["name"]
         assert data["result"]["protocolVersion"]
-        assert resp.headers.get("Mcp-Session-Id")
+        named = {name.lower(): value for name, value in headers}
+        assert named.get(b"mcp-session-id")
+        assert named.get(b"content-type") == b"application/json"
 
-    async def test_tools_list_round_trip(self, monkeypatch):
+    def test_tools_list_round_trip(self, monkeypatch):
         monkeypatch.setenv("TINA4_DEBUG", "true")
-        from tina4_python.dev_admin import _api_mcp_endpoint
-        resp = self._resp()
-        req = self._req({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        await _api_mcp_endpoint(req, resp)
-        data, code, _ = resp.last
-        assert len(data["result"]["tools"]) > 5
+        from test_dev_admin_conformance import _dispatch
+        code, body, _ = _dispatch(
+            "POST", "/__dev/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert code == 200
+        assert len(json.loads(body)["result"]["tools"]) > 5
 
     async def test_get_on_endpoint_is_405(self, monkeypatch):
         monkeypatch.setenv("TINA4_DEBUG", "true")

@@ -9,10 +9,20 @@ import os
 import pytest
 import mimetypes
 from pathlib import Path
-from unittest.mock import patch
 from conftest import needs_symlinks
 from tina4_python.core.server import _try_static
 from tina4_python.core.response import Response
+
+
+def _served_bytes(resp):
+    """The bytes the finaliser sends: the buffered body, or - since file()
+    streams (ADR-0050) - the opened file read through, then closed."""
+    if resp._file is None:
+        return resp.content
+    try:
+        return resp._file.read()
+    finally:
+        resp._drop_file()
 
 
 # Framework public directory
@@ -110,7 +120,7 @@ class TestStaticFileSerialization:
         css.write_text("body { color: red; }")
         resp = Response()
         resp.file(str(css))
-        assert resp.content_type == "text/css"
+        assert resp.content_type == "text/css; charset=utf-8"  # the shared MIME table (ADR-0050)
 
     def test_response_file_sets_content_type_js(self, tmp_path):
         js = tmp_path / "test.js"
@@ -131,7 +141,7 @@ class TestStaticFileSerialization:
         txt.write_text("<h1>hello</h1>")
         resp = Response()
         resp.file(str(txt))
-        assert resp.content == b"<h1>hello</h1>"
+        assert _served_bytes(resp) == b"<h1>hello</h1>"
 
     def test_response_file_unknown_type_uses_octet_stream(self, tmp_path):
         unknown = tmp_path / "data.xyz123"
@@ -156,7 +166,7 @@ class TestStaticFile404:
     def test_nonexistent_file_content_type(self):
         resp = Response()
         resp.file("/no/such/file.png")
-        assert resp.content_type == "text/plain"
+        assert resp.content_type == "text/plain; charset=utf-8"
 
 
 class TestDirectoryTraversalPrevention:
@@ -295,7 +305,7 @@ class TestStaticContractFeature41:
         resp = _try_static("/css/app.css")
         assert resp is not None
         assert resp.status_code == 200
-        assert resp.content == b"body{color:green}"
+        assert _served_bytes(resp) == b"body{color:green}"
         assert "css" in resp.content_type
 
     def test_a_dot_dot_traversal_path_is_refused(self, tmp_path, monkeypatch):
@@ -347,4 +357,4 @@ class TestStaticContractFeature41:
         resp = _try_static("/brand.css")
         assert resp is not None
         assert resp.status_code == 200
-        assert resp.content == b".brand{color:teal}"
+        assert _served_bytes(resp) == b".brand{color:teal}"

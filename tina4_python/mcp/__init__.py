@@ -666,12 +666,15 @@ class McpServer:
             return headers.get("mcp-session-id", "") or ""
 
         def _apply(response, outcome):
+            # The JSON-RPC text is already encoded: send its bytes, never parse
+            # and re-serialise (a client-chosen id beyond 2**53-1 is legal
+            # JSON-RPC that strict JSON would refuse).
             for name, value in outcome["headers"].items():
                 response.header(name, value)
             body = outcome["body"]
             if not body:
                 return response("", outcome["status"])
-            return response(json.loads(body), outcome["status"])
+            return response.binary(body.encode("utf-8"), outcome["status"], "application/json")
 
         @router_module.post(self.path)
         @router_module.noauth()

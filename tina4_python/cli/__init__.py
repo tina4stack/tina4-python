@@ -2238,7 +2238,7 @@ def _gen_crud_admin_route(model: str, table: str, is_public: bool):
         + f"AutoCrud.register({model}, public={is_public})\n\n\n"
         + f"{decorator}\n"
         + f"def {table}_admin(request, response):\n"
-        + f'    return response(Crud.to_crud(request, model={model}, title="{model} Admin"))\n'
+        + f'    return response.html(Crud.to_crud(request, model={model}, title="{model} Admin"))\n'
     )
     _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")

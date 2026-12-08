@@ -59,19 +59,19 @@ def _send(headers=(), query=b"", body=b""):
 def test_undecodable_header_bytes_do_not_end_the_request():
     sent = _send(headers=[(b"x-thing", b"ok\xff")])
     assert sent["status"] == 200
-    assert b'"header":"ok\\ufffd"' in sent["body"]
+    assert '"header":"ok\ufffd"'.encode() in sent["body"]  # direct Unicode (ADR-0050)
 
 
 def test_undecodable_query_bytes_do_not_end_the_request():
     sent = _send(query=b"a=x\xff")
     assert sent["status"] == 200
-    assert b'"query":"x\\ufffd"' in sent["body"]
+    assert '"query":"x\ufffd"'.encode() in sent["body"]
 
 
 def test_undecodable_form_body_bytes_do_not_end_the_request():
     sent = _send(headers=[(b"content-type", b"application/x-www-form-urlencoded")], body=b"a=x\xff")
     assert sent["status"] == 200
-    assert b'"body":"x\\ufffd"' in sent["body"]
+    assert '"body":"x\ufffd"'.encode() in sent["body"]
 
 
 def test_valid_utf8_still_reads_as_written():

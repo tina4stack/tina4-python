@@ -1432,7 +1432,9 @@ class ResponseCache:
             with self._lock:
                 self._hits += 1
             remaining = max(0, int(round(entry.expires_at - time.time())))
-            hit_response = response(entry.body, entry.status_code)
+            # Replayed with the type it was stored with: a cached page stays
+            # HTML and cached JSON stays JSON (a str alone is text/plain).
+            hit_response = response(entry.body, entry.status_code, entry.content_type or None)
             self._set_cache_headers(hit_response, "HIT", remaining)
             # Returning the Response OBJECT is what short-circuits — see
             # Middleware.apply_hook_result: "a Response object -> SHORT-CIRCUIT,
@@ -1700,7 +1702,7 @@ class ResponseCache:
     def _extract_content_type(response) -> str:
         """Best-effort extraction of the content type."""
         if hasattr(response, "content_type"):
-            return str(response.content_type)
+            return str(response.content_type or "")
         if hasattr(response, "headers") and isinstance(response.headers, dict):
             for key, val in response.headers.items():
                 if key.lower() == "content-type":

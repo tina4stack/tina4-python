@@ -901,7 +901,7 @@ class OrderService(WSDL):
 @post("/api/soap/orders")
 async def soap_orders(request, response):
     service = OrderService(request, service_url="/api/soap/orders")
-    return response(service.handle())
+    return response.xml(service.handle())
 ```
 
 - **GET `/api/soap/orders?wsdl`** → Returns WSDL definition

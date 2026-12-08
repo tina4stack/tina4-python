@@ -17,7 +17,7 @@ Auto-generates WSDL definitions and handles SOAP XML requests.
 
     # In a route handler:
     service = Calculator(request)
-    return response(service.handle())
+    return response.xml(service.handle())
 
 Supported:
     - WSDL 1.1 generation from Python type annotations

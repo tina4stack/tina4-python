@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from tina4_python import __version__
+from tina4_python.core.response_data import to_display_data
 # THE redaction primitive. A connection URL in a response body is a credential
 # leak exactly like one in a log line: /__dev/api/status and the system-info
 # endpoint both used to hand back TINA4_DATABASE_URL verbatim, password and all.
@@ -1102,7 +1103,7 @@ async def _api_query(request, response):
 
                 result = gql.execute(query, variables=body.get("variables", {}))
                 MessageLog.log("query", f"GraphQL: {query[:80]}", level="info")
-                return response(result)
+                return response(to_display_data(result))
             except Exception as e:
                 return response({"error": str(e)}, 400)
 
@@ -1122,7 +1123,9 @@ async def _api_query(request, response):
                 limit = int(body.get("limit", 100))
                 offset = int(body.get("offset", 0))
                 result = db.fetch(statements[0], limit=limit, offset=offset)
-                data = result.records
+                # Raw driver values (a MySQL TIME is a timedelta) are SHOWN here,
+                # so anything JSON cannot hold is displayed as text (ADR-0050).
+                data = to_display_data(result.records)
                 MessageLog.log("query", f"SQL: {statements[0][:80]}", {"rows": result.count}, level="info")
                 db.close()
                 return response({"rows": data, "count": result.count, "limit": limit, "offset": offset})
@@ -1189,7 +1192,7 @@ async def _api_table_info(request, response):
         return response({
             "table": table,
             "columns": columns,
-            "rows": sample.records,
+            "rows": to_display_data(sample.records),
             "count": sample.count,
         })
     except Exception as e:
@@ -1547,20 +1550,22 @@ async def _api_ai_proxy(request, response):
         return urllib.request.Request(ai_url, data=raw_bytes,
                                       headers={"Content-Type": "application/json"})
 
-    # Single-shot: buffer and return one JSON.
+    # Single-shot: forward the gateway's reply untouched. A proxy never parses
+    # and re-serialises what the backend sent: the bytes, status and content
+    # type go out as received, so a value strict JSON would refuse (an integer
+    # beyond 2**53-1, say) reaches the SPA intact instead of becoming a 500.
     if not wants_stream:
         try:
             with urllib.request.urlopen(_make_request(), timeout=120) as r:
                 body = r.read()
+                status = r.status
+                content_type = r.headers.get("Content-Type") or "application/json"
         except urllib.error.HTTPError as e:
             err_body = e.read().decode() if e.fp else str(e)
             return response({"error": f"AI backend {e.code}: {err_body[:200]}"}, 502)
         except Exception as e:
             return response({"error": f"AI backend unreachable: {e}"}, 502)
-        try:
-            return response(json.loads(body))
-        except Exception:
-            return response(body.decode("utf-8", errors="replace"))
+        return response.binary(body, status, content_type)
 
     # Streaming: relay the gateway's NDJSON line by line. urllib is blocking, so
     # read it on a worker thread and hand each line to the async generator through
@@ -1762,26 +1767,27 @@ async def _api_feedback_turn(request, response):
         )
         return urllib.request.urlopen(req, timeout=60)
 
+    # Forward the agent's reply untouched - bytes, status and content type, an
+    # error reply included. A proxy never parses and re-serialises: strict JSON
+    # would refuse a value the agent may legally send (an integer beyond
+    # 2**53-1) and rewrite everything else.
     try:
         upstream = await asyncio.to_thread(_do_request)
         raw = await asyncio.to_thread(upstream.read)
+        status = upstream.status
+        content_type = upstream.headers.get("Content-Type") or "application/json"
         upstream.close()
     except urllib.error.HTTPError as e:
-        err = e.read().decode() if e.fp else str(e)
-        try:
-            return response(json.loads(err), e.code)
-        except Exception:
-            return response({"error": err[:300]}, e.code)
+        if not e.fp:
+            return response({"error": str(e)[:300]}, e.code)
+        return response.binary(e.read(), e.code, e.headers.get("Content-Type") or "application/json")
     except Exception as e:
         return response({
             "error": "agent unreachable",
             "detail": str(e),
         }, 502)
 
-    try:
-        return response(json.loads(raw))
-    except Exception:
-        return response(raw.decode("utf-8", errors="replace"))
+    return response.binary(raw, status, content_type)
 
 
 async def _api_toolbar_css(request, response):
@@ -3155,7 +3161,7 @@ async def _api_mcp_call(request, response):
         else:
             result = handler(**args)
 
-        return response({"ok": True, "name": name, "result": result})
+        return response({"ok": True, "name": name, "result": to_display_data(result)})
     except TypeError as exc:
         # Bad args shape — surface the Python error cleanly rather
         # than returning a 500. Callers see "argument X missing" etc.
@@ -3192,14 +3198,17 @@ def _mcp_session_header(request) -> str:
 
 def _mcp_apply(response, outcome):
     """Apply a dispatch_http/dispatch_sse_message result dict (status,
-    headers, body) onto the dev-admin response."""
-    import json as _json
+    headers, body) onto the dev-admin response.
+
+    The body is the JSON-RPC text the MCP server already encoded; it is sent
+    as those bytes, never parsed and re-serialised (a client-chosen id beyond
+    2**53-1 is legal JSON-RPC, and strict JSON would refuse it)."""
     for name, value in outcome["headers"].items():
         response.header(name, value)
     body = outcome["body"]
     if not body:
         return response("", outcome["status"])
-    return response(_json.loads(body), outcome["status"])
+    return response.binary(body.encode("utf-8"), outcome["status"], "application/json")
 
 
 async def _api_mcp_endpoint(request, response):

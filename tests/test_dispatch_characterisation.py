@@ -91,6 +91,9 @@ def header(response, name):
 
 
 def body_of(response):
+    if response._file is not None:
+        # file() streams (ADR-0050); buffer it the way the finaliser can.
+        response._buffer_small_file(1 << 30)
     content = response.content
     return content.decode() if isinstance(content, bytes) else str(content)
 

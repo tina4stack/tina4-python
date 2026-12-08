@@ -510,19 +510,29 @@ request.session     # Session object — use .get(key) and .set(key, value)
 ## Response Object
 
 ```python
-return response({"data": []})              # JSON (auto-detected from dict/list)
+return response({"data": []})              # JSON - the TYPE decides, never the contents
 return response(User.find(1))              # ORM model -> JSON object
 return response(User.all())                # list of models -> JSON array
 return response(db.fetch("SELECT * FROM users"))  # DatabaseResult -> JSON array
-return response("<h1>Hello</h1>")          # HTML
-return response("Not found", 404)          # With status code
-return response.redirect("/login")         # Redirect
-return response.render("page.twig", data)  # Render Twig template
-return response.file("doc.pdf")            # Serve a file
+return response("Not found", 404)          # str -> text/plain, always (even "<h1>...")
+return response(b"\x00\xff")               # bytes -> application/octet-stream
+return None                                # 204 only if the handler touched nothing
+return response.html("<h1>Hello</h1>")     # HTML is explicit
+return response.render("page.twig", data)  # Render Twig template (HTML)
+return response.xml(service.handle())      # XML
+return response.redirect("/login")         # 302 (also 301/303/307/308)
+return response.file("doc.pdf", download=True)  # Stream a file (attachment)
 return response.stream(generator)          # SSE/streaming response (text/event-stream)
 ```
 
-`response()` auto-serializes a domain object — an ORM model, a list of models, or a `DatabaseResult` — to JSON with no manual `to_dict()` / `to_json()`. A single model becomes a JSON object; a list of models or a `DatabaseResult` becomes a JSON array. Dicts, lists and strings behave exactly as before (purely additive).
+One buffered builder per request (ADR-0050). Every helper - `json`, `html`, `text`, `xml`, `binary`, `render`, `redirect`, `file`, `status`, `header`, `cookie` - sets state on the same `response` and returns it; nothing reaches the socket until the handler returns, so `after_*` middleware can still change anything.
+
+- **A string is always `text/plain`.** There is no markup sniffing: `response("<h1>Hi</h1>")` sends the markup as text. Use `response.html(...)` or `response.render(...)`.
+- **JSON is strict.** `response(data)`, `response.json(data)`, `Model.to_json()` and `DatabaseResult.to_json()` share one rule: a datetime is ISO 8601 (`2026-12-08T10:00:00Z`, a fraction only when non-zero), bytes are base64, a UUID is its lower-case string, a Decimal is its exact string, an object with `to_dict()` is converted. A set, NaN/Infinity, an integer outside +/-(2**53-1), a non-string key, a cycle or an unknown object raises `ResponseSerializationError` naming the path (`$.users[2].balance`) - nothing is `str()`-ed - and the client gets the production 500.
+- **Returning `None`** sends the response as the handler left it; it is 204 only when the handler changed nothing at all.
+- **Status** must be 200-599 (`InvalidResponseStatus`). `header()` replaces a header case-insensitively; `add_header()` appends.
+- **`file(path, status=200, content_type=None, download=False, filename=None, root=None)`** streams a regular file in 64 KiB chunks; a directory, FIFO or missing file is 404, a `..` segment is 403, and `root=` confines the path. `download=True` sends `Content-Disposition: attachment` (RFC 6266, `filename*` for non-ASCII names).
+- 204, 205 and 304 never carry a body; HEAD gets the headers without one.
 
 Add custom headers by calling `add_header` on the `response` object in your handler:
 ```python
@@ -1265,7 +1275,7 @@ class Calculator(WSDL):
 @post("/calculator")
 async def calculator_endpoint(request, response):
     service = Calculator(request)
-    return response(service.handle())
+    return response.xml(service.handle())
 ```
 
 - `GET /calculator?wsdl` returns the WSDL definition

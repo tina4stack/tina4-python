@@ -1831,18 +1831,20 @@ class ORM(ORMAsyncMixin, metaclass=ORMMeta):
             feature["id"] = pk_value
         return feature
 
+    def to_response_data(self) -> dict:
+        """What ``response(model)`` serialises: the field values (ADR-0050)."""
+        return self.to_dict()
+
     def to_json(self, include: list[str] = None) -> str:
-        """Convert to JSON string."""
-        import json
-        data = self.to_dict(include=include)
-        # Handle non-serializable types
-        for key, value in data.items():
-            if hasattr(value, "isoformat"):
-                data[key] = value.isoformat()
-            elif isinstance(value, bytes):
-                import base64
-                data[key] = base64.b64encode(value).decode()
-        return json.dumps(data)
+        """Convert to a JSON string - the same bytes ``response(model)`` sends.
+
+        One rule for both (ADR-0050, amended 2026-12-08): compact, direct
+        Unicode; a datetime is ISO 8601 with a T (Z for UTC, a fraction only
+        when non-zero), bytes are base64, a UUID is its string, a Decimal its
+        exact string. A value JSON cannot hold raises ResponseSerializationError.
+        """
+        from tina4_python.core.response_data import dumps
+        return dumps(self.to_dict(include=include))
 
     def __repr__(self):
         pk = self._get_pk()
