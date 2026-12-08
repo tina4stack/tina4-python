@@ -33,7 +33,7 @@ from tina4_python.core.request import (
     max_upload_size,
     scope_raw_path,
 )
-from tina4_python.core.response import Response, unsafe_header_reason
+from tina4_python.core.response import Response, _is_compressible, unsafe_header_reason
 from tina4_python.core.router import Router
 from tina4_python.core.middleware import (
     CorsMiddleware, RateLimiter, SecurityHeadersMiddleware, cors_env,
@@ -2171,24 +2171,25 @@ def _make_mw_continuation(mw, inner_next):
     return wrapper
 
 
-def _coerce_handler_result(result, response: Response) -> Response:
-    """Turn a handler's return value into a Response.
+def _coerce_handler_result(result, response: Response, before: tuple | None = None) -> Response:
+    """Turn a handler's return value into a Response (ADR-0050).
 
-    Parity with PHP (``Router::handlerResultToResponse``) and Ruby
-    (``finalise_route_response``): a handler may return a ``Response`` (used as
-    is), or a dict / list / str / ORM model / ``DatabaseResult`` — which is run
-    through the auto-detecting ``response()`` callable (dict/list → JSON,
-    str → HTML or text, domain object → JSON) — or ``None``, in which case
-    whatever the handler already wrote onto the ``response`` object stands.
+    By type, in order: a ``Response`` is used unchanged; ``None`` sends the
+    response as the handler left it, and only a response the handler never
+    touched (``before`` is its state from just before the call) becomes 204 -
+    so a forgotten ``return`` after ``response.json(...)`` never drops the
+    body; anything else goes through automatic selection (``response(result)``:
+    map/list/model/DatabaseResult/bool/number -> strict JSON, str -> text/plain,
+    bytes -> octet-stream, anything else -> ResponseSerializationError).
 
-    Before this, every non-``Response`` return was silently dropped and the
-    untouched (empty) response went out, so ``return {"open": 3}`` answered an
-    empty 200 with no error and no log line (#289). The developer guides say
-    "return an object and it becomes JSON", which is now true.
+    Before #289 every non-``Response`` return was silently dropped, so
+    ``return {"open": 3}`` answered an empty 200 with no error and no log line.
     """
     if isinstance(result, Response):
         return result
     if result is None:
+        if before is not None and response._state() == before:
+            response.status_code = 204
         return response
     return response(result)
 
@@ -2333,12 +2334,13 @@ async def _invoke_handler(request: Request, response: Response, route: dict, par
     from tina4_python.database.connection import current_route
     current_route.set(f"{route.get('method', request.method)} {route.get('path', request.path)}")
 
+    before = response._state()
     if _is_async:
         result = await _handler(*_args, **_kwargs)
     else:
         result = await asyncio.to_thread(_handler, *_args, **_kwargs)
 
-    return _coerce_handler_result(result, response)
+    return _coerce_handler_result(result, response, before)
 
 
 def _handle_route_error(
@@ -2362,7 +2364,7 @@ def _handle_route_error(
        framework's own 500.twig now guards the trace block with
        ``{% if error_message %}``.
     """
-    Log.error(f"Route error: {error}", path=request.path)
+    Log.error(f"Route error: {type(error).__name__}: {error}", path=request.path)
     _write_broken(request, error)
 
     try:
@@ -2781,6 +2783,7 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
     from tina4_python.database.connection import current_route
     current_route.set(f"{route.get('method', ctx.request.method)} {route.get('path', ctx.request.path)}")
 
+    handler_state = None
     try:
         ctx.request, ctx.response, skip = await _run_before_middleware_async(
             ctx.request, ctx.response, {"middleware": [], "handler": route.get("handler")}
@@ -2797,6 +2800,7 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
                 ctx.request, ctx.response, route, include_globals=False
             )
         if not skip:
+            handler_state = ctx.response._state()
             ctx.response = await _invoke_handler_with_middleware(
                 ctx.request, ctx.response, route, params
             )
@@ -2830,6 +2834,11 @@ async def _stage_dispatch_route(ctx: DispatchContext) -> None:
         }
         ctx.request, ctx.response = await _run_after_middleware_async(ctx.request, ctx.response, _after_route)
     except Exception as e:
+        # One buffered builder (ADR-0050): what the failed handler set - a
+        # header, a cookie, half a body - is discarded, never committed with
+        # the 500. State set before the handler (rate limit, request id) stays.
+        if handler_state is not None:
+            ctx.response._restore(handler_state)
         ctx.response = _handle_route_error(
             e, ctx.request, ctx.response, ctx.request_id, ctx.is_dev
         )
@@ -3850,13 +3859,108 @@ async def _send_stream_response(send, response):
     await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
+#: A file response is buffered only when compression needs the bytes: the
+#: client takes gzip, the type compresses, and the file is at most this big.
+#: Everything else streams, so Content-Length never lies and memory stays flat.
+_COMPRESS_FILE_LIMIT = 1024 * 1024
+#: One read from a served file. The transport waits for the client between
+#: reads (backpressure), so a slow reader holds one chunk, not the file.
+_FILE_CHUNK = 64 * 1024
+_NO_CONTENT_STATUSES = frozenset({204, 205, 304})
+
+
+async def _stream_file(response, send) -> None:
+    """Send the response's opened regular file in bounded chunks."""
+    handle, remaining = response._file, response._file_size
+    if remaining == 0:
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        return
+    while remaining > 0:
+        chunk = await asyncio.to_thread(handle.read, min(_FILE_CHUNK, remaining))
+        if not chunk:
+            # The file shrank after Content-Length went out: end short, which
+            # makes the server close the connection rather than lie.
+            Log.error("response.file(): the file shrank while it was being sent")
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        remaining -= len(chunk)
+        await send({"type": "http.response.body", "body": chunk, "more_body": remaining > 0})
+
+
+async def _send_body(request, response, send) -> None:
+    """The one body commit: nothing for HEAD or a bodyless status, a streamed
+    file, or the buffered bytes."""
+    if request.method.upper() == "HEAD" or response.status_code in _NO_CONTENT_STATUSES:
+        await send({"type": "http.response.body", "body": b""})
+    elif response._file is not None:
+        await _stream_file(response, send)
+    else:
+        await send({"type": "http.response.body", "body": response.content})
+
+
 async def _send_buffered_response(request, response, send):
-    """A non-streaming response: feedback-widget injection, then the ETag /
-    Last-Modified conditional-GET check (304), then the headers and body."""
-    # Customer feedback widget injection — adds the widget <script> to HTML
-    # responses for whitelisted users. No-op when the feature is off, the user
-    # isn't whitelisted, or the body isn't HTML. Done BEFORE the header build so
-    # the injected bytes are in the ETag hash + Content-Length.
+    """Commit a non-streaming response once, closing any file it selected."""
+    try:
+        await _commit_response(request, response, send)
+    finally:
+        response._drop_file()
+
+
+async def _commit_response(request, response, send):
+    """Feedback-widget injection, then the ETag / Last-Modified conditional-GET
+    check (304), then the headers and body."""
+    _inject_feedback_widget(request, response)
+    accept_encoding = request.headers.get("accept-encoding", "")
+    if (response._file is not None and "gzip" in accept_encoding
+            and _is_compressible(response.content_type or "")):
+        await asyncio.to_thread(response._buffer_small_file, _COMPRESS_FILE_LIMIT)
+    headers = response.build_headers(accept_encoding)
+    if await _refuse_unsafe_headers(send, headers):
+        return
+    validator_headers = _validator_headers(headers)
+    if _is_not_modified(request, dict(validator_headers)):
+        # A 304 MUST echo the validators it would have carried on 200 (RFC 9110
+        # 15.4.5) so an intermediary cache can refresh freshness from the empty
+        # body. CE-PY-304-DROPS-VALIDATORS: this used to send an EMPTY header list.
+        await send({"type": "http.response.start", "status": 304, "headers": validator_headers})
+        await send({"type": "http.response.body", "body": b""})
+        return
+    await send({"type": "http.response.start", "status": response.status_code, "headers": headers})
+    await _send_body(request, response, send)
+
+
+def _validator_headers(headers) -> list[tuple[bytes, bytes]]:
+    """The ETag and Last-Modified a 200 would carry (the last of each), in that order."""
+    found = {}
+    for name, value in headers:
+        if name in (b"etag", b"last-modified"):
+            found[name] = value
+    return [(name, found[name]) for name in (b"etag", b"last-modified") if found.get(name)]
+
+
+def _is_not_modified(request, validators: dict) -> bool:
+    """The conditional-GET decision. If-None-Match takes precedence over
+    If-Modified-Since (RFC 9110 13.1.3); If-Modified-Since only answers 304 for
+    a response carrying a Last-Modified (static assets), and never on garbage."""
+    etag = validators.get(b"etag", b"").decode()
+    if_none_match = request.headers.get("if-none-match", "")
+    if if_none_match:
+        return _etag_matches(if_none_match, etag)
+    if_modified_since = request.headers.get("if-modified-since", "")
+    last_modified = validators.get(b"last-modified", b"").decode()
+    if not (if_modified_since and last_modified):
+        return False
+    try:
+        return parsedate_to_datetime(last_modified) <= parsedate_to_datetime(if_modified_since)
+    except (TypeError, ValueError):
+        return False
+
+
+def _inject_feedback_widget(request, response) -> None:
+    """Customer feedback widget injection — adds the widget <script> to HTML
+    responses for whitelisted users. No-op when the feature is off, the user
+    isn't whitelisted, or the body isn't HTML. Done BEFORE the header build so
+    the injected bytes are in the ETag hash + Content-Length."""
     try:
         if (
             response.content
@@ -3867,51 +3971,6 @@ async def _send_buffered_response(request, response, send):
             response.content = inject_feedback_widget(request, bytes(response.content))
     except Exception:
         pass  # Injection is best-effort — never break the response.
-
-    if_none_match = request.headers.get("if-none-match", "")
-    accept_encoding = request.headers.get("accept-encoding", "")
-    headers = response.build_headers(accept_encoding)
-    if await _refuse_unsafe_headers(send, headers):
-        return
-
-    etag = ""
-    last_modified = ""
-    for name, value in headers:
-        if name == b"etag":
-            etag = value.decode()
-        elif name == b"last-modified":
-            last_modified = value.decode()
-
-    # A 304 MUST echo the validators it would have carried on 200 (RFC 9110
-    # 15.4.5) so an intermediary cache can refresh freshness from the empty
-    # body. CE-PY-304-DROPS-VALIDATORS: this used to send an EMPTY header list.
-    validator_headers = []
-    if etag:
-        validator_headers.append((b"etag", etag.encode()))
-    if last_modified:
-        validator_headers.append((b"last-modified", last_modified.encode()))
-
-    # If-None-Match takes precedence over If-Modified-Since (RFC 9110 13.1.3).
-    if if_none_match and _etag_matches(if_none_match, etag):
-        await send({"type": "http.response.start", "status": 304, "headers": validator_headers})
-        await send({"type": "http.response.body", "body": b""})
-        return
-
-    # If-Modified-Since -> 304 for responses carrying a Last-Modified (static
-    # assets). Only when the client sent no ETag validator.
-    if not if_none_match:
-        if_modified_since = request.headers.get("if-modified-since", "")
-        if if_modified_since and last_modified:
-            try:
-                if parsedate_to_datetime(last_modified) <= parsedate_to_datetime(if_modified_since):
-                    await send({"type": "http.response.start", "status": 304, "headers": validator_headers})
-                    await send({"type": "http.response.body", "body": b""})
-                    return
-            except (TypeError, ValueError):
-                pass  # Unparseable date -> serve the body (never 304 on garbage).
-
-    await send({"type": "http.response.start", "status": response.status_code, "headers": headers})
-    await send({"type": "http.response.body", "body": response.content})
 
 
 def _has_hidden_segment(path: str) -> bool:
@@ -4988,7 +5047,8 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
             # asked to keep it, the answer says where its body ends, and the
             # answer itself did not ask to close.
             names = {bytes(name).lower(): bytes(value).lower() for name, value in resp_headers}
-            if b"content-length" not in names or names.get(b"connection") == b"close":
+            framed = b"content-length" in names or resp_status in (204, 304)
+            if not framed or names.get(b"connection") == b"close":
                 keep_alive = False
             if not keep_alive and b"connection" not in names:
                 resp_headers = [*resp_headers, (b"connection", b"close")]
