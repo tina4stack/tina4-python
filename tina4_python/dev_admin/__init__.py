@@ -1767,26 +1767,27 @@ async def _api_feedback_turn(request, response):
         )
         return urllib.request.urlopen(req, timeout=60)
 
+    # Forward the agent's reply untouched - bytes, status and content type, an
+    # error reply included. A proxy never parses and re-serialises: strict JSON
+    # would refuse a value the agent may legally send (an integer beyond
+    # 2**53-1) and rewrite everything else.
     try:
         upstream = await asyncio.to_thread(_do_request)
         raw = await asyncio.to_thread(upstream.read)
+        status = upstream.status
+        content_type = upstream.headers.get("Content-Type") or "application/json"
         upstream.close()
     except urllib.error.HTTPError as e:
-        err = e.read().decode() if e.fp else str(e)
-        try:
-            return response(json.loads(err), e.code)
-        except Exception:
-            return response({"error": err[:300]}, e.code)
+        if not e.fp:
+            return response({"error": str(e)[:300]}, e.code)
+        return response.binary(e.read(), e.code, e.headers.get("Content-Type") or "application/json")
     except Exception as e:
         return response({
             "error": "agent unreachable",
             "detail": str(e),
         }, 502)
 
-    try:
-        return response(json.loads(raw))
-    except Exception:
-        return response(raw.decode("utf-8", errors="replace"))
+    return response.binary(raw, status, content_type)
 
 
 async def _api_toolbar_css(request, response):
