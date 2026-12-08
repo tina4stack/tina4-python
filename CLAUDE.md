@@ -505,7 +505,7 @@ request.content_type -> str
 response.stream(generator, content_type="text/event-stream")  # SSE/streaming response
 ```
 
-**`response()` auto-serializes domain objects.** Return an ORM model, a list of models, or a `DatabaseResult` straight from a route — no manual `to_dict()` / `to_json()` needed. A single model becomes a JSON object; a list of models or a `DatabaseResult` becomes a JSON array. Plain dicts, lists and strings behave exactly as before (purely additive).
+**`response()` auto-serializes domain objects.** Return an ORM model, a list of models, or a `DatabaseResult` straight from a route — no manual `to_dict()` / `to_json()` needed. A single model becomes a JSON object; a list of models or a `DatabaseResult` becomes a JSON array. The TYPE of the value decides, never its contents (ADR-0050): a dict, list or object is strict JSON, a `str` is always `text/plain` (no markup sniffing - use `response.html(...)` or `response.render(...)` for HTML), `bytes` are `application/octet-stream`, and a handler returning `None` gets 204 only when it touched nothing. JSON matches `Model.to_json()`: ISO 8601 datetimes, base64 bytes, UUID and Decimal as strings; a set, NaN, an integer beyond +/-(2**53-1) or an unknown object raises `ResponseSerializationError` naming the `$.path`.
 
 ```python
 return response(User.find(1))     # single model -> JSON object

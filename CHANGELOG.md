@@ -11,6 +11,18 @@ authority for shipped versions.
 
 ## Unreleased (3.13.171)
 
+### Breaking: one buffered response, strict JSON (ADR-0050)
+
+The type of what a handler returns decides the response, never its contents, and every helper builds one buffered response that the framework sends once.
+
+- **A string is plain text.** `response("<h1>Hi</h1>")` used to be sniffed as HTML; it is now `text/plain`. Migrate: `return response(html_string)` becomes `return response.html(html_string)`. `response.render(...)` is unchanged. For XML use `response.xml(...)` (the WSDL examples now do).
+- **JSON is strict, and `Model.to_json()` / `DatabaseResult.to_json()` follow the same rule.** A datetime is ISO 8601 with a `T`, `Z` for UTC and a fraction only when it is not zero (`2026-12-08T10:00:00Z`; `response()` used to send `str()`, `2026-12-08 10:00:00`); bytes are base64; a UUID is its lower-case string; a Decimal is its exact string; an object with `to_dict()` is converted. A set, NaN or Infinity, an integer outside +/-(2**53-1), a non-string key, a cycle or any other object raises `ResponseSerializationError` naming the path (`$.users[2].balance`) and the client gets the production 500. Nothing is `str()`-ed any more: convert a set to a list, and send a big integer as a string.
+- **Returning `None` keeps what the handler set.** A handler that sets a status, header, cookie or body and returns nothing now sends that response; it gets 204 only when it changed nothing (it used to be an empty 200).
+- **`response.file(path, status=200, content_type=None, download=False, filename=None, root=None)`** streams the file in 64 KiB chunks instead of reading it whole. A directory, FIFO or missing file is 404, a `..` segment is 403, `root=` confines the path. `download_name=` is replaced by `download=True, filename=...` (RFC 6266 `Content-Disposition`, with `filename*` for a non-ASCII name). The content type comes from one shared table, not the platform `mimetypes` registry.
+- **Status codes are 200-599** (`InvalidResponseStatus`); `redirect()` takes only 301, 302, 303, 307 or 308. `header()` replaces a header case-insensitively; `add_header()` appends. 204, 205 and 304 never carry a body, and HEAD gets the headers without one.
+- The dev admin shows raw driver values (a MySQL `TIME`, a `timedelta`) with a display-only conversion; a response never does.
+- The response cache now replays a cached entry with the content type it was stored with.
+
 ### Changed
 
 - A connect failure the database driver itself calls a timeout ("timeout expired", "timed out") is now reported as the Tina4 connect-timeout error naming `TINA4_DATABASE_CONNECT_TIMEOUT`, even when it arrives before the bound (libpq times itself on the wall clock). PHP already did this; the driver's error is kept as the cause.
