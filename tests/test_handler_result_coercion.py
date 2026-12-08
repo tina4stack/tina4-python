@@ -37,9 +37,10 @@ def test_list_return_becomes_json():
     assert json.loads(_body(resp)) == [1, 2, 3]
 
 
-def test_html_string_return_becomes_html():
+def test_markup_string_return_is_text_not_html():
+    # ADR-0050: the type decides, never the contents - HTML is response.html().
     resp = _coerce_handler_result("<h1>hi</h1>", Response())
-    assert resp.content_type.startswith("text/html")
+    assert resp.content_type.startswith("text/plain")
     assert _body(resp) == "<h1>hi</h1>"
 
 

@@ -38,16 +38,22 @@ class TestResponseCallable:
         assert r.status_code == 201
         assert r.content_type == "application/json"
 
-    def test_html_auto_detect(self):
+    def test_markup_is_not_sniffed(self):
+        # ADR-0050: a str is always text/plain; HTML is explicit.
         r = Response()
         r("<h1>Hello</h1>")
-        assert "text/html" in r.content_type
+        assert r.content_type == "text/plain; charset=utf-8"
         assert r.content == b"<h1>Hello</h1>"
 
-    def test_html_with_whitespace(self):
+    def test_markup_with_whitespace_is_not_sniffed(self):
         r = Response()
         r("  <div>test</div>  ")
-        assert "text/html" in r.content_type
+        assert r.content_type == "text/plain; charset=utf-8"
+
+    def test_html_is_explicit(self):
+        r = Response().html("<h1>Hello</h1>")
+        assert r.content_type == "text/html; charset=utf-8"
+        assert r.content == b"<h1>Hello</h1>"
 
     def test_plain_text(self):
         r = Response()

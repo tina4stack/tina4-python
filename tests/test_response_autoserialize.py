@@ -8,11 +8,12 @@
 
 A route can hand a domain object straight to ``response(...)`` /
 ``response.json(...)`` without calling ``.to_dict()``/``.to_json()`` by hand.
-Plain dict / str values must still behave exactly as before.
+A str stays text, never sniffed (ADR-0050).
 """
 import json
 
 from tina4_python.core.response import Response
+from tina4_python.database import Database
 
 
 class _Model:
@@ -25,14 +26,13 @@ class _Model:
         return self._data
 
 
-class _Result:
-    """Duck-typed DatabaseResult — records list + to_array()."""
-
-    def __init__(self, rows):
-        self.records = rows
-
-    def to_array(self):
-        return self.records
+def _real_result(rows):
+    """A real DatabaseResult from a real SQLite query."""
+    db = Database("sqlite:///:memory:")
+    db.execute("CREATE TABLE t (id INTEGER)")
+    for row in rows:
+        db.insert("t", row)
+    return db.fetch("SELECT id FROM t ORDER BY id")
 
 
 def _body(resp):
@@ -52,7 +52,7 @@ def test_response_serializes_list_of_models():
 
 
 def test_response_serializes_database_result():
-    r = Response()(_Result([{"id": 1}, {"id": 2}]))
+    r = Response()(_real_result([{"id": 1}, {"id": 2}]))
     assert r.content_type == "application/json"
     assert json.loads(_body(r)) == [{"id": 1}, {"id": 2}]
 
@@ -69,14 +69,14 @@ def test_plain_dict_unchanged():
     assert json.loads(_body(r)) == {"ok": True}
 
 
-def test_string_unchanged():
+def test_string_is_text_even_when_it_looks_like_markup():
     r = Response()("<h1>hi</h1>")
-    assert r.content_type.startswith("text/html")
+    assert r.content_type.startswith("text/plain")
     assert _body(r) == "<h1>hi</h1>"
 
 
 def test_nested_model_in_dict():
-    # A model nested inside a returned dict is left to json.dumps(default=str);
-    # the top-level dict path is unchanged. The explicit win is the bare model.
-    r = Response()({"count": 1})
-    assert json.loads(_body(r)) == {"count": 1}
+    # A model nested inside a returned dict is normalised too, at any depth
+    # (ADR-0050 recursive-orm-and-results); nothing is str()-ed.
+    r = Response()({"count": 1, "item": _Model({"id": 7})})
+    assert json.loads(_body(r)) == {"count": 1, "item": {"id": 7}}

@@ -1,0 +1,1163 @@
+{
+  "_comment": [
+    "Feature 30 response model and representation types, ADR-0050 as accepted and amended on 2026-12-08.",
+    "Cases are language-neutral: given/when/then use the neutral operation names of features/030-response-types.md; each port spells them in its own idiom.",
+    "Every invariant is owed until a framework's suite carries its cases and adds itself to suites.",
+    "Wire cases boot the normal app and use a real TCP socket; ORM cases use a real SQLite database; file cases use a real temporary filesystem. No fake Response object satisfies a case."
+  ],
+  "version": 1,
+  "feature": 30,
+  "decided": "2026-12-08",
+  "adr": "ADR-0050",
+  "contract": "plan/v3/features/030-response-types.md",
+  "takes_effect": "the next 3.13 release",
+  "planned_suites": {
+    "python": "tests/test_response_types_contract.py",
+    "php": "tests/ResponseTypesContractTest.php",
+    "ruby": "spec/response_types_contract_spec.rb",
+    "nodejs": "test/responseTypesContract.test.ts"
+  },
+  "schema": {
+    "given": "a fresh builder, or a real app booted over TCP with the named handler, plus any real database or temp filesystem",
+    "when": "one builder call or one HTTP request",
+    "then": "status, content type, exact body bytes and named headers on the wire",
+    "error": "the error category raised, and its JSON path when it is a ResponseSerializationError"
+  },
+  "constants": {
+    "production_500_envelope": "the ERR-DEC-02 negotiated 500 (error_pages_contract.json): JSON {error, code, message, status, request_id} for an API client, the real error kept out of the body",
+    "mime_table": {
+      ".html": "text/html; charset=utf-8",
+      ".htm": "text/html; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".js": "text/javascript; charset=utf-8",
+      ".mjs": "text/javascript; charset=utf-8",
+      ".json": "application/json",
+      ".xml": "application/xml; charset=utf-8",
+      ".txt": "text/plain; charset=utf-8",
+      ".csv": "text/csv; charset=utf-8",
+      ".md": "text/markdown; charset=utf-8",
+      ".pdf": "application/pdf",
+      ".zip": "application/zip",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".gif": "image/gif",
+      ".webp": "image/webp",
+      ".svg": "image/svg+xml",
+      ".ico": "image/x-icon",
+      ".avif": "image/avif",
+      ".mp3": "audio/mpeg",
+      ".wav": "audio/wav",
+      ".ogg": "audio/ogg",
+      ".mp4": "video/mp4",
+      ".webm": "video/webm",
+      ".woff": "font/woff",
+      ".woff2": "font/woff2",
+      ".ttf": "font/ttf",
+      ".otf": "font/otf",
+      ".wasm": "application/wasm"
+    },
+    "safe_integer_max": 9007199254740991
+  },
+  "invariants": [
+    {
+      "id": "automatic-selection-is-explicit",
+      "adr": "ADR-0050",
+      "rule": "A handler's return value selects the representation by type, in this order: a Response builder is used unchanged; nothing returned sends the response as the handler left it, and only a response the handler never touched becomes 204; a map, list, ORM model or DatabaseResult is strict JSON; a boolean or finite safe number is a JSON scalar; a Unicode string is text/plain; a byte string is application/octet-stream; anything else is a ResponseSerializationError and the production 500. There is no markup sniffing and no integer-as-status.",
+      "why": "Every port sniffed a string that starts with '<' and ends with '>' as HTML, so echoed text that looked like markup rendered as HTML. Owner 2026-12-08: sniffing stops in the next 3.13 release. Mutation: restore the sniff and RT-A05 goes red.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-A01",
+          "name": "a returned response builder is used unchanged",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "response.status(202).text('ok'); return response"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 202,
+            "content_type": "text/plain; charset=utf-8",
+            "body": "ok"
+          }
+        },
+        {
+          "id": "RT-A02",
+          "name": "a handler that returns nothing and touched nothing answers 204",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return nothing, never touch the response"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 204,
+            "body": "",
+            "headers_absent": [
+              "Content-Type",
+              "Content-Length"
+            ]
+          },
+          "witness": "mutation: answer an empty 200 and this goes red"
+        },
+        {
+          "id": "RT-A03",
+          "name": "a handler that returns nothing keeps the body it set",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "response.json({'a':1}); return nothing"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/json",
+            "body": "{\"a\":1}"
+          },
+          "witness": "mutation: force 204 on a missing return and the body is lost"
+        },
+        {
+          "id": "RT-A04",
+          "name": "a returned map is strict json",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return {'b':2,'a':1}"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/json",
+            "body": "{\"b\":2,\"a\":1}"
+          }
+        },
+        {
+          "id": "RT-A05",
+          "name": "a returned string that looks like markup is text not html",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return '<h1>name</h1>'"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "text/plain; charset=utf-8",
+            "body": "<h1>name</h1>"
+          },
+          "witness": "mutation: restore the '<...>' sniff and the content type becomes text/html"
+        },
+        {
+          "id": "RT-A06",
+          "name": "a returned plain string is text",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return 'hello'"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "text/plain; charset=utf-8",
+            "body": "hello"
+          }
+        },
+        {
+          "id": "RT-A07",
+          "name": "a returned byte string is octet stream",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return bytes 0x00 0xff"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/octet-stream",
+            "body_hex": "00ff"
+          }
+        },
+        {
+          "id": "RT-A08",
+          "name": "a returned boolean or number is a json scalar",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return true, then return 42, then return 1.5"
+          },
+          "when": {
+            "request": "GET each"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/json",
+            "bodies": [
+              "true",
+              "42",
+              "1.5"
+            ]
+          }
+        },
+        {
+          "id": "RT-A09",
+          "name": "a returned integer is never taken as a status",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return 404"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/json",
+            "body": "404"
+          }
+        },
+        {
+          "id": "RT-A10",
+          "name": "a returned value json cannot represent is a production 500",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return an arbitrary object with no to_response_data"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 500,
+            "body": "production_500_envelope",
+            "log_includes": [
+              "ResponseSerializationError"
+            ],
+            "log_excludes": [
+              "the offending value"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "explicit-helpers-and-status",
+      "adr": "ADR-0050",
+      "rule": "Explicit helpers always win over automatic selection and set exactly their media type: json application/json, html text/html; charset=utf-8, text text/plain; charset=utf-8, xml application/xml; charset=utf-8, binary the validated supplied type or application/octet-stream. json(null) is a 200 with body null. A status set before a helper is kept when the helper is given none; a final status outside 200-599 is refused. error(code, message, status=400) emits {error, code, message, status} in that order. Passing an object to html, text or xml is a type error, never its string form.",
+      "why": "ADR-0019 fixed one status reset; the helpers still disagreed on media types and on converting objects to strings. Mutation: make json() reset the status to 200 and RT-H02 goes red.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-H01",
+          "name": "json null is a 200 with body null",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json(null)"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/json",
+            "body": "null"
+          }
+        },
+        {
+          "id": "RT-H02",
+          "name": "a status set before a helper is kept",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "status(201) then json({'id':7})"
+          },
+          "then": {
+            "status": 201,
+            "body": "{\"id\":7}"
+          },
+          "witness": "mutation: helper resets status to 200"
+        },
+        {
+          "id": "RT-H03",
+          "name": "each helper sets exactly its media type",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": [
+              "html('x')",
+              "text('x')",
+              "xml('<a/>')",
+              "binary(b'x')",
+              "binary(b'x', content_type='image/png')"
+            ]
+          },
+          "then": {
+            "content_types": [
+              "text/html; charset=utf-8",
+              "text/plain; charset=utf-8",
+              "application/xml; charset=utf-8",
+              "application/octet-stream",
+              "image/png"
+            ]
+          }
+        },
+        {
+          "id": "RT-H04",
+          "name": "the error helper emits the canonical object",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "error('VALIDATION_FAILED','Email is required')"
+          },
+          "then": {
+            "status": 400,
+            "content_type": "application/json",
+            "body": "{\"error\":true,\"code\":\"VALIDATION_FAILED\",\"message\":\"Email is required\",\"status\":400}"
+          }
+        },
+        {
+          "id": "RT-H05",
+          "name": "an object passed to html text or xml is a type error",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "html(object_with_string_conversion)"
+          },
+          "error": {
+            "category": "type_error",
+            "includes": [
+              "html"
+            ]
+          }
+        },
+        {
+          "id": "RT-H06",
+          "name": "a final status outside 200 to 599 is refused",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": [
+              "status(199)",
+              "status(600)"
+            ]
+          },
+          "error": {
+            "category": "argument_error"
+          }
+        }
+      ]
+    },
+    {
+      "id": "strict-json-bytes",
+      "adr": "ADR-0050",
+      "rule": "JSON is generated compact (no optional whitespace), UTF-8 without BOM, direct Unicode with only required escaping, the slash not escaped, insertion order preserved. NaN, either infinity, an integer outside +/-(2^53-1), a non-string map key, a cycle (direct or indirect) and any unsupported value raise ResponseSerializationError naming a bounded path such as $.users[2].balance, before any response state changes or byte commits; dispatch turns it into the production 500. Nothing is stringified and no empty 200 is sent.",
+      "why": "Python serialised with json.dumps(default=str), so a set became the string \"{1, 2}\" and unknown objects became their repr; other ports sent NaN or an empty 200. Mutation: put default=str back and RT-J05 goes red.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-J01",
+          "name": "json bytes are compact unicode and keep key order",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'z':'café','a':'a/b','n':[1,2]})"
+          },
+          "then": {
+            "body": "{\"z\":\"café\",\"a\":\"a/b\",\"n\":[1,2]}"
+          }
+        },
+        {
+          "id": "RT-J02",
+          "name": "nan and infinity are refused",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return {'x': NaN}, then {'x': Infinity}"
+          },
+          "when": {
+            "request": "GET each"
+          },
+          "then": {
+            "status": 500,
+            "body": "production_500_envelope",
+            "log_includes": [
+              "ResponseSerializationError"
+            ],
+            "log_excludes": [
+              "the offending value"
+            ]
+          },
+          "witness": "mutation: allow_nan and the body carries NaN"
+        },
+        {
+          "id": "RT-J03",
+          "name": "an unsafe integer is refused",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return {'n': 9007199254740992}"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 500,
+            "body": "production_500_envelope",
+            "log_includes": [
+              "ResponseSerializationError"
+            ],
+            "log_excludes": [
+              "the offending value"
+            ]
+          },
+          "witness": "mutation: emit the number and a JavaScript client rounds it"
+        },
+        {
+          "id": "RT-J04",
+          "name": "a cycle is refused with its path",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json(a) where a['self'] = a"
+          },
+          "error": {
+            "category": "ResponseSerializationError",
+            "path": "$.self"
+          }
+        },
+        {
+          "id": "RT-J05",
+          "name": "a set is refused so the app turns it into a list",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'tags': set of 1 and 2})"
+          },
+          "error": {
+            "category": "ResponseSerializationError",
+            "path": "$.tags"
+          },
+          "witness": "mutation: default=str and the body carries \"{1, 2}\""
+        },
+        {
+          "id": "RT-J06",
+          "name": "a non string map key is refused",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({1:'a'}) where the language keeps non-string keys"
+          },
+          "error": {
+            "category": "ResponseSerializationError",
+            "path": "$"
+          }
+        },
+        {
+          "id": "RT-J07",
+          "name": "the error path names the nested position",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'users':[{},{},{'balance': unsupported_object}]})"
+          },
+          "error": {
+            "category": "ResponseSerializationError",
+            "path": "$.users[2].balance"
+          }
+        },
+        {
+          "id": "RT-J08",
+          "name": "a serialization failure commits nothing",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "response.header('X-Before','1'); return {'x': unsupported_object}"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 500,
+            "headers_absent": [
+              "X-Before"
+            ],
+            "body": "production_500_envelope"
+          }
+        }
+      ]
+    },
+    {
+      "id": "json-types-match-orm-to-json",
+      "adr": "ADR-0050 (amended 2026-12-08)",
+      "rule": "The values JSON cannot hold natively are represented exactly as the ORM's to_json() represents them, so a model gives one answer whether it is returned whole or serialised by hand: a datetime, date or time is ISO 8601 (a T between date and time, never a space; an offset only when the value carries a zone, Z for UTC; a fractional part only when it is non-zero, at the value's own precision with trailing zeros trimmed); bytes inside a structure are base64; a UUID is its canonical lower-case string; a Decimal is its exact decimal string. A set is refused (RT-J05). The ORM's to_json() follows the same rule in every port, so the two cannot drift.",
+      "why": "Owner 2026-12-08. response(user) went through to_dict() and default=str and printed '2026-12-08 10:00:00' while user.to_json() printed '2026-12-08T10:00:00'. Mutation: str() the datetime and RT-T01 goes red.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-T01",
+          "name": "a naive datetime is iso 8601 with a T",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'at': datetime 2026-12-08 10:00:00, no zone})"
+          },
+          "then": {
+            "body": "{\"at\":\"2026-12-08T10:00:00\"}"
+          },
+          "witness": "mutation: str() gives the space form"
+        },
+        {
+          "id": "RT-T02",
+          "name": "a utc datetime carries Z",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'at': datetime 2026-12-08 10:00:00 UTC})"
+          },
+          "then": {
+            "body": "{\"at\":\"2026-12-08T10:00:00Z\"}"
+          }
+        },
+        {
+          "id": "RT-T03",
+          "name": "a fractional second appears only when non zero",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'at': datetime 2026-12-08 10:00:00.250 UTC})"
+          },
+          "then": {
+            "body": "{\"at\":\"2026-12-08T10:00:00.25Z\"}"
+          }
+        },
+        {
+          "id": "RT-T04",
+          "name": "a date is iso 8601",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'d': date 2026-12-08})"
+          },
+          "then": {
+            "body": "{\"d\":\"2026-12-08\"}"
+          }
+        },
+        {
+          "id": "RT-T05",
+          "name": "bytes inside a structure are base64",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'b': bytes 'hi'})"
+          },
+          "then": {
+            "body": "{\"b\":\"aGk=\"}"
+          }
+        },
+        {
+          "id": "RT-T06",
+          "name": "a uuid is its canonical string",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'id': UUID 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'})"
+          },
+          "then": {
+            "body": "{\"id\":\"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\"}"
+          }
+        },
+        {
+          "id": "RT-T07",
+          "name": "a decimal is its exact string",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'price': Decimal '12.50'})"
+          },
+          "then": {
+            "body": "{\"price\":\"12.50\"}"
+          }
+        },
+        {
+          "id": "RT-T08",
+          "name": "a model returned whole matches its own to_json",
+          "given": {
+            "database": "real sqlite",
+            "model": "a row with a datetime, a decimal and a blob"
+          },
+          "when": {
+            "call": "compare the body of response(model) with model.to_json()"
+          },
+          "then": {
+            "equal": true
+          },
+          "witness": "mutation: response(model) through to_dict() + str()"
+        }
+      ],
+      "language_notes": "A port whose language has no Decimal, UUID or naive datetime type (JavaScript) applies the rule to the types it has: a JavaScript Date always carries a zone, so it is the RT-T02/RT-T03 form."
+    },
+    {
+      "id": "recursive-orm-and-results",
+      "adr": "ADR-0050",
+      "rule": "An ORM model, a DatabaseResult and any value with the documented to_response_data protocol (to_dict, toDict, to_h, or the language's Tina4 interface) are normalised recursively at any depth, inside lists and maps, and the result recurses again. A real loaded model and a real DatabaseResult prove it; a duck-shaped fake does not.",
+      "why": "Nested ORM values lost data or emitted a memory-address string in two ports.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-R01",
+          "name": "a list of models is a list of objects",
+          "given": {
+            "database": "real sqlite with two rows"
+          },
+          "when": {
+            "call": "json(Model.all())"
+          },
+          "then": {
+            "body_shape": "array of 2 objects with the model's columns"
+          }
+        },
+        {
+          "id": "RT-R02",
+          "name": "a model nested in a map is normalised",
+          "given": {
+            "database": "real sqlite"
+          },
+          "when": {
+            "call": "json({'user': model, 'meta': {'owner': model}})"
+          },
+          "then": {
+            "body_shape": "user and meta.owner are objects, never strings"
+          },
+          "witness": "mutation: skip recursion below the top level"
+        },
+        {
+          "id": "RT-R03",
+          "name": "a database result nested in a list is its records",
+          "given": {
+            "database": "real sqlite"
+          },
+          "when": {
+            "call": "json([db.fetch('select ...')])"
+          },
+          "then": {
+            "body_shape": "[[{...},{...}]]"
+          }
+        },
+        {
+          "id": "RT-R04",
+          "name": "an application protocol value recurses",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "json({'x': value whose to_response_data returns {'when': a datetime}})"
+          },
+          "then": {
+            "body": "the datetime in RT-T01 form"
+          }
+        }
+      ]
+    },
+    {
+      "id": "one-buffered-builder",
+      "adr": "ADR-0050",
+      "rule": "One request-local builder collects status, fields and representation; no helper writes to the socket. The finaliser commits once, after the after-hooks unwind. Header names are case-insensitive: setting Content-Type twice under different casing leaves one field. Set-Cookie accumulates one field per cookie. The transport rejections of ADR-0068 and ADR-0121 are written by the server before dispatch and are outside this rule.",
+      "why": "Node wrote on call and PHP's send() did I/O, so an after-hook could not change a response that was already on the wire. Mutation: let json() write immediately and RT-B01 goes red.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-B01",
+          "name": "an after hook can still change a response a helper built",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return response.json({'a':1})",
+            "middleware": "after-hook sets header X-After: 1 and status 202"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 202,
+            "headers": {
+              "X-After": "1"
+            },
+            "body": "{\"a\":1}"
+          },
+          "witness": "mutation: a helper writes to the socket"
+        },
+        {
+          "id": "RT-B02",
+          "name": "a header set twice under different casing is one field",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "header('content-type','text/plain'); header('Content-Type','text/csv'); text('x')"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "header_count": {
+              "content-type": 1
+            }
+          }
+        },
+        {
+          "id": "RT-B03",
+          "name": "set cookie accumulates",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "cookie('a','1'); cookie('b','2'); return 'x'"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "set_cookie_fields": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "bodyless-finalisation",
+      "adr": "ADR-0050",
+      "rule": "HEAD runs the GET handler and policies, keeps the would-be Content-Type, Content-Length and validators, and sends no content. 204 and 205 discard the representation, Content-Type and Content-Length. 304 discards the representation, keeps only validator and cache fields, and omits Content-Length. Every other status 200-599 commits its representation.",
+      "why": "Ports differed on which bodyless statuses still sent bytes. HEAD-without-body is already proven by dispatch_contract head-carries-no-body; this adds the 204/205/304 rules.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-N01",
+          "name": "head keeps the get headers and sends nothing",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "return {'a':1}"
+          },
+          "when": {
+            "request": "HEAD"
+          },
+          "then": {
+            "status": 200,
+            "content_type": "application/json",
+            "content_length": "7",
+            "body": ""
+          }
+        },
+        {
+          "id": "RT-N02",
+          "name": "204 and 205 carry no representation",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "status(204|205).json({'a':1})"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "body": "",
+            "headers_absent": [
+              "Content-Type",
+              "Content-Length"
+            ]
+          },
+          "witness": "mutation: commit the json body on 204"
+        },
+        {
+          "id": "RT-N03",
+          "name": "304 keeps validators only",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "status(304); header('ETag','\"v1\"'); json({'a':1})"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "body": "",
+            "headers": {
+              "ETag": "\"v1\""
+            },
+            "headers_absent": [
+              "Content-Type",
+              "Content-Length"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "redirect-contract",
+      "adr": "ADR-0050",
+      "rule": "redirect(location, status=302) accepts only 301, 302, 303, 307 or 308 and one non-empty absolute or relative URI reference. CR, LF, NUL, other controls, surrounding whitespace and invalid syntax are refused before the response changes (the CR/LF/NUL part already ships under ADR-0068). Non-ASCII is percent-encoded to one ASCII Location. A redirect has no body and no Content-Type, and keeps unrelated fields and cookies.",
+      "why": "Redirects accepted any status and, before ADR-0068, CR/LF.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-D01",
+          "name": "the five redirect statuses are accepted",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "redirect('/x', s) for s in 301 302 303 307 308"
+          },
+          "then": {
+            "status": "s",
+            "headers": {
+              "Location": "/x"
+            },
+            "body": "",
+            "headers_absent": [
+              "Content-Type"
+            ]
+          }
+        },
+        {
+          "id": "RT-D02",
+          "name": "any other redirect status is refused",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": [
+              "redirect('/x', 200)",
+              "redirect('/x', 304)"
+            ]
+          },
+          "error": {
+            "category": "argument_error"
+          }
+        },
+        {
+          "id": "RT-D03",
+          "name": "non ascii is percent encoded",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "redirect('/café?q=é')"
+          },
+          "then": {
+            "headers": {
+              "Location": "/caf%C3%A9?q=%C3%A9"
+            }
+          }
+        },
+        {
+          "id": "RT-D04",
+          "name": "surrounding whitespace or an empty location is refused",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": [
+              "redirect(' /x')",
+              "redirect('')"
+            ]
+          },
+          "error": {
+            "category": "argument_error"
+          }
+        },
+        {
+          "id": "RT-D05",
+          "name": "a redirect keeps cookies set before it",
+          "given": {
+            "server": "real_app_over_tcp",
+            "handler": "cookie('s','1'); return redirect('/x')"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 302,
+            "set_cookie_fields": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "file-delivery",
+      "adr": "ADR-0050 (file confinement amended 2026-12-08 to ADR-0012)",
+      "rule": "file(path, status=200, content_type=null, download=false, filename=null, root=null): a path with a '..' segment is 403 before anything opens; with root the resolved file, symlinks followed, must stay inside root or it is 403; without root a path chosen by the application is served as given (ADR-0012). The opened target must be a readable regular file, otherwise 404 'File not found'. The file is streamed in bounded chunks and never loaded whole; Content-Length comes from the opened file; Content-Type comes from the validated explicit type or the shared table, else application/octet-stream. download=true adds an attachment disposition with the basename unless filename is given; a filename is one basename with no separator or control, with a quoted ASCII fallback and an RFC 5987 filename* when it is not ASCII. HEAD sends no file bytes.",
+      "why": "file() loaded whole files into memory and answered 200 for a directory; four ports had four argument lists.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-F01",
+          "name": "a directory is 404",
+          "given": {
+            "filesystem": "real temp dir"
+          },
+          "when": {
+            "call": "file(temp_dir)"
+          },
+          "then": {
+            "status": 404
+          },
+          "witness": "mutation: answer 200 for a directory"
+        },
+        {
+          "id": "RT-F02",
+          "name": "a missing file is 404",
+          "given": {
+            "filesystem": "real temp dir"
+          },
+          "when": {
+            "call": "file(temp_dir/missing.txt)"
+          },
+          "then": {
+            "status": 404
+          }
+        },
+        {
+          "id": "RT-F03",
+          "name": "a fifo is 404 and the call does not block",
+          "given": {
+            "filesystem": "real temp dir with a named pipe (POSIX only; Windows runs RT-F01 twice instead)"
+          },
+          "when": {
+            "call": "file(pipe)"
+          },
+          "then": {
+            "status": 404,
+            "returns_within_ms": 1000
+          }
+        },
+        {
+          "id": "RT-F04",
+          "name": "a dot dot segment is 403 before opening",
+          "given": {
+            "filesystem": "real temp dir"
+          },
+          "when": {
+            "call": "file('downloads/../secret.env')"
+          },
+          "then": {
+            "status": 403
+          }
+        },
+        {
+          "id": "RT-F05",
+          "name": "a symlink out of root is 403",
+          "given": {
+            "filesystem": "real temp dir, root=public, public/link -> ../secret.txt"
+          },
+          "when": {
+            "call": "file('link', root='public')"
+          },
+          "then": {
+            "status": 403
+          }
+        },
+        {
+          "id": "RT-F06",
+          "name": "an absolute path without root is served",
+          "given": {
+            "filesystem": "real temp file outside the project"
+          },
+          "when": {
+            "call": "file(absolute_path)"
+          },
+          "then": {
+            "status": 200
+          }
+        },
+        {
+          "id": "RT-F07",
+          "name": "a large file streams under a memory ceiling",
+          "given": {
+            "server": "real_app_over_tcp",
+            "filesystem": "real 64 MiB temp file",
+            "client": "reads slowly"
+          },
+          "when": {
+            "request": "GET"
+          },
+          "then": {
+            "status": 200,
+            "content_length": "67108864",
+            "peak_rss_growth_below_mib": 16
+          },
+          "witness": "mutation: read the whole file and the ceiling breaks"
+        },
+        {
+          "id": "RT-F08",
+          "name": "content type comes from the shared table",
+          "given": {
+            "filesystem": "real temp files"
+          },
+          "when": {
+            "call": "file(name) for each name in $constants.mime_table"
+          },
+          "then": {
+            "content_type": "$constants.mime_table[ext]"
+          }
+        },
+        {
+          "id": "RT-F09",
+          "name": "an unknown extension is octet stream",
+          "given": {
+            "filesystem": "real temp file data.qqq"
+          },
+          "when": {
+            "call": "file('data.qqq')"
+          },
+          "then": {
+            "content_type": "application/octet-stream"
+          }
+        },
+        {
+          "id": "RT-F10",
+          "name": "download uses the basename",
+          "given": {
+            "filesystem": "real temp file report.csv"
+          },
+          "when": {
+            "call": "file('dir/report.csv', download=true)"
+          },
+          "then": {
+            "headers": {
+              "Content-Disposition": "attachment; filename=\"report.csv\""
+            }
+          }
+        },
+        {
+          "id": "RT-F11",
+          "name": "a non ascii filename gets filename star",
+          "given": {
+            "filesystem": "real temp file"
+          },
+          "when": {
+            "call": "file(p, download=true, filename='résumé.pdf')"
+          },
+          "then": {
+            "headers": {
+              "Content-Disposition": "attachment; filename=\"r_sum_.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf"
+            }
+          },
+          "note": "The ASCII fallback replaces each non-ASCII character with '_' so every port produces the same bytes without a transliteration library."
+        },
+        {
+          "id": "RT-F12",
+          "name": "a filename with a separator or control is refused",
+          "given": {
+            "filesystem": "real temp file"
+          },
+          "when": {
+            "call": [
+              "file(p, download=true, filename='a/b.pdf')",
+              "file(p, download=true, filename='a\\r\\nb.pdf')"
+            ]
+          },
+          "error": {
+            "category": "argument_error"
+          },
+          "witness": "mutation: pass the filename straight to the header"
+        },
+        {
+          "id": "RT-F13",
+          "name": "head on a file sends no bytes",
+          "given": {
+            "server": "real_app_over_tcp",
+            "filesystem": "real temp file of 10 bytes"
+          },
+          "when": {
+            "request": "HEAD"
+          },
+          "then": {
+            "status": 200,
+            "content_length": "10",
+            "body": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "canonical-surface",
+      "adr": "ADR-0050",
+      "rule": "Every port exposes the neutral operations in each language's spelling: status, header, add_header, cookie, json, html, text, xml, binary, error, redirect, file (the six canonical arguments), send, render, stream, and readers for status, headers and body. Ruby's csv() and add_cors_headers() leave the response surface (CSV is text or file with an attachment; CORS belongs to Feature 34). PHP's withHeaders() folds into header/add_header.",
+      "why": "file() had four argument lists and binary() existed only in some ports.",
+      "suites": {},
+      "cases": [
+        {
+          "id": "RT-S01",
+          "name": "every neutral operation exists",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "reflect the public surface"
+          },
+          "then": {
+            "has": [
+              "status",
+              "header",
+              "add_header",
+              "cookie",
+              "json",
+              "html",
+              "text",
+              "xml",
+              "binary",
+              "error",
+              "redirect",
+              "file",
+              "send",
+              "render",
+              "stream"
+            ]
+          }
+        },
+        {
+          "id": "RT-S02",
+          "name": "file takes the six canonical arguments",
+          "given": {
+            "builder": "fresh"
+          },
+          "when": {
+            "call": "reflect file()"
+          },
+          "then": {
+            "parameters": [
+              "path",
+              "status",
+              "content_type",
+              "download",
+              "filename",
+              "root"
+            ]
+          }
+        },
+        {
+          "id": "RT-S03",
+          "name": "ruby drops csv and add cors headers",
+          "given": {
+            "builder": "fresh (Ruby only; other ports assert the names never existed)"
+          },
+          "when": {
+            "call": "respond_to?(:csv), respond_to?(:add_cors_headers)"
+          },
+          "then": {
+            "both": false
+          }
+        }
+      ]
+    }
+  ]
+}

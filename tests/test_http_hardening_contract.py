@@ -252,7 +252,7 @@ class TestResponseHeaderRefusal:
         target = tmp_path / "report.txt"
         target.write_text("report")
         with pytest.raises(ValueError) as caught:
-            Response().file(str(target), download_name="report\r\n.txt")
+            Response().file(str(target), download=True, filename="report\r\n.txt")
         assert str(caught.value) == 'Invalid character in header content ["Content-Disposition"]'
 
     def test_normal_headers_and_redirects_still_work(self, tmp_path):
@@ -265,7 +265,7 @@ class TestResponseHeaderRefusal:
         assert ("location", "/login?next=/a%20b&x=1") in redirected._headers
         target = tmp_path / "report.txt"
         target.write_text("report")
-        downloaded = Response().file(str(target), download_name="report.txt")
+        downloaded = Response().file(str(target), download=True, filename="report.txt")
         assert ("content-disposition", 'attachment; filename="report.txt"') in downloaded._headers
 
 

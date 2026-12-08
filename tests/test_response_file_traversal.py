@@ -32,6 +32,17 @@ import pytest
 from tina4_python.core.response import Response
 
 
+def _served_bytes(resp):
+    """The bytes the finaliser sends: the buffered body, or - since file()
+    streams (ADR-0050) - the opened file read through, then closed."""
+    if resp._file is None:
+        return resp.content
+    try:
+        return resp._file.read()
+    finally:
+        resp._drop_file()
+
+
 @pytest.fixture()
 def confined(tmp_path, monkeypatch):
     """A project root with a public download dir and a secret beside it."""
@@ -49,7 +60,7 @@ def test_file_serves_a_file_inside_the_root(confined):
     response = Response()
     response.file("downloads/report.txt")
     assert response.status_code == 200
-    assert response.content == b"PUBLIC REPORT\n"
+    assert _served_bytes(response) == b"PUBLIC REPORT\n"
 
 
 def test_file_refuses_single_hop_escape(confined):
@@ -89,7 +100,7 @@ def test_file_serves_an_absolute_path_when_no_root_is_declared(confined):
     response = Response()
     response.file(str(outside))
     assert response.status_code == 200
-    assert response.content == b"OUTSIDE\n"
+    assert _served_bytes(response) == b"OUTSIDE\n"
 
     missing = Response()
     missing.file("/nonexistent/path/to/file.css")
@@ -102,7 +113,7 @@ def test_file_honours_an_explicit_root(confined):
     response = Response()
     response.file("report.txt", root=str(confined / "downloads"))
     assert response.status_code == 200
-    assert response.content == b"PUBLIC REPORT\n"
+    assert _served_bytes(response) == b"PUBLIC REPORT\n"
 
     escaped = Response()
     escaped.file("../secret.env", root=str(confined / "downloads"))
