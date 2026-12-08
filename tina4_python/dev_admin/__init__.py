@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from tina4_python import __version__
+from tina4_python.core.response_data import to_display_data
 # THE redaction primitive. A connection URL in a response body is a credential
 # leak exactly like one in a log line: /__dev/api/status and the system-info
 # endpoint both used to hand back TINA4_DATABASE_URL verbatim, password and all.
@@ -1102,7 +1103,7 @@ async def _api_query(request, response):
 
                 result = gql.execute(query, variables=body.get("variables", {}))
                 MessageLog.log("query", f"GraphQL: {query[:80]}", level="info")
-                return response(result)
+                return response(to_display_data(result))
             except Exception as e:
                 return response({"error": str(e)}, 400)
 
@@ -1122,7 +1123,9 @@ async def _api_query(request, response):
                 limit = int(body.get("limit", 100))
                 offset = int(body.get("offset", 0))
                 result = db.fetch(statements[0], limit=limit, offset=offset)
-                data = result.records
+                # Raw driver values (a MySQL TIME is a timedelta) are SHOWN here,
+                # so anything JSON cannot hold is displayed as text (ADR-0050).
+                data = to_display_data(result.records)
                 MessageLog.log("query", f"SQL: {statements[0][:80]}", {"rows": result.count}, level="info")
                 db.close()
                 return response({"rows": data, "count": result.count, "limit": limit, "offset": offset})
@@ -1189,7 +1192,7 @@ async def _api_table_info(request, response):
         return response({
             "table": table,
             "columns": columns,
-            "rows": sample.records,
+            "rows": to_display_data(sample.records),
             "count": sample.count,
         })
     except Exception as e:
@@ -3155,7 +3158,7 @@ async def _api_mcp_call(request, response):
         else:
             result = handler(**args)
 
-        return response({"ok": True, "name": name, "result": result})
+        return response({"ok": True, "name": name, "result": to_display_data(result)})
     except TypeError as exc:
         # Bad args shape — surface the Python error cleanly rather
         # than returning a 500. Callers see "argument X missing" etc.

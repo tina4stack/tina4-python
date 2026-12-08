@@ -39,7 +39,7 @@ async def live_endpoint(name, request, response):
     html = Frond.render_live(name, context)
     if html is None:
         return response("live fragment not registered yet: " + str(name), 404)
-    return response(html)
+    return response.html(html)
 
 
 async def push_live(name, data=None):
