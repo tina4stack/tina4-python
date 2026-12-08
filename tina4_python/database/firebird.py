@@ -647,36 +647,42 @@ class FirebirdAdapter(SqlCrudMixin, DatabaseAdapter):
         # hardcoded False for every column, so primary_key() always reported []
         # on Firebird -- which silently broke anything that introspects the key,
         # including the filterless-write guard that takes the PK out of `data`.
+        # Each key column also carries its 1-based place in the declared key
+        # (primary_key_position, ADR-0044 amendment), so PRIMARY KEY (b, a)
+        # sorts b, a. RDB$FIELD_POSITION in an index segment counts from 0.
         pk_sql = (
-            "SELECT SG.RDB$FIELD_NAME FROM RDB$INDEX_SEGMENTS SG "
+            "SELECT SG.RDB$FIELD_NAME, SG.RDB$FIELD_POSITION FROM RDB$INDEX_SEGMENTS SG "
             "JOIN RDB$RELATION_CONSTRAINTS RC ON SG.RDB$INDEX_NAME = RC.RDB$INDEX_NAME "
             "WHERE RC.RDB$CONSTRAINT_TYPE = 'PRIMARY KEY' "
-            "AND RC.RDB$RELATION_NAME = ? "
-            "ORDER BY SG.RDB$FIELD_POSITION"
+            "AND RC.RDB$RELATION_NAME = ?"
         )
-        pk_names: set[str] = set()
+        pk_positions: dict[str, int] = {}
         try:
             pk_rows = self.fetch(pk_sql, [table.upper()], limit=10000)
             for row in pk_rows.records:
                 value = row.get("rdb$field_name")
                 if value:
-                    pk_names.add(value.strip().upper())
+                    pk_positions[value.strip().upper()] = int(row["rdb$field_position"]) + 1
         except Exception:  # noqa: BLE001 - no PK is not an error
-            pk_names = set()
+            pk_positions = {}
         # Map Firebird field type codes to names
         type_map = {
             7: "SMALLINT", 8: "INTEGER", 10: "FLOAT", 12: "DATE",
             13: "TIME", 14: "CHAR", 16: "BIGINT", 27: "DOUBLE PRECISION",
             35: "TIMESTAMP", 37: "VARCHAR", 261: "BLOB",
         }
+
+        def _key(r: dict) -> str:
+            return r["rdb$field_name"].strip().upper() if r["rdb$field_name"] else ""
+
         return [
             {
                 "name": r["rdb$field_name"].strip() if r["rdb$field_name"] else "",
                 "type": type_map.get(r.get("rdb$field_type"), str(r.get("rdb$field_type", ""))),
                 "nullable": r.get("rdb$null_flag") is None,
                 "default": r.get("rdb$default_source"),
-                "primary_key": (r["rdb$field_name"].strip().upper()
-                                if r["rdb$field_name"] else "") in pk_names,
+                "primary_key": _key(r) in pk_positions,
+                "primary_key_position": pk_positions.get(_key(r)),
             }
             for r in result.records
         ]
