@@ -337,26 +337,29 @@ def test_on_delete_default_no_action_refuses_parent_delete(engine, db_for):
     assert _count(db, "fkc_noaction", "parent_id = ?", [parent.id]) == 2
 
 
-@pytest.mark.skipif("mysql" not in ENGINES, reason="[needs:mysql] set TINA4_TEST_MYSQL_URL")
-def test_mysql_constraint_leaves_exactly_one_index(db_for):
-    db = db_for("mysql")
-    assert FkcParent.create_table() is True
-    assert FkcCascade.create_table() is True
-    assert _fk_delete_rules(db, "mysql", "fkc_cascade") == ["CASCADE"]
-    # InnoDB made its own index for the constraint; it drops it once ours exists.
-    assert _indexes_on(db, "mysql", "fkc_cascade", "parent_id") == ["idx_fkc_cascade_parent_id"]
+# Defined only where the engine is configured, like every engine case here
+# (the db_engine_matrix pattern): a run without MySQL or Firebird collects
+# nothing for it instead of skipping. CI's firebird job runs the Firebird cases.
+if "mysql" in ENGINES:
+    def test_mysql_constraint_leaves_exactly_one_index(db_for):
+        db = db_for("mysql")
+        assert FkcParent.create_table() is True
+        assert FkcCascade.create_table() is True
+        assert _fk_delete_rules(db, "mysql", "fkc_cascade") == ["CASCADE"]
+        # InnoDB made its own index for the constraint; it drops it once ours exists.
+        assert _indexes_on(db, "mysql", "fkc_cascade", "parent_id") == ["idx_fkc_cascade_parent_id"]
 
 
-@pytest.mark.skipif("firebird" not in ENGINES, reason="[needs:firebird] set TINA4_TEST_FIREBIRD_URL")
-def test_firebird_constraint_raises_at_create_table(db_for):
-    db = db_for("firebird")
-    assert FkcParent.create_table() is True
-    with pytest.raises(ForeignKeyNotSupportedError, match="Firebird"):
-        FkcCascade.create_table()
-    assert not db.table_exists("fkc_cascade")
-    # The index still applies on Firebird without the constraint.
-    assert FkcPlain.create_table() is True
-    assert _indexes_on(db, "firebird", "fkc_plain", "parent_id") == ["idx_fkc_plain_parent_id"]
+if "firebird" in ENGINES:
+    def test_firebird_constraint_raises_at_create_table(db_for):
+        db = db_for("firebird")
+        assert FkcParent.create_table() is True
+        with pytest.raises(ForeignKeyNotSupportedError, match="Firebird"):
+            FkcCascade.create_table()
+        assert not db.table_exists("fkc_cascade")
+        # The index still applies on Firebird without the constraint.
+        assert FkcPlain.create_table() is True
+        assert _indexes_on(db, "firebird", "fkc_plain", "parent_id") == ["idx_fkc_plain_parent_id"]
 
 
 @pytest.mark.parametrize("engine", CONSTRAINT_ENGINES)

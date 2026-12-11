@@ -606,6 +606,21 @@ jobs:
           fi
           echo "test_firebird_identifier_and_pk RAN its cases against live Firebird (0 skipped)."
 
+      # ADR-0122: the foreign key contract's Firebird cases (index by default,
+      # index=False, idempotent CREATE INDEX in migrations, no constraint by
+      # default, the constraint opt-in raising, generated migrations). They are
+      # collected only when TINA4_TEST_FIREBIRD_URL is set, so this job is where
+      # they run; assert they ran and none skipped.
+      - name: Run Firebird foreign key contract cases (no-silent-skip guard)
+        run: |
+          set -o pipefail
+          out=$(uv run pytest tests/test_foreign_key_contract.py -k firebird -v 2>&1 | tee /dev/stderr)
+          printf '%s\n' "$out" | grep -qE "[1-9][0-9]* passed" || {
+            echo "::error::foreign key contract reported no passing Firebird cases - they did not run."; exit 1; }
+          if printf '%s\n' "$out" | grep -qE "[1-9][0-9]* skipped"; then
+            echo "::error::foreign key contract skipped Firebird cases - the live coverage did not run."; exit 1
+          fi
+
       # The driver-level live class in the shared driver suite. Its gate imports
       # firebird-driver first (the adapter's own preference order), so with the
       # driver installed and the server up it must RUN, not skip.
