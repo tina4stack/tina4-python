@@ -19,6 +19,10 @@ neither was reachable from a unit test that never touched the engine.
    returned [] on Firebird, which silently breaks anything introspecting the key,
    including the filterless-write guard that lifts the PK out of `data`.
 
+3. get_columns reported no `primary_key_position` (ADR-0044 amendment), so a
+   composite PRIMARY KEY (b, a) came back from primary_key() in table-column
+   order (a, b) instead of declared key order.
+
 The quoting half is pure string logic and needs no server, so it is asserted
 unconditionally. The introspection half needs a real Firebird and is gated on
 TINA4_TEST_FIREBIRD_URL.
@@ -111,3 +115,75 @@ class TestFirebirdLivePrimaryKey:
         # The insert path that raised "Table unknown - pk_probe" before the fix.
         assert db.insert("pk_probe", {"id": 1, "code": "A", "label": "alpha"})
         assert db.fetch("SELECT id FROM pk_probe").count == 1
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TINA4_TEST_FIREBIRD_URL"),
+    reason="[needs:firebird] TINA4_TEST_FIREBIRD_URL not set (needs a live Firebird)",
+)
+class TestFirebirdLivePrimaryKeyPosition:
+    """Real Firebird. A key declared (b, a), the reverse of table-column order."""
+
+    @pytest.fixture
+    def db(self):
+        from tina4_python.database import Database
+
+        d = Database(os.environ["TINA4_TEST_FIREBIRD_URL"], "SYSDBA", "masterkey")
+        for table in ("pk_order_probe", "pk_single_probe", "pk_table_order_probe"):
+            try:
+                d.execute(f"DROP TABLE {table}")
+            except Exception:  # noqa: BLE001 - first run has nothing to drop
+                pass
+        d.execute(
+            "CREATE TABLE pk_order_probe ("
+            "  a INTEGER NOT NULL, "
+            "  b INTEGER NOT NULL, "
+            "  val VARCHAR(20), "
+            "  PRIMARY KEY (b, a)"
+            ")"
+        )
+        d.execute("CREATE TABLE pk_single_probe (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))")
+        d.execute(
+            "CREATE TABLE pk_table_order_probe (x INTEGER NOT NULL, y INTEGER NOT NULL, PRIMARY KEY (x, y))"
+        )
+        yield d
+        for table in ("pk_order_probe", "pk_single_probe", "pk_table_order_probe"):
+            try:
+                d.execute(f"DROP TABLE {table}")
+            except Exception:  # noqa: BLE001
+                pass
+        d.close()
+
+    def test_get_columns_reports_the_declared_key_position(self, db):
+        cols = {c["name"].lower(): c for c in db.get_columns("pk_order_probe")}
+        assert list(cols) == ["a", "b", "val"], "table-column order is a, b, val"
+        assert cols["b"]["primary_key_position"] == 1
+        assert cols["a"]["primary_key_position"] == 2
+        assert cols["val"]["primary_key_position"] is None
+
+    def test_primary_key_returns_the_declared_order(self, db):
+        assert [c.lower() for c in db.primary_key("pk_order_probe")] == ["b", "a"]
+
+    def test_a_table_order_composite_key_keeps_that_order(self, db):
+        assert [c.lower() for c in db.primary_key("pk_table_order_probe")] == ["x", "y"]
+
+    def test_a_single_column_key_is_position_one(self, db):
+        cols = {c["name"].lower(): c for c in db.get_columns("pk_single_probe")}
+        assert cols["id"]["primary_key"] is True
+        assert cols["id"]["primary_key_position"] == 1
+        assert cols["name"]["primary_key"] is False
+        assert cols["name"]["primary_key_position"] is None
+        assert [c.lower() for c in db.primary_key("pk_single_probe")] == ["id"]
+
+    def test_filterless_update_uses_the_composite_key(self, db):
+        db.insert("pk_order_probe", {"a": 1, "b": 1, "val": "one"})
+        db.insert("pk_order_probe", {"a": 1, "b": 2, "val": "two"})
+        db.insert("pk_order_probe", {"a": 2, "b": 2, "val": "three"})
+        db.commit()
+        result = db.update("pk_order_probe", {"a": 1, "b": 2, "val": "changed"})
+        db.commit()
+        assert result.affected_rows == 1, "exactly the one keyed row changes"
+        rows = db.fetch("SELECT a, b, val FROM pk_order_probe ORDER BY b, a").records
+        assert [(r["val"], r["a"], r["b"]) for r in rows] == [
+            ("one", 1, 1), ("changed", 1, 2), ("three", 2, 2)
+        ]
