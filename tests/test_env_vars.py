@@ -102,17 +102,15 @@ class TestEnvFile:
 class TestHealthPath:
     """The /__health URL path is configurable via env."""
 
-    def test_default_health_path_registered(self):
-        # The server module reads TINA4_HEALTH_PATH at import-time and
-        # registers the route under that path (defaulting to /__health).
-        # Re-import the server module here to confirm the registration
-        # logic itself, even when an earlier test cleared the router.
-        import importlib
-        import tina4_python.core.server as srv
-        importlib.reload(srv)
+    def test_default_health_path_registered(self, monkeypatch):
+        # Health is a SYSTEM route since ADR-0046: it lives outside the
+        # application route table, so a cleared router cannot lose it.
+        monkeypatch.delenv("TINA4_HEALTH_PATH", raising=False)
+        from tina4_python.core import health
         from tina4_python.core.router import Router
-        paths = {r["path"] for r in Router.get_routes()}
-        assert "/__health" in paths or "/health" in paths
+        Router.clear()
+        assert health.is_system_path("/__health")
+        assert health.is_system_path("/health")
 
     def test_default_value(self, monkeypatch):
         monkeypatch.delenv("TINA4_HEALTH_PATH", raising=False)

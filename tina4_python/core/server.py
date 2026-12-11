@@ -83,11 +83,7 @@ def _refresh_cors_from_env() -> None:
 # ContextVar to signal that the current request is being served on the AI dev port
 _ai_port_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("_ai_port_ctx", default=False)
 
-# Track startup time
-# Seeded at import so `uptime` is a small, sane number even if the health
-# handler is reached before run() re-stamps it. A 0 default meant "seconds since
-# 1970" (uptime of 1.7e9) rather than "just started".
-_start_time: float = time.time()
+# Uptime lives in tina4_python.core.health on a MONOTONIC clock (ADR-0046).
 
 # ── Background tasks registry ────────────────────────────────────────────
 _background_tasks: list["BackgroundTask"] = []
@@ -744,86 +740,20 @@ def _auto_wire_i18n():
 
 
 async def _health_handler(request: Request, response: Response) -> Response:
-    """Built-in health endpoint. This is a LIVENESS probe.
+    """The liveness body, answered directly (ADR-0016, ADR-0046, ADR-0078).
 
-    Liveness answers exactly one question: can this process serve at all? The
-    answer is carried by the fact that it responded, so this handler reports 200
-    whenever it runs. A failing liveness probe tells an orchestrator to RESTART
-    the container, so the only thing it may react to is a condition a restart
-    actually fixes.
+    Liveness answers exactly one question: can this process serve at all? It
+    reports 200 whenever it runs and never reads ``data/.broken``: a route
+    error is not a reason to restart the container. Dependency health belongs
+    on readiness (``/__ready``), which withdraws traffic without a restart.
 
-    It therefore does NOT fail on a recorded route error. It used to: any
-    unhandled exception in any route writes ``data/.broken/*.broken`` from the
-    request path, and this handler returned 503 while such a file existed.
-    Nothing cleared them, so one ordinary 500 flipped health to 503 for good and
-    the file survived a restart -- a CrashLoopBackOff from a single bad request,
-    reacting to something a restart cannot repair (a route file that fails to
-    import fails again on the next boot). Route errors are still reported below
-    as diagnostics for the dev dashboard; they no longer set the status code.
-
-    Dependency health (database, cache, queue) belongs on a READINESS endpoint,
-    which withdraws traffic WITHOUT a restart. See ADR-0016.
-
-    The body is {status, uptime, framework} in all four frameworks, plus
-    ``version`` in debug only (ADR-0078: in production the exact version only
-    helps match the instance to known vulnerabilities). It used to
-    also carry ``errors`` and ``latest_error`` read from ``data/.broken``. Once
-    those stopped driving the status code they were pure diagnostics, and
-    diagnostics do not belong on a probe endpoint that should stay minimal and
-    fast. The ``.broken`` writer and the dev dashboard that reads it are both
-    unchanged; only this body dropped the keys.
+    Health and readiness are no longer application routes. They are SYSTEM
+    routes answered by ``_answer_system_route`` before CORS, rate limiting,
+    sessions, middleware and route matching - see ``tina4_python.core.health``.
     """
-    import time
+    from tina4_python.core import health
+    return response.status(200).json(health.liveness_body(__version__))
 
-    # ADR-0078: the liveness wire contract is {status, uptime, framework} in
-    # every framework; `version` is a debug-only diagnostic and must not be
-    # disclosed in production (health version disclosure hardening).
-    body = {
-        "status": "ok",
-        "uptime": round(time.time() - _start_time, 2),
-        "framework": "tina4-python",
-    }
-    if _is_dev_mode():
-        body["version"] = __version__
-    return response.status(200).json(body)
-
-
-# Register health check.
-# TINA4_HEALTH_PATH overrides the URL path. We also keep /health registered
-# under the env path; if the env path differs we register both so existing
-# probes don't break. Default "/__health" matches PHP/Ruby/Node parity.
-_HEALTH_PATH = os.environ.get("TINA4_HEALTH_PATH", "/__health")
-Router.add("GET", _HEALTH_PATH, _health_handler)
-if _HEALTH_PATH != "/health":
-    Router.add("GET", "/health", _health_handler)
-
-
-def _apply_health_path_from_env() -> None:
-    """Move the health route to TINA4_HEALTH_PATH when .env set it (ADR-0072, #143).
-
-    The route above is registered at import, before run() loads .env, so a path
-    set only in .env was never served. run() calls this after loading .env. The
-    route keeps its slot in the table, so a catch-all registered later still
-    cannot shadow it, and /health stays registered either way (ADR-0016).
-    """
-    global _HEALTH_PATH
-    configured = os.environ.get("TINA4_HEALTH_PATH", "/__health")
-    if configured == _HEALTH_PATH:
-        return
-    from tina4_python.core.router import _compile_pattern
-    routes = Router.get_routes()
-    taken = any(route["method"] == "GET" and route["path"] == configured
-                for route in routes)
-    for index, route in enumerate(routes):
-        if route["handler"] is _health_handler and route["path"] == _HEALTH_PATH:
-            if taken:
-                # /health, or an app route of the same path, already answers.
-                del routes[index]
-            else:
-                route["path"] = configured
-                route["pattern"], route["param_names"], route["param_types"] = _compile_pattern(configured)
-            break
-    _HEALTH_PATH = configured
 
 # Frond live blocks: re-render a registered {% live %} fragment on demand.
 # Always on (production too) - the poll/sse client fetches this; auth re-applies
@@ -2559,6 +2489,45 @@ class DispatchContext:
         self.route = None
 
 
+async def _stage_system_route(ctx: DispatchContext) -> Response | None:
+    """Answer health and readiness with framework transport only (ADR-0046).
+
+    FIRST, before the session load, CORS, rate limiting, every middleware and
+    route matching: no application code can turn a probe into a 503 or shadow
+    it. The request id, the security headers and the request log are the only
+    things that touch a system route, and none of them can change its status.
+    """
+    from tina4_python.core import health
+    if health.system_path_of(ctx.request) is None:
+        return None
+    import time as _time
+    from tina4_python.debug.error_overlay import is_debug_mode
+    ctx.req_start = _time.perf_counter()
+    ctx.is_dev = is_debug_mode()
+    await health.answer(ctx.request, ctx.response, __version__)
+    _apply_security_headers(ctx.request, ctx.response)
+    _strip_head_body(ctx)
+    await asyncio.to_thread(_log_request, ctx)
+    return ctx.response
+
+
+async def _stage_load_session(ctx: DispatchContext) -> None:
+    """Load the session, off the event loop.
+
+    Session LOAD reads the backend (Redis/Valkey/memcached/MongoDB do a
+    blocking socket round-trip; the file backend a blocking file read).
+    Offload it so it does not freeze the loop - the handler was threaded for
+    the same reason (ADR-0074), but only the handler was. The Session and its
+    backend connection are request-local, so a worker thread adds no
+    cross-request sharing. A system route never gets here.
+    """
+    from tina4_python.frond.engine import set_request_session
+    await asyncio.to_thread(_init_session, ctx.request)
+    # form_token() binds each token to this request's session (CSRF).
+    set_request_session(ctx.request.session)
+    return None
+
+
 async def _stage_cors_preflight(ctx: DispatchContext) -> Response | None:
     """Answer a CORS preflight.
 
@@ -2722,6 +2691,8 @@ async def _stage_global_middleware_pre(ctx: DispatchContext) -> Response | None:
 #: Stages that run before route matching, in order. The first to return a
 #: Response answers the request AS IS - no HEAD strip, no finalize.
 _PRE_MATCH_STAGES = (
+    _stage_system_route,
+    _stage_load_session,
     _stage_cors_preflight,
     _stage_rate_limit,
     _stage_start_timer,
@@ -2996,17 +2967,10 @@ def _stage_dev_inspector_capture(ctx: DispatchContext) -> None:
     return None
 
 
-def _stage_request_log(ctx: DispatchContext) -> None:
-    """Emit the per-request log line (v3.13.14).
-
-    The dev dashboard's RequestInspector above only feeds the /__dev UI - it
-    never reached stdout, so ``tina4 serve`` printed the startup banner then
-    went silent even as requests flowed. This lands on stdout (docker logs /
-    k8s) like every other log. On by default in dev; opt in in production via
-    TINA4_LOG_REQUESTS, to avoid the per-request overhead.
-    """
+def _log_request(ctx: DispatchContext) -> None:
+    """The per-request log line; shared by the request-log stage and the system tier."""
     if not _request_logging_enabled(ctx.is_dev):
-        return None
+        return
     try:
         import time as _time
         elapsed_ms = round((_time.perf_counter() - ctx.req_start) * 1000, 3)
@@ -3016,6 +2980,18 @@ def _stage_request_log(ctx: DispatchContext) -> None:
         )
     except Exception:
         pass
+
+
+def _stage_request_log(ctx: DispatchContext) -> None:
+    """Emit the per-request log line (v3.13.14).
+
+    The dev dashboard's RequestInspector above only feeds the /__dev UI - it
+    never reached stdout, so ``tina4 serve`` printed the startup banner then
+    went silent even as requests flowed. This lands on stdout (docker logs /
+    k8s) like every other log. On by default in dev; opt in in production via
+    TINA4_LOG_REQUESTS, to avoid the per-request overhead.
+    """
+    _log_request(ctx)
     return None
 
 
@@ -3111,6 +3087,19 @@ def _stage_session_save(ctx: DispatchContext) -> None:
     return None
 
 
+def _strip_head_body(ctx: DispatchContext) -> None:
+    """Empty a HEAD response's body, keeping the Content-Length the GET would send."""
+    if ctx.request.method.upper() != "HEAD":
+        return
+
+    body = ctx.response.content if ctx.response.content is not None else b""
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    if body:
+        ctx.response.header("Content-Length", str(len(body)))
+        ctx.response.content = b""
+
+
 def _stage_head_strip(ctx: DispatchContext) -> None:
     """RFC 9110 s9.3.2: a HEAD response MUST NOT include content.
 
@@ -3123,15 +3112,7 @@ def _stage_head_strip(ctx: DispatchContext) -> None:
     because it streams and has no single exit. ADR-0011 keeps the OUTCOME
     shared and the mechanism idiomatic per runtime.
     """
-    if ctx.request.method.upper() != "HEAD":
-        return None
-
-    body = ctx.response.content if ctx.response.content is not None else b""
-    if isinstance(body, str):
-        body = body.encode("utf-8")
-    if body:
-        ctx.response.header("Content-Length", str(len(body)))
-        ctx.response.content = b""
+    _strip_head_body(ctx)
     return None
 
 
@@ -3230,16 +3211,6 @@ async def handle(request: Request) -> Response:
     from tina4_python.frond.engine import set_request_session, reset_request_session
     session_token = set_request_session(None)
     try:
-        # Session LOAD reads the backend (Redis/Valkey/memcached/MongoDB do a
-        # blocking socket round-trip; the file backend a blocking file read).
-        # Offload it so it does not freeze the loop — the handler was threaded
-        # for the same reason (ADR-0074), but only the handler was. The Session
-        # and its backend connection are request-local, so a worker thread adds
-        # no cross-request sharing.
-        await asyncio.to_thread(_init_session, request)
-        # form_token() binds each token to this request's session (CSRF).
-        set_request_session(request.session)
-
         response = Response()
         response.csp_nonce = request_nonce
         response.header("x-request-id", request_id)
@@ -3336,7 +3307,6 @@ def _load_project_env() -> None:
     """
     from tina4_python.dotenv import load_env
     load_env(override=False)
-    _apply_health_path_from_env()
     _refresh_cors_from_env()
 
 
@@ -3728,9 +3698,8 @@ async def _handle_lifespan(receive, send):
     while True:
         msg = await receive()
         if msg["type"] == "lifespan.startup":
-            import time
-            global _start_time
-            _start_time = time.time()
+            from tina4_python.core import health as _health
+            _health.mark_started()
             lifespan_shutdown = asyncio.Event()
             lifespan_executor, lifespan_runners = _spin_up_background_tasks(
                 lifespan_shutdown
@@ -4612,9 +4581,6 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     ``tina4 serve`` launch gate, host/port resolution, the pidfile, the banner
     and the server loop itself.
     """
-    global _start_time
-    _start_time = time.time()
-
     # Refuse to boot with v3.11 / v2 era un-prefixed env vars set.
     _check_legacy_env_vars()
 
@@ -4664,6 +4630,17 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     except RateLimitConfigError as exc:
         print(f"\n  {exc}\n", file=sys.stderr)
         sys.exit(1)
+
+    # The health and readiness paths and the readiness deadline are resolved
+    # once, here, after .env (ADR-0046). An invalid or colliding value stops the
+    # boot: a probe pointed at a path nobody serves fails quietly in production.
+    from tina4_python.core import health as _health
+    try:
+        _health.configure()
+    except _health.SystemRouteError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
+    _health.mark_started()
 
     # Install a top-level exception hook so uncaught exceptions bubbling
     # out of anything (a route handler, a background task, the event
@@ -4721,6 +4698,13 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     # after app discovery so collisions fail loudly rather than overwrite.
     from tina4_python.sso import Sso as _Sso
     _Sso.mount_configured()
+    # A route on an exact health/readiness path could never run: the system
+    # tier answers those paths first (ADR-0046). Refuse it at boot instead.
+    conflicts = _health.reserved_conflicts(Router.get_routes())
+    if conflicts:
+        print(f"\n  These routes claim a reserved health/readiness path and can never run: "
+              f"{', '.join(conflicts)}. Move them to another path.\n", file=sys.stderr)
+        sys.exit(1)
     route_count = len(Router.get_routes())
     Log.info(f"Discovered {route_count} routes")
 
