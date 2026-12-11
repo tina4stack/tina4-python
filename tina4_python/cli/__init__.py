@@ -51,7 +51,14 @@ FIELD_TYPE_MAP = {
     "text":     {"orm": "TextField",     "sql": "TEXT",    "default": "''"},
     "datetime": {"orm": "DateTimeField", "sql": "TIMESTAMP", "default": "NULL"},
     "blob":     {"orm": "BlobField",     "sql": "BLOB",    "default": "NULL"},
+    # tina4: ADR-0122 - <column>:fk:<Model>[:<action>]; see _parse_fk_specs.
+    "fk":       {"orm": "ForeignKeyField", "sql": "INTEGER", "default": "NULL"},
 }
+
+# The fourth part of an fk field spec: the ON DELETE action, which is also the
+# opt-in to a real FOREIGN KEY constraint (ADR-0122).
+FK_ACTIONS = {"cascade": "cascade", "set_null": "set null",
+              "restrict": "restrict", "no_action": "no action"}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
@@ -152,10 +159,97 @@ def _parse_fields(fields_str: str) -> list[tuple[str, str]]:
         part = part.strip()
         if ":" in part:
             name, typ = part.split(":", 1)
-            result.append((name.strip(), typ.strip().lower()))
+            typ = typ.strip().lower()
+            if typ == "fk" or typ.startswith("fk:"):
+                typ = "fk"  # the model and action are read by _parse_fk_specs
+            result.append((name.strip(), typ))
         elif part:
             result.append((part.strip(), "string"))
     return result
+
+
+def _parse_fk_specs(fields_str: str) -> dict[str, tuple[str, str | None]]:
+    """``author_id:fk:Author[:cascade]`` -> ``{"author_id": ("Author", "cascade")}``.
+
+    tina4: ADR-0122. The model keeps its case. The optional fourth part is the
+    ON DELETE action and the opt-in to a real constraint: cascade, set_null,
+    restrict or no_action. Anything else - or a missing model - raises
+    ValueError, so the generator can refuse before it writes a file.
+    """
+    specs: dict[str, tuple[str, str | None]] = {}
+    for part in (fields_str or "").split(","):
+        bits = [b.strip() for b in part.strip().split(":")]
+        if len(bits) >= 2 and bits[1].lower() == "fk":
+            specs[bits[0]] = _parse_fk_spec(part.strip(), bits)
+    return specs
+
+
+def _parse_fk_spec(part: str, bits: list[str]) -> tuple[str, str | None]:
+    """``(Model, action or None)`` for one ``col:fk:Model[:action]`` part."""
+    if len(bits) < 3 or not bits[2]:
+        raise ValueError(f"'{part}': an fk field needs a model, e.g. {bits[0]}:fk:Author")
+    extra = bits[3:]
+    if not extra:
+        return bits[2], None
+    key = extra[0].lower()
+    if key not in FK_ACTIONS or len(extra) > 1:
+        raise ValueError(
+            f"'{part}': unknown foreign key action '{extra[0]}'; "
+            f"use one of: {', '.join(FK_ACTIONS)}"
+        )
+    return bits[2], FK_ACTIONS[key]
+
+
+def _fk_field_line(fname: str, model: str, action: str | None) -> str:
+    """The model-file line for an fk field spec."""
+    opts = f', constraint=True, on_delete="{action}"' if action else ""
+    return f'    {fname} = ForeignKeyField(to="{model}"{opts})'
+
+
+def _fk_parent_setup(fk_specs: dict, model: str) -> tuple[str, str]:
+    """Imports and setup lines a generated test needs so the referenced tables of
+    every opted-in fk exist before this model's create_table() (ADR-0122: a
+    missing referenced table makes create_table() return False)."""
+    parents = sorted({m for m, action in (fk_specs or {}).values() if action and m != model})
+    imports = "".join(f"from src.orm.{m} import {m}\n" for m in parents)
+    setup = "".join(f"        {m}.create_table()\n" for m in parents)
+    return imports, setup
+
+
+def _fk_migration_sql(table: str, fields: list, fk_specs: dict) -> tuple[list[str], str]:
+    """The CREATE TABLE clauses and the trailing index statements for every fk
+    field (tina4: ADR-0122). Every fk column is indexed; a spec with an action
+    also gets ``FOREIGN KEY ... REFERENCES`` to the table ``generate model
+    <Model>`` would create. Warns when no migration creates that table yet."""
+    from tina4_python.database.indexes import fk_index_name
+    clauses, indexes = [], []
+    for fname, (model, action) in fk_specs.items():
+        if (fname, "fk") not in fields:
+            continue
+        ref_table = _resolve_table(model, {})
+        if action:
+            on_delete = "" if action == "no action" else f" ON DELETE {action.upper()}"
+            clauses.append(f"    FOREIGN KEY ({fname}) REFERENCES {ref_table} (id){on_delete}")
+        indexes.append(f"CREATE INDEX IF NOT EXISTS {fk_index_name(table, fname)} ON {table} ({fname});")
+        if ref_table != table and not _migration_creates_table(ref_table):
+            print(f"  ! {fname} references {ref_table}, and no migration creates it yet. "
+                  f"Generate {model} first, or this migration will fail on "
+                  f"PostgreSQL, MySQL and MSSQL.")
+    return clauses, ("\n\n" + "\n".join(indexes)) if indexes else ""
+
+
+def _migration_creates_table(table: str) -> bool:
+    """True when a migration in ./migrations already creates ``table``."""
+    folder = Path("migrations")
+    if not folder.is_dir():
+        return False
+    pattern = re.compile(rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{re.escape(table)}\b", re.IGNORECASE)
+    for f in folder.glob("*.sql"):
+        if f.name.endswith(".down.sql"):
+            continue
+        if pattern.search(f.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
 
 
 # Called without --fields, the generators fall back to a single `name` string
@@ -1881,6 +1975,11 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
     and emit their own broader test instead.
     """
     fields = _fields_or_default(flags.get("fields", ""))
+    try:
+        fk_specs = _parse_fk_specs(flags.get("fields", ""))
+    except ValueError as e:
+        print(f"  ✗ {e}")
+        return
     table = _resolve_table(name, flags, announce=True)
 
     # Determine which ORM field types we need to import
@@ -1902,6 +2001,9 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
     ]
     for fname, ftype in fields:
         info = FIELD_TYPE_MAP.get(ftype, FIELD_TYPE_MAP["string"])
+        if ftype == "fk" and fname in fk_specs:
+            field_lines.append(_fk_field_line(fname, *fk_specs[fname]))
+            continue
         field_lines.append(f"    {fname} = {info['orm']}()")
     field_lines.append("    # tina4:edit  add relationships here (e.g. author = ForeignKeyField(to=Author))")
     field_lines.append("    created_at = DateTimeField()")
@@ -1933,7 +2035,7 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
 
     # Co-emit a real SQLite roundtrip test next to the model.
     if emit_test:
-        _emit_model_test(name, table, fields)
+        _emit_model_test(name, table, fields, fk_specs)
 
 
 def _gen_route(name: str, flags: dict, *, emit_test: bool = True):
@@ -2167,6 +2269,11 @@ def _gen_crud(name: str, flags: dict):
     # The table name (singular, e.g. "product"; reserved words pluralised, e.g.
     # "orders") is the canonical path: the model declares table_name "<table>",
     # AutoCrud serves /api/<table>, and the page route + gate test key off it.
+    try:
+        fk_specs = _parse_fk_specs(flags.get("fields", ""))
+    except ValueError as e:
+        print(f"  ✗ {e}")
+        return
     table = _resolve_table(name, flags)
     is_public = bool(flags.get("public"))
 
@@ -2189,7 +2296,8 @@ def _gen_crud(name: str, flags: dict):
 
     # 4. Test — secure-by-default gate test (behavioural, real TestClient),
     #    keyed off the table so it imports the page route + hits /api/<table>.
-    _gen_test(table, {"model": name, "secure_writes": True, "public": is_public})
+    _gen_test(table, {"model": name, "secure_writes": True, "public": is_public,
+                      "fk_specs": fk_specs})
 
     print(f"\n  CRUD generation complete for {name}.")
     print(f"  Run: tina4python migrate")
@@ -2302,6 +2410,11 @@ def _gen_migration(name: str, flags: dict = None, *,
 
     # Build SQL columns from fields
     fields = fields_override or _parse_fields(flags.get("fields", ""))
+    try:
+        fk_specs = _parse_fk_specs(flags.get("fields", ""))
+    except ValueError as e:
+        print(f"  ✗ {e}")
+        return
     is_create = name.startswith("create_") or fields_override is not None
 
     # A `create_*_view` name is a VIEW, not a table. Emitting a runnable
@@ -2333,6 +2446,9 @@ def _gen_migration(name: str, flags: dict = None, *,
             col_lines.append(f"    {fname} {info['sql']}{default}")
         col_lines.append("    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
+        fk_clauses, index_sql = _fk_migration_sql(table, fields, fk_specs)
+        col_lines += fk_clauses
+
         # ADR-0063: `tina4:edit` marker between the last column and the closing
         # paren, placed OUTSIDE the comma-joined column list so the SQL stays
         # valid. Points a first-time user at where to add columns beyond the
@@ -2342,6 +2458,7 @@ def _gen_migration(name: str, flags: dict = None, *,
             + ",\n".join(col_lines)
             + "\n    -- tina4:edit  add columns beyond id + created_at\n);"
         )
+        up_sql += index_sql
         down_sql = f"DROP TABLE IF EXISTS {table};"
     else:
         up_sql = (f"-- tina4:edit  write the UP migration SQL\n"
@@ -2488,6 +2605,7 @@ def _gen_test(name: str, flags: dict = None):
             "from tina4_python.orm.model import bind_database\n"
             "from tina4_python.test_client import TestClient\n"
             "from src.orm.__MODEL__ import __MODEL__\n"
+            "__FK_IMPORTS__"
             "import src.routes.__MODULE__  # noqa: F401 — importing registers the routes\n"
             "\n"
             "\n"
@@ -2501,6 +2619,7 @@ def _gen_test(name: str, flags: dict = None):
             "\n"
             "    def setup_method(self, _method):\n"
             '        bind_database(Database("sqlite:///test___SNAKE__.db"))\n'
+            "__FK_SETUP__"
             "        __MODEL__.create_table()\n"
             "\n"
             "    def test_list___SNAKE___is_public(self):\n"
@@ -2511,8 +2630,11 @@ def _gen_test(name: str, flags: dict = None):
             "\n"
             "__WRITE_POS__"
         )
+        fk_imports, fk_setup = _fk_parent_setup(flags.get("fk_specs"), model)
         content = (
-            gate_template.replace("__WRITE_NEG__", write_neg)
+            gate_template.replace("__FK_IMPORTS__", fk_imports)
+            .replace("__FK_SETUP__", fk_setup)
+            .replace("__WRITE_NEG__", write_neg)
             .replace("__WRITE_POS__", write_pos)
             .replace("__POSTURE__", "open (--public)" if flags.get("public") else "gated")
             .replace("__NAME__", name)
@@ -2634,10 +2756,11 @@ def _sample_literal(field_type: str) -> str:
         "bool": "True", "boolean": "True",
         "datetime": '"2020-01-01 00:00:00"',
         "blob": 'b"x"',
+        "fk": "None",   # NULL references nothing, so it is valid with or without the constraint
     }.get((field_type or "string").lower(), '"sample"')
 
 
-def _emit_model_test(model: str, table: str, fields: list) -> None:
+def _emit_model_test(model: str, table: str, fields: list, fk_specs: dict | None = None) -> None:
     """model → real SQLite roundtrip (create / read back / missing → None)."""
     # Reuse the single DEFAULT_FIELDS constant rather than re-stating the literal,
     # so the co-emitted test can never describe a shape the model does not have.
@@ -2660,6 +2783,7 @@ def _emit_model_test(model: str, table: str, fields: list) -> None:
         "from tina4_python.database import Database\n"
         "from tina4_python.orm.model import bind_database\n"
         "from src.orm.__MODEL__ import __MODEL__\n"
+        "__FK_IMPORTS__"
         "\n"
         "\n"
         "class Test__MODEL__Model:\n"
@@ -2667,6 +2791,7 @@ def _emit_model_test(model: str, table: str, fields: list) -> None:
         "\n"
         "    def setup_method(self, _method):\n"
         '        bind_database(Database("sqlite:///test___TABLE___model.db"))\n'
+        "__FK_SETUP__"
         "        __MODEL__.create_table()\n"
         "\n"
         "    def test_create_and_read_back(self):\n"
@@ -2680,8 +2805,11 @@ def _emit_model_test(model: str, table: str, fields: list) -> None:
         "    def test_find_missing_returns_none(self):\n"
         "        assert __MODEL__.find_by_id(999999) is None\n"
     )
+    fk_imports, fk_setup = _fk_parent_setup(fk_specs, model)
     content = (
         content.replace("__PAYLOAD__", payload)
+        .replace("__FK_IMPORTS__", fk_imports)
+        .replace("__FK_SETUP__", fk_setup)
         .replace("__VALUE_ASSERT__", value_assert)
         .replace("__MODEL__", model)
         .replace("__TABLE__", table)
