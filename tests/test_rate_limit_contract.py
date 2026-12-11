@@ -311,8 +311,10 @@ def test_token_bucket_vectors_replay():
 
 def test_a_rejected_attempt_consumes_no_token(start):
     server = start(TINA4_RATE_LIMIT="1", TINA4_RATE_WINDOW="1")
-    first = time.monotonic()
     assert server.request("GET", "/rl/page")[0] == 200
+    # Timed from the answer, not the send: the token was taken before it, so a
+    # slow (loaded) server cannot make the wait look too short.
+    first = time.monotonic()
     refused = 0
     while time.monotonic() - first < 0.6:
         status = server.request("GET", "/rl/page")[0]
@@ -376,11 +378,29 @@ def test_the_429_has_exact_bytes_and_headers(start):
     assert rl.denied_body(decision) == example["body"].encode()
 
 
+def _raw_head(server, path: str) -> tuple[bytes, bytes]:
+    """HEAD over a raw socket, read to EOF: http.client never reads a HEAD body,
+    so it cannot see one the server wrongly sends."""
+    with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
+        sock.sendall(f"HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode())
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return head, rest
+
+
 def test_a_head_429_has_no_body(start):
     server = start(TINA4_RATE_LIMIT="1")
     assert server.request("HEAD", "/rl/page")[0] == 200
-    status, headers, body = server.request("HEAD", "/rl/page")
-    assert status == 429 and body == b""
+    head, rest = _raw_head(server, "/rl/page")
+    lines = head.decode().split("\r\n")
+    headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
+    assert lines[0].split(" ")[1] == "429"
+    assert rest == b"", f"a HEAD 429 carried a body: {rest[:80]!r}"
     assert headers["retry-after"].isdigit() and headers["cache-control"] == "no-store"
     assert headers["x-ratelimit-remaining"] == "0"
 
