@@ -193,11 +193,11 @@ class TestMiddlewareDefinitionOrder:
         class Mw:
             @staticmethod
             def after_zebra(req, resp):
-                return req, resp
+                return None
 
             @staticmethod
             def after_apple(req, resp):
-                return req, resp
+                return None
 
         assert Middleware._discover_methods(Mw, "after_") == [
             "after_zebra", "after_apple"
@@ -291,7 +291,7 @@ class TestMiddlewareThrow:
             @staticmethod
             def after_log(req, resp):
                 ran.append("log")
-                return req, resp
+                return None
 
         route = {"handler": None, "middleware": [Mw]}
         req, resp = _run_after_middleware(_make_request(), Response(), route)
@@ -317,7 +317,7 @@ class TestAfterOn4xxRule:
             def after_headers(req, resp):
                 ran.append("after")
                 resp.header("x-audited", "yes")
-                return req, resp
+                return None
 
         route = {"handler": None, "middleware": [Mw]}
         req, resp, skip = _run_before_middleware(_make_request(), Response(), route)
