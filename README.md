@@ -423,8 +423,13 @@ class AuthCheck:
     @staticmethod
     def before_auth(request, response):
         if "authorization" not in request.headers:
-            return request, response("Unauthorized", 401)
-        return request, response
+            return response("Unauthorized", 401)   # a Response answers and stops
+        return None                                # nothing continues
+
+    @staticmethod
+    def after_stamp(request, response):
+        response.header("X-Served-By", "tina4")
+        return None                                # an after hook keeps the response this way
 
 @middleware(AuthCheck)
 @get("/protected")

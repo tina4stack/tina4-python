@@ -83,9 +83,9 @@ class AuthRequired:
         # a Frond form token, which any page with {{ form_token() }} hands to
         # anonymous visitors. Only an identity token is a login.
         if not is_identity_payload(payload):
-            return request, response.json({"error": "Unauthorized"}, 401)
+            return response.json({"error": "Unauthorized"}, 401)   # a Response answers and stops
         request.user = payload
-        return request, response
+        return None                                              # nothing continues
 
 @middleware(AuthRequired)
 @get("/me")
