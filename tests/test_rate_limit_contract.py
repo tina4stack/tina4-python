@@ -30,6 +30,7 @@ import uuid
 import pytest
 
 from tina4_python.core import rate_limiter as rl
+from tina4_python.core.rate_limit_redis import REDIS_SCRIPT
 from tina4_python.core.request import TrustedProxyConfigError, _extract_ip, parse_trusted_proxies
 
 FIXTURE = json.loads((pathlib.Path(__file__).parent / "fixtures" / "rate_limit_contract.json").read_text(encoding="utf-8"))
@@ -467,6 +468,8 @@ def test_two_coordinators_share_one_redis_quota():
     lab = _lab("TINA4_TEST_REDIS_URL")
     prefix = f"t49-{uuid.uuid4().hex[:8]}"
     url = _url_for(lab, prefix=prefix)
+    # The shared provider sends the fixture's script byte for byte (all four frameworks do).
+    assert REDIS_SCRIPT == FIXTURE["algorithm"]["redis_script"]
     first, second = rl.RateLimitCoordinator(_policy(url, 5)), rl.RateLimitCoordinator(_policy(url, 5))
     try:
         allowed = [(first if n % 2 else second).consume("ip:203.0.113.9").allowed for n in range(8)]
