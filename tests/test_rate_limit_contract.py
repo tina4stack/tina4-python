@@ -579,6 +579,9 @@ class Relay:
                 client, _ = self.listener.accept()
             except OSError:
                 return
+            if self.listener.fileno() == -1:
+                client.close()
+                return
             upstream = socket.create_connection(self.target, timeout=5)
             self.sockets += [client, upstream]
             for a, b in ((client, upstream), (upstream, client)):
@@ -602,6 +605,12 @@ class Relay:
                     pass
 
     def close(self):
+        # shutdown() first: on Linux a close() from another thread does not wake
+        # a blocked accept(), and the listener would keep accepting.
+        try:
+            self.listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.listener.close()
         for handle in self.sockets:
             try:
