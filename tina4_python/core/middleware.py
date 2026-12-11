@@ -37,16 +37,14 @@ Usage::
 
 Zero dependencies — stdlib only.
 """
-import json
 import os
-import re
 import time
 import logging
 import threading
-from typing import NamedTuple
 from urllib.parse import urlparse
 
 from tina4_python.core.rate_limiter import RateLimiter  # noqa: F401 — re-export for backward compat
+from tina4_python.core.cors_policy import CorsConfigError, CorsPolicy, resolve_cors_policy  # noqa: F401
 from tina4_python.core.response import Response
 
 
@@ -320,156 +318,6 @@ def _cors_warn_once(reason: str, message: str) -> None:
         logging.getLogger("tina4").warning(message)
 
 
-_CORS_DEFAULTS = {
-    "TINA4_CORS_METHODS": ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
-    "TINA4_CORS_HEADERS": ("Content-Type", "Authorization", "X-Request-ID"),
-    "TINA4_CORS_EXPOSE_HEADERS": ("X-Request-ID",),
-}
-_CORS_MAX_AGE_LIMIT = 9007199254740991  # the largest integer every runtime holds exactly
-_CORS_TRUE = ("true", "1", "yes", "on")
-_CORS_FALSE = ("false", "0", "no", "off")
-# RFC 9110 s5.6.2: a method or a field name is a token.
-_TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
-
-
-class CorsConfigError(ValueError):
-    """A TINA4_CORS_* setting holds a value that cannot work (ADR-0048).
-
-    Raised at startup, never per request, with a message naming the setting.
-    """
-
-
-class CorsPolicy(NamedTuple):
-    """The one CORS policy a server runs with, resolved once at startup."""
-    origins: tuple = ()
-    methods: tuple = _CORS_DEFAULTS["TINA4_CORS_METHODS"]
-    headers: tuple = _CORS_DEFAULTS["TINA4_CORS_HEADERS"]
-    expose_headers: tuple = _CORS_DEFAULTS["TINA4_CORS_EXPOSE_HEADERS"]
-    credentials: bool = False
-    max_age: int = 86400
-
-
-def _cors_list(key: str, raw: str) -> list:
-    """A comma-separated string or a JSON array of strings, each trimmed.
-
-    An empty element is an error rather than something dropped quietly: it is
-    usually a typo, and the operator should see it before the browser does.
-    """
-    text = raw.strip()
-    if text.startswith("["):
-        try:
-            items = json.loads(text)
-        except ValueError:
-            raise CorsConfigError(f"{key}={raw!r} is not valid: a list in [...] must be a JSON array of strings.")
-        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
-            raise CorsConfigError(f"{key}={raw!r} is not valid: a list in [...] must be a JSON array of strings.")
-    else:
-        items = text.split(",")
-    values = [item.strip() for item in items]
-    if any(value == "" for value in values):
-        raise CorsConfigError(f"{key}={raw!r} is not valid: it has an empty entry. Remove the extra comma.")
-    return values
-
-
-def _cors_origin(raw: str) -> str | None:
-    """``scheme://host[:port]`` for a configured origin, or None when it is not one."""
-    if raw in ("*", "null"):
-        return raw
-    if "*" in raw:
-        return None
-    try:
-        parsed = urlparse(raw)
-        port = parsed.port
-    except ValueError:
-        return None
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None \
-            or parsed.password is not None or parsed.path not in ("", "/") or parsed.query \
-            or parsed.fragment or parsed.params or "?" in raw or "#" in raw:
-        return None
-    host = parsed.hostname.lower()
-    if ":" in host:
-        host = f"[{host}]"
-    if port is None or (scheme, port) in (("http", 80), ("https", 443)):
-        return f"{scheme}://{host}"
-    return f"{scheme}://{host}:{port}"
-
-
-def resolve_cors_policy(environ=None) -> CorsPolicy:
-    """Read and validate the six TINA4_CORS_* settings (ADR-0048).
-
-    Called once at startup, after ``.env`` is loaded. A value that cannot work
-    raises ``CorsConfigError`` naming the setting, so the server never starts
-    with a policy the operator did not ask for. An unset key, or one that is
-    empty, takes its default.
-    """
-    environ = os.environ if environ is None else environ
-
-    def raw(key):
-        value = environ.get(key)
-        return None if value is None or value.strip() == "" else value
-
-    origins = []
-    if raw("TINA4_CORS_ORIGINS") is not None:
-        for entry in _cors_list("TINA4_CORS_ORIGINS", raw("TINA4_CORS_ORIGINS")):
-            origin = _cors_origin(entry)
-            if origin is None:
-                raise CorsConfigError(
-                    f"TINA4_CORS_ORIGINS entry {entry!r} is not an origin: write it as "
-                    f"scheme://host[:port] (http or https, no path, query or wildcard host), "
-                    f"or null, or '*' on its own.")
-            if origin not in origins:
-                origins.append(origin)
-        if "*" in origins and len(origins) > 1:
-            raise CorsConfigError(
-                f"TINA4_CORS_ORIGINS={raw('TINA4_CORS_ORIGINS')!r} is not valid: '*' allows every origin "
-                f"and must be the only entry. List the origins, or use '*' alone.")
-
-    def tokens(key, what):
-        value = raw(key)
-        if value is None:
-            return _CORS_DEFAULTS[key]
-        items = _cors_list(key, value)
-        for item in items:
-            if not _TOKEN.match(item) or (key == "TINA4_CORS_EXPOSE_HEADERS" and item == "*"):
-                raise CorsConfigError(f"{key} entry {item!r} is not {what}.")
-        unique = []
-        for item in items:
-            if item.lower() not in (seen.lower() for seen in unique):
-                unique.append(item)
-        return tuple(unique)
-
-    methods = tokens("TINA4_CORS_METHODS", "an HTTP method name")
-    headers = tokens("TINA4_CORS_HEADERS", "a header name")
-    expose = tokens("TINA4_CORS_EXPOSE_HEADERS", "a header name ('*' is not accepted here)")
-
-    credentials = False
-    if raw("TINA4_CORS_CREDENTIALS") is not None:
-        flag = raw("TINA4_CORS_CREDENTIALS").strip().lower()
-        if flag not in _CORS_TRUE + _CORS_FALSE:
-            raise CorsConfigError(
-                f"TINA4_CORS_CREDENTIALS={raw('TINA4_CORS_CREDENTIALS')!r} is not valid: set it to true or false.")
-        credentials = flag in _CORS_TRUE
-
-    max_age = 86400
-    if raw("TINA4_CORS_MAX_AGE") is not None:
-        digits = raw("TINA4_CORS_MAX_AGE").strip()
-        if not (digits.isascii() and digits.isdigit()) or int(digits) > _CORS_MAX_AGE_LIMIT:
-            raise CorsConfigError(
-                f"TINA4_CORS_MAX_AGE={raw('TINA4_CORS_MAX_AGE')!r} is not valid: set it to a whole "
-                f"number of seconds, 0 or more.")
-        max_age = int(digits)
-
-    if credentials and origins == ["*"]:
-        raise CorsConfigError(
-            "TINA4_CORS_ORIGINS='*' with TINA4_CORS_CREDENTIALS=true cannot work: the Fetch Standard "
-            "refuses Access-Control-Allow-Origin: * on a credentialed request. List the exact origins "
-            "instead, e.g. TINA4_CORS_ORIGINS=https://app.example.com, or set TINA4_CORS_CREDENTIALS=false.")
-
-    return CorsPolicy(tuple(origins), methods, headers, expose, credentials, max_age)
-
-
-
 class CorsMiddleware:
     """CORS handler — reads config from env, injects headers.
 
@@ -656,11 +504,7 @@ class CorsMiddleware:
         response.header("access-control-allow-methods", self.methods)
         response.header("access-control-allow-headers", self.headers)
         response.header("access-control-max-age", self.max_age)
-        # What browser code may read off the ACTUAL response (ADR-0048). On a
-        # preflight the field means nothing, so it is left off.
-        expose = getattr(self, "expose_headers", "")
-        if expose and not self.is_preflight(request):
-            response.header("access-control-expose-headers", expose)
+        self._expose(request, response)
 
         if self.credentials:
             if origin == "*":
@@ -675,6 +519,13 @@ class CorsMiddleware:
                 response.header("access-control-allow-credentials", "true")
 
         return response
+
+    def _expose(self, request, response) -> None:
+        """What browser code may read off the ACTUAL response (ADR-0048). On a
+        preflight the field means nothing, so it is left off."""
+        expose = getattr(self, "expose_headers", "")
+        if expose and not self.is_preflight(request):
+            response.header("access-control-expose-headers", expose)
 
     @staticmethod
     def _vary_origin(response) -> None:
