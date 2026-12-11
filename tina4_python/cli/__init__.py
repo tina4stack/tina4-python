@@ -212,6 +212,28 @@ def _fk_parent_setup(fk_specs: dict, model: str) -> tuple[str, str]:
     return imports, setup
 
 
+def _fk_migration_sql(table: str, fields: list, fk_specs: dict) -> tuple[list[str], str]:
+    """The CREATE TABLE clauses and the trailing index statements for every fk
+    field (tina4: ADR-0122). Every fk column is indexed; a spec with an action
+    also gets ``FOREIGN KEY ... REFERENCES`` to the table ``generate model
+    <Model>`` would create. Warns when no migration creates that table yet."""
+    from tina4_python.database.indexes import fk_index_name
+    clauses, indexes = [], []
+    for fname, (model, action) in fk_specs.items():
+        if (fname, "fk") not in fields:
+            continue
+        ref_table = _resolve_table(model, {})
+        if action:
+            on_delete = "" if action == "no action" else f" ON DELETE {action.upper()}"
+            clauses.append(f"    FOREIGN KEY ({fname}) REFERENCES {ref_table} (id){on_delete}")
+        indexes.append(f"CREATE INDEX IF NOT EXISTS {fk_index_name(table, fname)} ON {table} ({fname});")
+        if ref_table != table and not _migration_creates_table(ref_table):
+            print(f"  ! {fname} references {ref_table}, and no migration creates it yet. "
+                  f"Generate {model} first, or this migration will fail on "
+                  f"PostgreSQL, MySQL and MSSQL.")
+    return clauses, ("\n\n" + "\n".join(indexes)) if indexes else ""
+
+
 def _migration_creates_table(table: str) -> bool:
     """True when a migration in ./migrations already creates ``table``."""
     folder = Path("migrations")
@@ -2420,28 +2442,8 @@ def _gen_migration(name: str, flags: dict = None, *,
             col_lines.append(f"    {fname} {info['sql']}{default}")
         col_lines.append("    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
-        # tina4: ADR-0122 - every fk column is indexed; a fourth part in the
-        # spec opts in to a real FOREIGN KEY with that ON DELETE action. The
-        # referenced table is the one `generate model <Model>` would create.
-        from tina4_python.database.indexes import fk_index_name
-        index_lines = []
-        for fname, ftype in fields:
-            if ftype != "fk" or fname not in fk_specs:
-                continue
-            model, action = fk_specs[fname]
-            ref_table = _resolve_table(model, {})
-            if action:
-                clause = f"    FOREIGN KEY ({fname}) REFERENCES {ref_table} (id)"
-                if action != "no action":
-                    clause += f" ON DELETE {action.upper()}"
-                col_lines.append(clause)
-            index_lines.append(
-                f"CREATE INDEX IF NOT EXISTS {fk_index_name(table, fname)} ON {table} ({fname});"
-            )
-            if ref_table != table and not _migration_creates_table(ref_table):
-                print(f"  ! {fname} references {ref_table}, and no migration creates it yet. "
-                      f"Generate {model} first, or this migration will fail on "
-                      f"PostgreSQL, MySQL and MSSQL.")
+        fk_clauses, index_sql = _fk_migration_sql(table, fields, fk_specs)
+        col_lines += fk_clauses
 
         # ADR-0063: `tina4:edit` marker between the last column and the closing
         # paren, placed OUTSIDE the comma-joined column list so the SQL stays
@@ -2452,8 +2454,7 @@ def _gen_migration(name: str, flags: dict = None, *,
             + ",\n".join(col_lines)
             + "\n    -- tina4:edit  add columns beyond id + created_at\n);"
         )
-        if index_lines:
-            up_sql += "\n\n" + "\n".join(index_lines)
+        up_sql += index_sql
         down_sql = f"DROP TABLE IF EXISTS {table};"
     else:
         up_sql = (f"-- tina4:edit  write the UP migration SQL\n"

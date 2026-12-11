@@ -21,6 +21,7 @@ import pytest
 from tests.db_engine_matrix import engines as _matrix
 from tina4_python.cli import _gen_model
 from tina4_python.database import Database
+from tina4_python.database.indexes import fk_index_name
 from tina4_python.migration import Migration
 from tina4_python.orm import (
     ORM,
@@ -258,6 +259,16 @@ def test_create_index_if_not_exists_is_idempotent_in_migrations(engine, db_for, 
     applied = Migration(db, str(folder)).migrate()
     assert len(applied) == 2
     assert _indexes_on(db, engine, "fkc_mig", "parent_id") == ["idx_fkc_mig_parent_id"]
+
+
+def test_index_name_follows_the_fixture_rule():
+    # foreign_key_contract.json index_name: the same bytes in all four frameworks
+    # (PHP and Ruby pin the same long-form hash).
+    assert fk_index_name("fkc_plain", "parent_id") == "idx_fkc_plain_parent_id"
+    assert fk_index_name("public.posts", "user_id") == "idx_public_posts_user_id"
+    long = fk_index_name("customer_subscription_billing_history_entries", "billing_account_reference_id")
+    assert long == "idx_customer_subscription_billing_history_entries_bill_0ec3003f"
+    assert len(long) == 63
 
 
 # ── fk-constraint-opt-in ────────────────────────────────────────────────────

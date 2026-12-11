@@ -20,13 +20,29 @@ _MAX_INDEX_NAME = 63
 # Engines that accept CREATE INDEX IF NOT EXISTS. The rest get a catalogue check.
 _NATIVE_IF_NOT_EXISTS = ("sqlite", "postgresql", "postgres")
 
-# CREATE INDEX IF NOT EXISTS <name> ON <table> (...) - the migration form.
+# CREATE INDEX IF NOT EXISTS <name> ON <table> (...) - the migration form. The
+# index and table may be bare, "quoted", [bracketed] or `backticked`.
+_IDENT = r"[\"\[`]?([\w.]+)[\"\]`]?"
 CREATE_INDEX_IF_NOT_EXISTS_RE = re.compile(
-    r"^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+"
-    r"(?:\"([^\"]+)\"|\[([^\]]+)\]|`([^`]+)`|(\w+))\s+ON\s+"
-    r"(?:\"([^\"]+)\"|\[([^\]]+)\]|`([^`]+)`|([\w.]+))",
+    rf"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+{_IDENT}\s+ON\s+{_IDENT}",
     re.IGNORECASE,
 )
+
+# Catalogue lookups for the engines without IF NOT EXISTS on an index:
+# engine -> (SQL counting the index, params from (table, index)).
+_CATALOGUE = {
+    "mysql": ("SELECT COUNT(*) AS n FROM information_schema.statistics "
+              "WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
+              lambda table, index: [table.split(".")[-1], index]),
+    "mssql": ("SELECT COUNT(*) AS n FROM sys.indexes WHERE object_id = OBJECT_ID(?) AND name = ?",
+              lambda table, index: [table, index]),
+    "firebird": ("SELECT COUNT(*) AS n FROM RDB$INDICES WHERE RDB$INDEX_NAME = ?",
+                 lambda table, index: [index.upper()]),
+}
+
+
+def _engine(db) -> str:
+    return (db.get_database_type() or "").lower()
 
 
 def fk_index_name(table: str, column: str) -> str:
@@ -44,35 +60,21 @@ def fk_index_name(table: str, column: str) -> str:
 
 
 def index_exists(db, table: str, index: str) -> bool:
-    """True when the engine's catalogue already holds ``index`` on ``table``."""
-    engine = (db.get_database_type() or "").lower()
-    bare = table.split(".")[-1]
-    if engine == "mysql":
-        sql = ("SELECT COUNT(*) AS n FROM information_schema.statistics "
-               "WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?")
-        params = [bare, index]
-    elif engine == "mssql":
-        sql = "SELECT COUNT(*) AS n FROM sys.indexes WHERE object_id = OBJECT_ID(?) AND name = ?"
-        params = [table, index]
-    elif engine == "firebird":
-        sql = "SELECT COUNT(*) AS n FROM RDB$INDICES WHERE RDB$INDEX_NAME = ?"
-        params = [index.upper()]
-    elif engine in ("postgresql", "postgres"):
-        sql = "SELECT COUNT(*) AS n FROM pg_indexes WHERE indexname = ?"
-        params = [index.lower()]
-    else:
-        sql = "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND name = ?"
-        params = [index]
-    row = db.fetch_one(sql, params)
-    if not row:
-        return False
-    return int(next(iter(row.values())) or 0) > 0
+    """True when the catalogue of a MySQL, MSSQL or Firebird database already
+    holds ``index`` on ``table``. (PostgreSQL and SQLite never need to ask:
+    they take ``IF NOT EXISTS``.)"""
+    sql, params = _CATALOGUE[_engine(db)]
+    row = db.fetch_one(sql, params(table, index))
+    return bool(row) and int(next(iter(row.values())) or 0) > 0
+
+
+def _needs_catalogue_check(db) -> bool:
+    return _engine(db) not in _NATIVE_IF_NOT_EXISTS
 
 
 def create_index_sql(engine: str, index: str, table_sql: str, column: str) -> str:
     """The CREATE INDEX statement for ``engine`` (IF NOT EXISTS where it parses)."""
-    engine = (engine or "").lower()
-    guard = "IF NOT EXISTS " if engine in _NATIVE_IF_NOT_EXISTS else ""
+    guard = "IF NOT EXISTS " if (engine or "").lower() in _NATIVE_IF_NOT_EXISTS else ""
     return f"CREATE INDEX {guard}{index} ON {table_sql} ({column})"
 
 
@@ -81,10 +83,9 @@ def ensure_index(db, table: str, table_sql: str, column: str, index: str) -> boo
 
     Returns True when a statement ran, False when the index already existed.
     """
-    engine = (db.get_database_type() or "").lower()
-    if engine not in _NATIVE_IF_NOT_EXISTS and index_exists(db, table, index):
+    if _needs_catalogue_check(db) and index_exists(db, table, index):
         return False
-    db.execute(create_index_sql(engine, index, table_sql, column))
+    db.execute(create_index_sql(_engine(db), index, table_sql, column))
     return True
 
 
@@ -94,22 +95,14 @@ def skip_create_index(db, stmt: str) -> str | None:
     index (MySQL, MSSQL, Firebird). None means run the statement, after
     :func:`rewrite_create_index` has dropped the ``IF NOT EXISTS``.
     """
-    engine = (db.get_database_type() or "").lower()
-    if engine in _NATIVE_IF_NOT_EXISTS:
-        return None
-    m = CREATE_INDEX_IF_NOT_EXISTS_RE.match(stmt)
-    if not m:
-        return None
-    index = next(g for g in m.groups()[1:5] if g)
-    table = next(g for g in m.groups()[5:9] if g)
-    if index_exists(db, table, index):
-        return f"Index {index} already exists on {table}, skipping CREATE INDEX"
+    m = CREATE_INDEX_IF_NOT_EXISTS_RE.match(stmt) if _needs_catalogue_check(db) else None
+    if m and index_exists(db, m.group(2), m.group(1)):
+        return f"Index {m.group(1)} already exists on {m.group(2)}, skipping CREATE INDEX"
     return None
 
 
 def rewrite_create_index(db, stmt: str) -> str:
     """Drop ``IF NOT EXISTS`` from a CREATE INDEX on an engine that can't parse it."""
-    engine = (db.get_database_type() or "").lower()
-    if engine in _NATIVE_IF_NOT_EXISTS or not CREATE_INDEX_IF_NOT_EXISTS_RE.match(stmt):
+    if not _needs_catalogue_check(db) or not CREATE_INDEX_IF_NOT_EXISTS_RE.match(stmt):
         return stmt
     return re.sub(r"\bIF\s+NOT\s+EXISTS\s+", "", stmt, count=1, flags=re.IGNORECASE)
