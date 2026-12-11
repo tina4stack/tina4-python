@@ -1542,6 +1542,12 @@ class ResponseCache:
         """
         if "*" in _vary_fields(response):
             return False
+        # A page carrying a form token bound to the visitor's CSRF cookie is
+        # never stored, whatever its headers say: every later visitor would be
+        # handed the first visitor's token and get 403 (ADR-0119 s6).
+        from tina4_python.core import csrf_cookie
+        if csrf_cookie.in_use():
+            return False
         directives = _cache_control_tokens(response)
         if directives & {"no-store", "private", "no-cache"}:
             return False

@@ -68,6 +68,7 @@ def test_the_pipeline_declares_its_stages_in_order():
         "_stage_dev_toolbar_inject",
         "_stage_dev_inspector_capture",
         "_stage_request_log",
+        "_stage_csrf_cookie",
         "_stage_session_save",
         "_stage_head_strip",
     ], "head_strip is LAST or the toolbar puts a body back into a HEAD response"
