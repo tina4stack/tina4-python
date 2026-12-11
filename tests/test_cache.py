@@ -401,7 +401,8 @@ class TestXCacheHeaders:
         resp = make_response()
         cache.before_cache(req, resp)
         resp_out = make_response(body='{"v": 1}', status_code=200)
-        _, after = cache.after_cache(req, resp_out)
+        cache.after_cache(req, resp_out)  # an after hook changes the response in place
+        after = resp_out
         assert header_of(after, "X-Cache") == "MISS"
         assert header_of(after, "X-Cache-TTL") == "60"
 
@@ -422,7 +423,8 @@ class TestXCacheHeaders:
         resp = make_response()
         cache.before_cache(req, resp)
         resp_out = make_response(body="x", status_code=200)
-        _, after = cache.after_cache(req, resp_out)
+        cache.after_cache(req, resp_out)  # an after hook changes the response in place
+        after = resp_out
         assert header_of(after, "Cache-Control") is None
 
     def test_route_ttl_reflected_in_header(self):
@@ -431,7 +433,8 @@ class TestXCacheHeaders:
         resp = make_response()
         cache.before_cache(req, resp)
         resp_out = make_response(body="x", status_code=200)
-        _, after = cache.after_cache(req, resp_out)
+        cache.after_cache(req, resp_out)  # an after hook changes the response in place
+        after = resp_out
         assert header_of(after, "X-Cache") == "MISS"
         assert header_of(after, "X-Cache-TTL") == "42"
 
@@ -442,7 +445,8 @@ class TestXCacheHeaders:
         resp = make_response()
         cache.before_cache(req, resp)
         resp_out = make_response(body="missing", status_code=404)
-        _, after = cache.after_cache(req, resp_out)
+        cache.after_cache(req, resp_out)  # an after hook changes the response in place
+        after = resp_out
         assert header_of(after, "X-Cache") is None
 
     def test_headers_on_real_framework_response(self):
@@ -457,7 +461,8 @@ class TestXCacheHeaders:
         handler_resp = Response()(  # call to populate body/content
             {"hello": "world"}, 200
         )
-        _, after = cache.after_cache(req, handler_resp)
+        cache.after_cache(req, handler_resp)  # an after hook changes the response in place
+        after = handler_resp
         miss_headers = dict(after.build_headers())
         assert miss_headers[b"X-Cache"] == b"MISS"
         assert miss_headers[b"X-Cache-TTL"] == b"60"

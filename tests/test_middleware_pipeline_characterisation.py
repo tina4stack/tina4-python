@@ -78,12 +78,12 @@ class OrderedHooks:
     @staticmethod
     def after_zulu(request, response):
         TRACE.append("after_zulu")
-        return request, response
+        return None
 
     @staticmethod
     def after_alpha(request, response):
         TRACE.append("after_alpha")
-        return request, response
+        return None
 
 
 class FirstRegistered:
@@ -128,7 +128,7 @@ class AfterOnDeny:
     @staticmethod
     def after_mark(request, response):
         TRACE.append("after_mark")
-        return request, response
+        return None
 
 
 class ThrowingBefore:
@@ -147,7 +147,7 @@ class ThrowingAfterThenAnother:
     @staticmethod
     def after_survivor(request, response):
         TRACE.append("after_survivor")
-        return request, response
+        return None
 
 
 class BaseHooks:
@@ -173,7 +173,7 @@ class RouteScoped:
     @staticmethod
     def after_route(request, response):
         TRACE.append("after_route")
-        return request, response
+        return None
 
 
 class ReturnsResponseObject:
@@ -234,7 +234,7 @@ class TrailingHook:
     @staticmethod
     def after_trailing(request, response):
         TRACE.append("after_trailing")
-        return request, response
+        return None
 
 
 @pytest.fixture(autouse=True)

@@ -2050,17 +2050,13 @@ async def _before_pass(request: Request, response: Response, route: dict,
     order of ``route["middleware"]``); within a class, ``before_*`` methods
     run in DEFINITION order, not ``dir()`` alphabetical order.
 
-    Return-value contract: exactly the table in
-    ``Middleware.apply_hook_result`` — a Response object short-circuits and
-    BECOMES the response at any status, a ``(request, response)`` pair rebinds
-    and continues, ``False`` short-circuits (403 if the response is still
-    default), ``None`` continues. One implementation, shared with the
-    ``Middleware`` orchestrator, so the two public entry points cannot drift.
-
-    Also retained: a LEGACY COMPAT path where a response status >= 400
-    short-circuits even when the hook returned ``None``. It stays because real
-    middleware takes that shape, but it is NOT the main mechanism — a status
-    test cannot express a 3xx redirect.
+    Return-value contract: the BEFORE table, ``Middleware.apply_before_result``
+    (ADR-0045 as amended): a Response object answers at any status, ``False``
+    stops (403 if the response is still default), ``None`` and the framework's
+    own ``(request, response)`` pair continue without rebinding, and after
+    either a response at 400 or more stops - a fail-closed rule. Anything else
+    is a logged protocol error and a clean 500. One implementation, shared with
+    the ``Middleware`` orchestrator, so the two entry points cannot drift.
 
     Resilience (M2): each method call is wrapped — a method that THROWS is
     logged and converted to a clean 500, and the handler is skipped.
@@ -2082,12 +2078,9 @@ async def _before_pass(request: Request, response: Response, route: dict,
                 response = Middleware.middleware_500(response, _mw_inst, _attr_name, _err, request)
                 skip = True
                 break
-            request, response, skip = Middleware.apply_hook_result(_mw_result, request, response)
+            response, skip = Middleware.apply_before_result(
+                _mw_result, request, response, _mw_inst, _attr_name)
             if skip:
-                break
-            # Legacy compat path — see the docstring.
-            if response.status_code >= 400:
-                skip = True
                 break
         if skip:
             break
@@ -2111,9 +2104,10 @@ async def _after_pass(request: Request, response: Response, route: dict,
     frameworks follow this same rule. There is deliberately no >= 400 legacy
     path here — that would stop the after chain on every error response.
 
-    Return-value contract: the same ``Middleware.apply_hook_result`` table as
-    the before pass. An after hook that returns a Response object or ``False``
-    short-circuits the remaining after hooks.
+    Return-value contract: the AFTER table, ``Middleware.apply_after_result``
+    (ADR-0045): a Response replaces the current one, ``None`` keeps it, and
+    anything else (``False`` and the pair included) is a logged protocol error
+    and a clean 500. The after chain never stops on a return value.
 
     Resilience (M2): each after_* call is wrapped — a method that THROWS is
     logged and converted to a clean 500; remaining after_* still run.
@@ -2130,11 +2124,8 @@ async def _after_pass(request: Request, response: Response, route: dict,
             except Exception as _err:
                 response = Middleware.middleware_500(response, _mw_inst, _attr_name, _err, request)
                 continue
-            request, response, _short_circuit = Middleware.apply_hook_result(
-                _mw_result, request, response
-            )
-            if _short_circuit:
-                return request, response
+            response = Middleware.apply_after_result(
+                _mw_result, request, response, _mw_inst, _attr_name)
     return request, response
 
 
@@ -2713,7 +2704,9 @@ async def _stage_global_middleware_pre(ctx: DispatchContext) -> Response | None:
     if not skip:
         return None
 
-    await _run_after_middleware_async(ctx.request, ctx.response, pre_route, include_globals=False)
+    # An after hook may REPLACE the response (ADR-0045), so keep what it returns.
+    ctx.request, ctx.response = await _run_after_middleware_async(
+        ctx.request, ctx.response, pre_route, include_globals=False)
     # A pre-match refusal answers before the response stages run.
     _apply_security_headers(ctx.request, ctx.response)
     return ctx.response
@@ -3111,6 +3104,16 @@ def _stage_session_save(ctx: DispatchContext) -> None:
     return None
 
 
+def _stage_csrf_cookie(ctx: DispatchContext) -> None:
+    """Set the signed CSRF cookie a cookie-bound form token needs, and mark the
+    response as never cacheable (ADR-0119). Runs after every after-hook, so a
+    Cache-Control a route or middleware set cannot reopen the page to caches."""
+    from tina4_python.auth import _resolve_secret
+    from tina4_python.core import csrf_cookie
+    csrf_cookie.apply(ctx.request, ctx.response, _resolve_secret())
+    return None
+
+
 def _stage_head_strip(ctx: DispatchContext) -> None:
     """RFC 9110 s9.3.2: a HEAD response MUST NOT include content.
 
@@ -3164,6 +3167,7 @@ _RESPONSE_STAGES = (
     _stage_dev_toolbar_inject,
     _stage_dev_inspector_capture,
     _stage_request_log,
+    _stage_csrf_cookie,
     _stage_session_save,
     _stage_head_strip,
 )
@@ -3228,7 +3232,9 @@ async def handle(request: Request) -> Response:
     request_nonce = generate_nonce()
     set_current_nonce(request_nonce)
     from tina4_python.frond.engine import set_request_session, reset_request_session
+    from tina4_python.core import csrf_cookie
     session_token = set_request_session(None)
+    csrf_cookie_token = csrf_cookie.begin_request(request)
     try:
         # Session LOAD reads the backend (Redis/Valkey/memcached/MongoDB do a
         # blocking socket round-trip; the file backend a blocking file read).
@@ -3273,6 +3279,7 @@ async def handle(request: Request) -> Response:
         clear_request_id()
         clear_current_nonce()
         reset_request_session(session_token)
+        csrf_cookie.end_request(csrf_cookie_token)
 
 def asgi(root_dir: str = "src"):
     """Build the ASGI application, with routes discovered.

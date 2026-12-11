@@ -2521,18 +2521,22 @@ class {name}:
     def before_{snake}(request, response):
         """Runs before the route handler.
 
-        Return (request, response) to continue, or
-        return (request, response("error", 401)) to block.
+        Return nothing to continue, return response("error", 401) to answer
+        and stop, or return False to refuse with a 403.
         """
         # tina4:edit  guard the request here (auth check, rate limit, headers)
-        Log.info(f"{name}: {{request.method}} {{request.url}}")
-        return request, response
+        Log.info(f"{name}: {{request.method}} {{request.path}}")
+        return None
 
     @staticmethod
     def after_{snake}(request, response):
-        """Runs after the route handler."""
+        """Runs after the route handler.
+
+        Change the response in place and return nothing, or return a new
+        Response to replace it. Any other return value is a 500.
+        """
         # tina4:edit  inject headers or audit the response here
-        return request, response
+        return None
 '''
     _write_text(path, content, encoding="utf-8")
     print(f"  ✓ Created {path}")
@@ -2893,10 +2897,10 @@ def _emit_middleware_test(name: str, snake: str) -> None:
         "        assert skip is False            # the scaffold does not block the handler\n"
         "        assert response.status_code < 400\n"
         "\n"
-        "    def test_after_runs_and_returns_the_pair(self):\n"
+        "    def test_after_keeps_the_response(self):\n"
         '        route = {"middleware": [__NAME__]}\n'
         "        request, response = _run_after_middleware(_request(), Response(), route)\n"
-        "        assert request is not None and response is not None\n"
+        "        assert response.status_code < 400  # an after hook outside its table is a 500\n"
     )
     content = content.replace("__NAME__", name).replace("__SNAKE__", snake)
     _write_test(snake, content)
