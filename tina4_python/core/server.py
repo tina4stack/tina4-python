@@ -2425,6 +2425,10 @@ def _render_negotiated_error(request: Request, response: Response, status_code: 
     generic ``"Internal Server Error"`` (CWE-209 -- the real exception never
     reaches the client), so callers pass no message there.
     """
+    # The error replaces the representation, not the response: the old body's
+    # Content-Disposition goes, every other field set so far (a cookie, the
+    # request id, security and CORS headers) stays. Same rule in all four.
+    response._drop_representation_fields()
     _wants_json = getattr(request, "wants_json", None) if request is not None else None
     if callable(_wants_json) and _wants_json():
 
