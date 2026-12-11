@@ -727,6 +727,8 @@ class CsrfMiddleware:
           enforces that the token's ``type`` claim is ``"form"`` — a non-form
           JWT presented in the formToken slot is rejected.
         - If token payload has session_id, verifies it matches request.session.session_id.
+        - If token payload has csrf_cookie (a visitor with no session, ADR-0119),
+          verifies the signed tina4_csrf cookie and that its value matches.
         - Returns 403 with response.error("CSRF_INVALID", ...) on failure.
     """
 
@@ -857,6 +859,22 @@ class CsrfMiddleware:
                 "Invalid or missing form token",
                 403,
             )
+
+        # A token rendered for a visitor with no session is bound to the signed
+        # tina4_csrf cookie (ADR-0119): it passes only with a cookie the server
+        # signed whose value matches the token's binding.
+        from tina4_python.core import csrf_cookie
+        if csrf_cookie.BINDING_CLAIM in payload:
+            cookies = getattr(request, "cookies", None) or {}
+            if not csrf_cookie.binding_holds(payload.get(csrf_cookie.BINDING_CLAIM),
+                                             cookies.get(csrf_cookie.COOKIE_NAME), secret):
+                return request, response.error(
+                    "CSRF_INVALID",
+                    "Invalid or missing form token",
+                    403,
+                )
+            if not payload.get("session_id"):
+                return request, response
 
         # Session binding, fail closed: see _csrf_session_binding_holds.
         if not _csrf_session_binding_holds(payload.get("session_id"),
