@@ -23,6 +23,16 @@ The type of what a handler returns decides the response, never its contents, and
 - The dev admin shows raw driver values (a MySQL `TIME`, a `timedelta`) with a display-only conversion; a response never does.
 - The response cache now replays a cached entry with the content type it was stored with.
 
+### Breaking: a bad shutdown timeout stops the boot (ADR-0047)
+
+- **`TINA4_SHUTDOWN_TIMEOUT` must be a positive number of seconds.** `0`, a negative number, or anything that is not a plain decimal (`abc`, `30s`, `1e3`, `Infinity`) now stops the boot with a message naming the variable. It used to log a warning and drain for 30 seconds. Migrate: set a positive number (fractions are fine, `7.5`), or remove the variable for the 30-second default.
+- **The timeout is the whole shutdown budget, split in two.** In-flight requests drain for `timeout - reserve`; the hooks, the database close and the final log flush then get a guaranteed reserve of `min(5s, timeout / 4)`, so a slow request can no longer eat the cleanup time. With the default 30s, requests drain for 25s. uvicorn's `timeout_graceful_shutdown` is now `ceil(drain)` (it was `round(timeout)`), and hypercorn's `graceful_timeout` is the drain.
+
+### Added
+
+- **`on_shutdown(callback)`** (`from tina4_python import on_shutdown`) runs a function, sync or async, when the process shuts down gracefully. Hooks run once, newest first, before Tina4 closes its own resources, so the database is still open; one that raises is logged and the next still runs. It returns a handle whose `remove()` takes the registration back, and registering once shutdown has started raises. `shutting_down()` says whether it has started. Both work on the built-in server and under uvicorn/hypercorn (from the ASGI lifespan).
+- Shutdown logs the same events in all four frameworks: `shutdown_started`, `shutdown_timeout` (the drain deadline cut work off), `shutdown_resource_error` and `shutdown_completed outcome=drained|forced`.
+
 ### Changed
 
 - A connect failure the database driver itself calls a timeout ("timeout expired", "timed out") is now reported as the Tina4 connect-timeout error naming `TINA4_DATABASE_CONNECT_TIMEOUT`, even when it arrives before the bound (libpq times itself on the wall clock). PHP already did this; the driver's error is kept as the cause.

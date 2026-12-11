@@ -100,6 +100,7 @@ from tina4_python.core.server import (  # noqa: E402, F401
     asgi,
 )
 from tina4_python.core.events import on, emit, once, off  # noqa: E402, F401
+from tina4_python.core.shutdown import on_shutdown, shutting_down  # noqa: E402, F401
 from tina4_python.env import Env  # noqa: E402, F401
 
 # ── OPTIONAL (lazy) — public name -> (submodule, attribute) ──
