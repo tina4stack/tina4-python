@@ -64,10 +64,15 @@ above are already protected — you write nothing extra.
 
 ## Smart Response Types
 
-The framework infers what you want:
-- Return an **object/dict** → JSON response with `Content-Type: application/json`
-- Return a **string** → HTML response
-- Return a **number** → status code only
+A handler's return value picks the representation by its type (ADR-0050); nothing is guessed
+from the content:
+- Return a **dict**, a **list**, an ORM model or a `DatabaseResult` → strict JSON
+  (`Content-Type: application/json`)
+- Return a **string** → `text/plain; charset=utf-8`, even when it looks like HTML. Use
+  `response.html(...)` or `response.render(...)` for markup
+- Return **bytes** → `application/octet-stream`
+- Return a **number** or a **bool** → a JSON value (`return 404` is the body `404`, never a status)
+- Return **nothing** → the response as the handler left it, or 204 when it never touched it
 - Call `response.render("template.twig", data)` → Frond template rendering
 - Call `response.redirect("/path")` → HTTP redirect
 - Call `response.file("path/to/file")` → file download
