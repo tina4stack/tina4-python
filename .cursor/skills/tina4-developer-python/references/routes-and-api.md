@@ -128,9 +128,14 @@ class AuthCheck:
         # a Frond form token, which any page with {{ form_token() }} hands to
         # anonymous visitors. Only an identity token is a login.
         if not is_identity_payload(payload):
-            return request, response.json({"error": "Unauthorized"}, 401)
+            return response.json({"error": "Unauthorized"}, 401)   # a Response answers and stops
         request.user = payload
-        return request, response
+        return None                                              # nothing continues
+
+    @staticmethod
+    def after_stamp(request, response):                  # after_* — runs after the handler
+        response.header("X-Served-By", "tina4")
+        return None                                      # keep the response (changed in place)
 
 @middleware(AuthCheck)
 @get("/protected")
@@ -138,9 +143,18 @@ async def protected(request, response):
     return response({"secret": "data"})
 ```
 
-A middleware hook returns `(request, response)`. Returning a response with a non-2xx status
-short-circuits the route. When a route carries custom middleware, the framework assumes the
-middleware handles auth and does not additionally apply the default Bearer gate.
+What a hook returns decides what happens next (ADR-0045):
+
+- `before_*`: return a `Response` to answer and stop (any status, so a redirect works too),
+  `False` to refuse with a 403, or `None` to continue. Returning `(request, response)` also
+  continues, but it does not swap objects: change the request and response in place. A
+  response left at 400 or more after the hook stops the chain. Anything else is a logged 500.
+- `after_*`: change the response in place and return `None`, or return a `Response` to replace
+  it. Returning `(request, response)`, `False` or anything else is a logged 500. Every
+  `after_*` runs, whatever an earlier one returned.
+
+Middleware is additive: it never changes a route's auth requirement. Write routes stay
+Bearer-gated (open one with `@noauth()`), and GET routes stay public unless `@secured()`.
 
 ## Swagger / OpenAPI
 
