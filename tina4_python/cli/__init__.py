@@ -51,7 +51,14 @@ FIELD_TYPE_MAP = {
     "text":     {"orm": "TextField",     "sql": "TEXT",    "default": "''"},
     "datetime": {"orm": "DateTimeField", "sql": "TIMESTAMP", "default": "NULL"},
     "blob":     {"orm": "BlobField",     "sql": "BLOB",    "default": "NULL"},
+    # tina4: ADR-0122 - <column>:fk:<Model>[:<action>]; see _parse_fk_specs.
+    "fk":       {"orm": "ForeignKeyField", "sql": "INTEGER", "default": "NULL"},
 }
+
+# The fourth part of an fk field spec: the ON DELETE action, which is also the
+# opt-in to a real FOREIGN KEY constraint (ADR-0122).
+FK_ACTIONS = {"cascade": "cascade", "set_null": "set null",
+              "restrict": "restrict", "no_action": "no action"}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
@@ -152,10 +159,61 @@ def _parse_fields(fields_str: str) -> list[tuple[str, str]]:
         part = part.strip()
         if ":" in part:
             name, typ = part.split(":", 1)
-            result.append((name.strip(), typ.strip().lower()))
+            typ = typ.strip().lower()
+            if typ == "fk" or typ.startswith("fk:"):
+                typ = "fk"  # the model and action are read by _parse_fk_specs
+            result.append((name.strip(), typ))
         elif part:
             result.append((part.strip(), "string"))
     return result
+
+
+def _parse_fk_specs(fields_str: str) -> dict[str, tuple[str, str | None]]:
+    """``author_id:fk:Author[:cascade]`` -> ``{"author_id": ("Author", "cascade")}``.
+
+    tina4: ADR-0122. The model keeps its case. The optional fourth part is the
+    ON DELETE action and the opt-in to a real constraint: cascade, set_null,
+    restrict or no_action. Anything else - or a missing model - raises
+    ValueError, so the generator can refuse before it writes a file.
+    """
+    specs: dict[str, tuple[str, str | None]] = {}
+    for part in (fields_str or "").split(","):
+        bits = [b.strip() for b in part.strip().split(":")]
+        if len(bits) < 2 or bits[1].lower() != "fk":
+            continue
+        if len(bits) < 3 or not bits[2]:
+            raise ValueError(f"'{part.strip()}': an fk field needs a model, e.g. {bits[0]}:fk:Author")
+        action = None
+        if len(bits) > 3:
+            key = bits[3].lower()
+            if key not in FK_ACTIONS or len(bits) > 4:
+                raise ValueError(
+                    f"'{part.strip()}': unknown foreign key action '{bits[3]}'; "
+                    f"use one of: {', '.join(FK_ACTIONS)}"
+                )
+            action = FK_ACTIONS[key]
+        specs[bits[0]] = (bits[2], action)
+    return specs
+
+
+def _fk_field_line(fname: str, model: str, action: str | None) -> str:
+    """The model-file line for an fk field spec."""
+    opts = f', constraint=True, on_delete="{action}"' if action else ""
+    return f'    {fname} = ForeignKeyField(to="{model}"{opts})'
+
+
+def _migration_creates_table(table: str) -> bool:
+    """True when a migration in ./migrations already creates ``table``."""
+    folder = Path("migrations")
+    if not folder.is_dir():
+        return False
+    pattern = re.compile(rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{re.escape(table)}\b", re.IGNORECASE)
+    for f in folder.glob("*.sql"):
+        if f.name.endswith(".down.sql"):
+            continue
+        if pattern.search(f.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
 
 
 # Called without --fields, the generators fall back to a single `name` string
@@ -1881,6 +1939,11 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
     and emit their own broader test instead.
     """
     fields = _fields_or_default(flags.get("fields", ""))
+    try:
+        fk_specs = _parse_fk_specs(flags.get("fields", ""))
+    except ValueError as e:
+        print(f"  ✗ {e}")
+        return
     table = _resolve_table(name, flags, announce=True)
 
     # Determine which ORM field types we need to import
@@ -1902,6 +1965,9 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
     ]
     for fname, ftype in fields:
         info = FIELD_TYPE_MAP.get(ftype, FIELD_TYPE_MAP["string"])
+        if ftype == "fk" and fname in fk_specs:
+            field_lines.append(_fk_field_line(fname, *fk_specs[fname]))
+            continue
         field_lines.append(f"    {fname} = {info['orm']}()")
     field_lines.append("    # tina4:edit  add relationships here (e.g. author = ForeignKeyField(to=Author))")
     field_lines.append("    created_at = DateTimeField()")
@@ -2302,6 +2368,11 @@ def _gen_migration(name: str, flags: dict = None, *,
 
     # Build SQL columns from fields
     fields = fields_override or _parse_fields(flags.get("fields", ""))
+    try:
+        fk_specs = _parse_fk_specs(flags.get("fields", ""))
+    except ValueError as e:
+        print(f"  ✗ {e}")
+        return
     is_create = name.startswith("create_") or fields_override is not None
 
     # A `create_*_view` name is a VIEW, not a table. Emitting a runnable
@@ -2333,6 +2404,29 @@ def _gen_migration(name: str, flags: dict = None, *,
             col_lines.append(f"    {fname} {info['sql']}{default}")
         col_lines.append("    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
+        # tina4: ADR-0122 - every fk column is indexed; a fourth part in the
+        # spec opts in to a real FOREIGN KEY with that ON DELETE action. The
+        # referenced table is the one `generate model <Model>` would create.
+        from tina4_python.database.indexes import fk_index_name
+        index_lines = []
+        for fname, ftype in fields:
+            if ftype != "fk" or fname not in fk_specs:
+                continue
+            model, action = fk_specs[fname]
+            ref_table = _resolve_table(model, {})
+            if action:
+                clause = f"    FOREIGN KEY ({fname}) REFERENCES {ref_table} (id)"
+                if action != "no action":
+                    clause += f" ON DELETE {action.upper()}"
+                col_lines.append(clause)
+            index_lines.append(
+                f"CREATE INDEX IF NOT EXISTS {fk_index_name(table, fname)} ON {table} ({fname});"
+            )
+            if ref_table != table and not _migration_creates_table(ref_table):
+                print(f"  ! {fname} references {ref_table}, and no migration creates it yet. "
+                      f"Generate {model} first, or this migration will fail on "
+                      f"PostgreSQL, MySQL and MSSQL.")
+
         # ADR-0063: `tina4:edit` marker between the last column and the closing
         # paren, placed OUTSIDE the comma-joined column list so the SQL stays
         # valid. Points a first-time user at where to add columns beyond the
@@ -2342,6 +2436,8 @@ def _gen_migration(name: str, flags: dict = None, *,
             + ",\n".join(col_lines)
             + "\n    -- tina4:edit  add columns beyond id + created_at\n);"
         )
+        if index_lines:
+            up_sql += "\n\n" + "\n".join(index_lines)
         down_sql = f"DROP TABLE IF EXISTS {table};"
     else:
         up_sql = (f"-- tina4:edit  write the UP migration SQL\n"

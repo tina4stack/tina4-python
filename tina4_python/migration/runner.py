@@ -22,6 +22,7 @@ import sys
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
+from tina4_python.database.indexes import rewrite_create_index, skip_create_index
 
 logger = logging.getLogger(__name__)
 
@@ -1055,10 +1056,16 @@ def _run_pending(db, migration_folder: str = "migrations", delimiter: str = ";")
                 for stmt in statements:
                     # Idempotency on engines lacking IF NOT EXISTS: Firebird
                     # ALTER-TABLE-ADD, and CREATE TABLE on Firebird/MSSQL.
-                    skip_reason = _should_skip_for_firebird(db, stmt) or _should_skip_create_table(db, stmt)
+                    # tina4: ADR-0122 - CREATE INDEX IF NOT EXISTS on MySQL/MSSQL/
+                    # Firebird: skipped when the index exists, else run without
+                    # the IF NOT EXISTS those engines cannot parse.
+                    skip_reason = (_should_skip_for_firebird(db, stmt)
+                                   or _should_skip_create_table(db, stmt)
+                                   or skip_create_index(db, stmt))
                     if skip_reason:
                         logger.info(f"Migration {mig_file.name}: {skip_reason}")
                         continue
+                    stmt = rewrite_create_index(db, stmt)
                     if db.execute(stmt) is False:
                         raise RuntimeError(f"Migration failed: {db.get_error() or stmt[:80]}")
 

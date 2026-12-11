@@ -32,10 +32,10 @@ from tina4_python.orm.fields import (
 )
 from tina4_python.orm.point import Point
 from tina4_python.orm.collection import ModelCollection
-from tina4_python.orm.model import ORM, bind_database, feature_collection
+from tina4_python.orm.model import ORM, ForeignKeyNotSupportedError, bind_database, feature_collection
 
 __all__ = [
-    "ORM", "bind_database",
+    "ORM", "bind_database", "ForeignKeyNotSupportedError",
     "ModelCollection",
     "Field",
     # Verbose (preferred)
