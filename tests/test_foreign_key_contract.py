@@ -18,6 +18,8 @@ import time
 
 import pytest
 
+from tests.db_engine_matrix import engines as _matrix
+from tina4_python.cli import _gen_model
 from tina4_python.database import Database
 from tina4_python.migration import Migration
 from tina4_python.orm import (
@@ -28,8 +30,6 @@ from tina4_python.orm import (
     StringField,
     bind_database,
 )
-from tina4_python.cli import _gen_model
-from tests.db_engine_matrix import engines as _matrix
 
 _SQL_ENGINES = ("sqlite", "postgres", "mysql", "mssql", "firebird")
 ENGINES = [name for name, *_ in _matrix() if name in _SQL_ENGINES]
