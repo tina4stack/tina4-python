@@ -36,86 +36,24 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import math
 import os
-import re
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any
 
-ENV_NAME = "TINA4_SHUTDOWN_TIMEOUT"
-DEFAULT_TIMEOUT_SECONDS = 30.0
-MAX_RESERVE_SECONDS = 5.0
+from tina4_python.core.shutdown_budget import (  # noqa: F401 - re-exported
+    DEFAULT_TIMEOUT_SECONDS,
+    ENV_NAME,
+    MAX_RESERVE_SECONDS,
+    ShutdownBudget,
+    ShutdownConfigError,
+    ShutdownHandle,
+    drain_whole_seconds,
+    resolve_budget,
+)
 
 STATES = ("STARTING", "RUNNING", "QUIESCING", "DRAINING", "CLEANUP", "STOPPED")
-
-# Plain decimal seconds, nothing else: the same grammar in all four frameworks.
-# Each language's own float parser accepts a different superset (exponents,
-# underscores, Infinity, a leading +), so none of them is used to decide.
-_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
-_UNSET = object()
-
-
-class ShutdownConfigError(ValueError):
-    """TINA4_SHUTDOWN_TIMEOUT holds a value that cannot be a shutdown budget."""
-
-
-class ShutdownBudget(NamedTuple):
-    timeout_seconds: float
-    reserve_seconds: float
-    drain_seconds: float
-
-
-def resolve_budget(raw: Any = _UNSET) -> ShutdownBudget:
-    """Split TINA4_SHUTDOWN_TIMEOUT into the drain and the cleanup reserve.
-
-    ``raw`` defaults to the environment. Unset or blank selects 30 seconds.
-    Raises ``ShutdownConfigError`` naming the variable for anything that is not
-    a plain positive decimal number of seconds.
-    """
-    if raw is _UNSET:
-        raw = os.environ.get(ENV_NAME)
-    text = "" if raw is None else str(raw).strip(" \t\r\n")
-    if text == "":
-        timeout = DEFAULT_TIMEOUT_SECONDS
-    else:
-        if not _DECIMAL.fullmatch(text) or float(text) <= 0:
-            raise ShutdownConfigError(
-                f"{ENV_NAME}={raw!r} is not valid: set it to a positive number of "
-                f"seconds (for example 30 or 7.5), or leave it unset for "
-                f"{DEFAULT_TIMEOUT_SECONDS:g}."
-            )
-        timeout = float(text)
-    reserve = min(MAX_RESERVE_SECONDS, timeout / 4)
-    return ShutdownBudget(timeout, reserve, timeout - reserve)
-
-
-def drain_whole_seconds(budget: ShutdownBudget) -> int:
-    """The drain for a server whose graceful-timeout knob takes whole seconds.
-
-    Rounded UP: rounding down would hand uvicorn less grace than the operator
-    asked for, and rounding a sub-second drain down would mean no grace at all.
-    """
-    return max(1, math.ceil(budget.drain_seconds))
-
-
-class ShutdownHandle:
-    """One registration. ``remove()`` takes back exactly that registration."""
-
-    __slots__ = ("_entry", "_owner")
-
-    def __init__(self, owner: list, entry: dict):
-        self._owner = owner
-        self._entry = entry
-
-    def remove(self) -> None:
-        # Identity, not equality: the same callback registered twice is two
-        # registrations, and removing one must leave the other.
-        for index, entry in enumerate(self._owner):
-            if entry is self._entry:
-                del self._owner[index]
-                return
 
 
 class ShutdownCoordinator:
@@ -131,7 +69,7 @@ class ShutdownCoordinator:
         self._hooks: list = []
         self._closeables: list = []
         self._lock = threading.Lock()
-        self._log = log
+        self._log_target = log
 
     # ── state ───────────────────────────────────────────────────────────
 
@@ -193,7 +131,7 @@ class ShutdownCoordinator:
             self.started_at = time.monotonic() - elapsed
             self._enter("QUIESCING")
         budget = self._budget()
-        self._info(f"shutdown_started reason={reason} pid={os.getpid()} "
+        self._log("info", f"shutdown_started reason={reason} pid={os.getpid()} "
                    f"timeout_seconds={budget.timeout_seconds:g} drain_seconds={budget.drain_seconds:g} "
                    f"reserve_seconds={budget.reserve_seconds:g}")
         return True
@@ -206,29 +144,20 @@ class ShutdownCoordinator:
         """Record that the drain deadline passed with work still in flight."""
         self.outcome = "forced"
         elapsed = int((time.monotonic() - (self.started_at or time.monotonic())) * 1000)
-        self._warn(f"shutdown_timeout elapsed_ms={elapsed} {remaining}".rstrip())
+        self._log("warning", f"shutdown_timeout elapsed_ms={elapsed} {remaining}".rstrip())
 
-    def _ordered_cleanup(self) -> list:
+    def _cleanup_steps(self) -> list:
+        """Enter CLEANUP; the steps in order: hooks LIFO, resources LIFO, logging last."""
+        if self.state in ("QUIESCING", "DRAINING"):
+            self._enter("CLEANUP")
         hooks = list(reversed(self._hooks))
         closeables = [c for c in reversed(self._closeables) if not c["logging"]]
         logging = [c for c in reversed(self._closeables) if c["logging"]]
         return [("hook", h) for h in hooks] + [("resource", c) for c in closeables] + [("logging", c) for c in logging]
 
-    def _cleanup_steps(self):
-        if self.state in ("QUIESCING", "DRAINING"):
-            self._enter("CLEANUP")
-        return self._ordered_cleanup()
-
-    def _report_failure(self, kind: str, entry: dict, exc: BaseException) -> None:
-        self._error(f"shutdown_resource_error {kind}={entry['name']} error={type(exc).__name__}: {exc}")
-
     def _complete(self, closed: int) -> None:
         elapsed = int((time.monotonic() - (self.started_at or time.monotonic())) * 1000)
-        self._info(f"shutdown_completed elapsed_ms={elapsed} outcome={self.outcome} resources_closed={closed}")
-
-    def _finish(self) -> None:
-        if self.state != "STOPPED":
-            self._enter("STOPPED")
+        self._log("info", f"shutdown_completed elapsed_ms={elapsed} outcome={self.outcome} resources_closed={closed}")
 
     async def run_cleanup_async(self) -> None:
         """CLEANUP -> STOPPED on a running event loop.
@@ -250,12 +179,14 @@ class ShutdownCoordinator:
                 if kind != "hook":
                     closed += 1
             except TimeoutError:
-                self._warn(f"shutdown_timeout {kind}={entry['name']} did not finish inside the cleanup reserve")
+                self._log("warning", f"shutdown_timeout {kind}={entry['name']} did not finish inside the cleanup reserve")
             except Exception as exc:  # noqa: BLE001 - the next step must still run
-                self._report_failure(kind, entry, exc)
+                self._log("error", f"shutdown_resource_error {kind}={entry['name']} "
+                                   f"error={type(exc).__name__}: {exc}")
         if not any(kind == "logging" for kind, _ in steps):
             self._complete(closed)
-        self._finish()
+        if self.state != "STOPPED":
+            self._enter("STOPPED")
 
     def run_cleanup(self) -> None:
         """CLEANUP -> STOPPED from synchronous code (no event loop running here)."""
@@ -266,7 +197,7 @@ class ShutdownCoordinator:
             return
         # Called from inside a running loop's thread: run the async cleanup on a
         # private loop in a helper thread and wait for it.
-        worker = threading.Thread(target=lambda: asyncio.run(self.run_cleanup_async()), daemon=True)
+        worker = threading.Thread(target=asyncio.run, args=(self.run_cleanup_async(),), daemon=True)
         worker.start()
         worker.join()
 
@@ -283,27 +214,12 @@ class ShutdownCoordinator:
 
     # ── logging (never fatal: a broken sink must not stop the shutdown) ─
 
-    def _logger(self):
-        if self._log is not None:
-            return self._log
-        from tina4_python.debug import Log
-        return Log
-
-    def _info(self, message: str) -> None:
+    def _log(self, level: str, message: str) -> None:
         try:
-            self._logger().info(message)
-        except Exception:  # noqa: BLE001, S110 - a broken log sink must not stop shutdown
-            pass
-
-    def _warn(self, message: str) -> None:
-        try:
-            self._logger().warning(message)
-        except Exception:  # noqa: BLE001, S110 - a broken log sink must not stop shutdown
-            pass
-
-    def _error(self, message: str) -> None:
-        try:
-            self._logger().error(message)
+            if self._log_target is None:
+                from tina4_python.debug import Log
+                self._log_target = Log
+            getattr(self._log_target, level)(message)
         except Exception:  # noqa: BLE001, S110 - a broken log sink must not stop shutdown
             pass
 
