@@ -727,6 +727,8 @@ class CsrfMiddleware:
           enforces that the token's ``type`` claim is ``"form"`` — a non-form
           JWT presented in the formToken slot is rejected.
         - If token payload has session_id, verifies it matches request.session.session_id.
+        - If token payload has csrf_cookie (a visitor with no session, ADR-0119),
+          verifies the signed tina4_csrf cookie and that its value matches.
         - Returns 403 with response.error("CSRF_INVALID", ...) on failure.
     """
 
@@ -858,9 +860,8 @@ class CsrfMiddleware:
                 403,
             )
 
-        # Session binding, fail closed: see _csrf_session_binding_holds.
-        if not _csrf_session_binding_holds(payload.get("session_id"),
-                                           _csrf_current_session_id(request)):
+        # The token's binding, fail closed: see _csrf_binding_holds.
+        if not _csrf_binding_holds(payload, request, secret):
             return request, response.error(
                 "CSRF_INVALID",
                 "Invalid or missing form token",
@@ -876,6 +877,26 @@ def _csrf_api_key_matches(auth_cls, token) -> bool:
         return bool(auth_cls.validate_api_key(token))
     except (TypeError, ValueError):
         return False
+
+
+def _csrf_binding_holds(payload, request, secret) -> bool:
+    """Whether a form token's binding admits this request.
+
+    A token rendered for a visitor with no session is bound to the signed
+    tina4_csrf cookie (ADR-0119): it passes only with a cookie the server signed
+    whose value matches the token's binding. Any session_id claim must also hold
+    (see _csrf_session_binding_holds).
+    """
+    from tina4_python.core import csrf_cookie
+    if csrf_cookie.BINDING_CLAIM in payload:
+        cookies = getattr(request, "cookies", None) or {}
+        if not csrf_cookie.binding_holds(payload.get(csrf_cookie.BINDING_CLAIM),
+                                         cookies.get(csrf_cookie.COOKIE_NAME), secret):
+            return False
+        if not payload.get("session_id"):
+            return True
+    return _csrf_session_binding_holds(payload.get("session_id"),
+                                       _csrf_current_session_id(request))
 
 
 def _csrf_current_session_id(request):

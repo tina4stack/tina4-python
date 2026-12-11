@@ -85,6 +85,13 @@ def _app(tmp_path, monkeypatch):
         request.session.set("token", Auth(secret=SECRET).get_token({"user_id": 1}))
         return response.json({"signed_in": True})
 
+    # Gives the visitor a session of its own. A visitor without one gets a
+    # token bound to the signed CSRF cookie instead (ADR-0119).
+    @route_get("/csrf/start-session")
+    async def start_session(request, response):
+        request.session.set("visited", True)
+        return response.json({"started": True})
+
     # Stores a "session_id" DATA key, which is not the session's id.
     @route_get("/csrf/data-key")
     async def data_key(request, response):
@@ -147,8 +154,14 @@ class Browser:
         assert token.count(".") == 2, token
         return token
 
+    def start_session(self):
+        """Give this visitor a stored session, so its form tokens bind to it."""
+        self.request("GET", "/csrf/start-session")
+        return self
+
     def session_id(self):
         """This visitor's session id, as the rendered form token binds it."""
+        self.start_session()
         session_id = Auth(secret=SECRET).get_payload(self.form_token()).get("session_id")
         assert session_id, "a token rendered during a request must be bound to its session"
         return session_id
@@ -394,7 +407,7 @@ class TestCsrfSessionBinding:
     def test_token_session_id_mismatch_is_rejected_403(self):
         visitor = Browser()
         token = _sign({"type": "form", "session_id": "session-abc"})
-        visitor.form_token()  # the visitor has a session of its own
+        visitor.start_session()  # the visitor has a session of its own
         assert _is_csrf_refusal(_write(body={"formToken": token}, browser=visitor))
 
     def test_token_session_id_match_passes(self):
@@ -407,29 +420,29 @@ class TestCsrfSessionBinding:
         # The normal form flow always binds (form_token() binds to the request
         # session), so an unbound token on a request that carries a session is
         # one rendered outside any request or minted by hand: refused.
-        visitor = Browser()
-        visitor.form_token()
+        visitor = Browser().start_session()
         res = _write(body={"formToken": _sign({"type": "form"})}, browser=visitor)
         assert _is_csrf_refusal(res)
 
     def test_token_without_session_id_passes_when_the_request_has_no_session(self, monkeypatch):
         # No session at all (the session layer is down and degraded): form_token()
-        # renders unbound tokens then, so they keep working.
+        # binds to the signed CSRF cookie then (ADR-0119), so forms keep working.
         _session_layer_down(monkeypatch)
         visitor = Browser()
         token = visitor.form_token()
         assert "session_id" not in Auth(secret=SECRET).get_payload(token)
+        assert "csrf_cookie" in Auth(secret=SECRET).get_payload(token)
         res = _write(body={"formToken": token}, browser=visitor)
         assert res.status == 200
 
     def test_a_bound_token_is_rejected_when_no_session_resolves(self, monkeypatch):
-        visitor = Browser()
+        visitor = Browser().start_session()
         token = visitor.form_token()
         _session_layer_down(monkeypatch)
         assert _is_csrf_refusal(_write(body={"formToken": token}, browser=visitor))
 
     def test_a_token_bound_to_the_real_session_id_passes(self):
-        visitor = Browser()
+        visitor = Browser().start_session()
         res = _write(body={"formToken": visitor.form_token()}, browser=visitor)
         assert res.status == 200
 
@@ -592,9 +605,9 @@ class TestCsrfConformance:
 
     # csrf-session-binding
     def test_a_token_bound_to_a_foreign_session_is_rejected(self):
-        session_a, session_b = Browser(), Browser()
+        session_a, session_b = Browser().start_session(), Browser().start_session()
         token = session_a.form_token()
-        session_b.form_token()
+        assert Auth(secret=SECRET).get_payload(token).get("session_id")
         assert _write("POST", body={"formToken": token}, browser=session_b).status == 403
 
     # csrf-safe-methods-skipped

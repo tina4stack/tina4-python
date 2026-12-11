@@ -3109,6 +3109,16 @@ def _stage_session_save(ctx: DispatchContext) -> None:
     return None
 
 
+def _stage_csrf_cookie(ctx: DispatchContext) -> None:
+    """Set the signed CSRF cookie a cookie-bound form token needs, and mark the
+    response as never cacheable (ADR-0119). Runs after every after-hook, so a
+    Cache-Control a route or middleware set cannot reopen the page to caches."""
+    from tina4_python.auth import _resolve_secret
+    from tina4_python.core import csrf_cookie
+    csrf_cookie.apply(ctx.request, ctx.response, _resolve_secret())
+    return None
+
+
 def _stage_head_strip(ctx: DispatchContext) -> None:
     """RFC 9110 s9.3.2: a HEAD response MUST NOT include content.
 
@@ -3162,6 +3172,7 @@ _RESPONSE_STAGES = (
     _stage_dev_toolbar_inject,
     _stage_dev_inspector_capture,
     _stage_request_log,
+    _stage_csrf_cookie,
     _stage_session_save,
     _stage_head_strip,
 )
@@ -3226,7 +3237,9 @@ async def handle(request: Request) -> Response:
     request_nonce = generate_nonce()
     set_current_nonce(request_nonce)
     from tina4_python.frond.engine import set_request_session, reset_request_session
+    from tina4_python.core import csrf_cookie
     session_token = set_request_session(None)
+    csrf_cookie_token = csrf_cookie.begin_request(request)
     try:
         # Session LOAD reads the backend (Redis/Valkey/memcached/MongoDB do a
         # blocking socket round-trip; the file backend a blocking file read).
@@ -3271,6 +3284,7 @@ async def handle(request: Request) -> Response:
         clear_request_id()
         clear_current_nonce()
         reset_request_session(session_token)
+        csrf_cookie.end_request(csrf_cookie_token)
 
 def asgi(root_dir: str = "src"):
     """Build the ASGI application, with routes discovered.
