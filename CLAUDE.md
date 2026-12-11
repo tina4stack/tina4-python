@@ -180,7 +180,7 @@ from tina4_python.core.router import get, post, put, patch, delete, any_method, 
 # Wildcard routes: @get("/api/files/*")  — * matches all remaining path segments
 @noauth()                        # Make write route public
 @secured()                       # Protect a GET route
-@cached(max_age: int = 60)
+@cached(max_age: int = 60)        # Response-cache this GET route for max_age seconds (no middleware needed; above or below @get)
 @max_body_size(limit: int)       # Per-route body cap in bytes (replaces TINA4_MAX_UPLOAD_SIZE; applies before the auth gate)
 @middleware(middleware_class, specific_methods: list | None = None)
 @template(twig_file: str)        # Auto-render dict return through Frond template
@@ -828,7 +828,8 @@ from tina4_python.cache import ResponseCache, cache_stats, clear_cache
 async def products(request, response):
     return response(expensive_query())
 
-# Per-route TTL override via @cached decorator
+# Per-route cache with its own TTL: no middleware needed, above or below @get.
+# Router.get(path, handler).cache() / .cache(120) does the same.
 @cached(max_age=120)
 @get("/api/slow")
 async def slow(request, response):
