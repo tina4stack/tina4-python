@@ -1537,7 +1537,8 @@ from tina4_python.core.router import get, middleware, cached
 async def products(request, response):
     return response(expensive_query())
 
-# Per-route TTL override via @cached decorator
+# Per-route cache with its own TTL: no middleware needed, above or below @get.
+# Router.get(path, handler).cache() / .cache(120) does the same.
 @cached(max_age=120)
 @get("/api/slow")
 async def slow(request, response):
