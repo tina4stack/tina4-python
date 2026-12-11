@@ -36,7 +36,7 @@ from tina4_python.core.request import (
 from tina4_python.core.response import Response, _is_compressible, unsafe_header_reason
 from tina4_python.core.router import Router
 from tina4_python.core.middleware import (
-    CorsMiddleware, RateLimiter, SecurityHeadersMiddleware, cors_env,
+    CorsMiddleware, RateLimiter, SecurityHeadersMiddleware, resolve_cors_policy,
 )
 from tina4_python.debug import Log, set_request_id, get_request_id, sanitize_request_id, clear_request_id
 from tina4_python import __version__
@@ -60,24 +60,27 @@ def _refresh_rate_limit_from_env() -> None:
 
 
 def _refresh_cors_from_env() -> None:
-    """Re-read TINA4_CORS_* into the CORS singleton if they changed since it was built.
+    """Resolve the one CORS policy and put it into the CORS singleton (ADR-0048).
 
-    ``_cors`` is built at import, before any entry point loads ``.env``, so a
-    policy set only in ``.env`` was never applied. Every entry point that loads
-    ``.env`` (``run()``/``asgi()`` via ``_load_project_env``, and ``TestClient``)
-    calls this afterwards. The instance is updated in place, so a reference
-    held elsewhere stays current. Only a plain ``CorsMiddleware`` that
-    is exactly as it was built is touched; anything else is left as it is: a
-    subclass, a test double, or an instance changed by hand.
+    ``_cors`` is built at import, before any entry point loads ``.env``, so
+    every entry point that loads ``.env`` (``run()``/``asgi()`` via
+    ``_bootstrap_application``, and ``TestClient``) calls this afterwards. The
+    six TINA4_CORS_* settings are validated here: a value that cannot work
+    raises ``CorsConfigError`` naming the setting, so the server never starts
+    with it. Nothing reads the environment for CORS after this.
+
+    The instance is updated in place, so a reference held elsewhere stays
+    current. Only a plain ``CorsMiddleware`` that is exactly as it was built
+    is touched; anything else is left as it is: a subclass, or an instance
+    changed by hand. The settings are validated either way.
     """
+    policy = resolve_cors_policy()
     if type(_cors) is not CorsMiddleware:
-        return
-    if getattr(_cors, "_env_read", None) == cors_env():
         return
     as_built = getattr(_cors, "_as_built", None)
     if as_built is None or {k: v for k, v in vars(_cors).items() if k != "_as_built"} != as_built:
         return
-    _cors.__dict__.update(vars(CorsMiddleware()))
+    _cors.__dict__.update(vars(CorsMiddleware(policy)))
 
 
 # ContextVar to signal that the current request is being served on the AI dev port
@@ -3346,7 +3349,6 @@ def _load_project_env() -> None:
     from tina4_python.dotenv import load_env
     load_env(override=False)
     _apply_health_path_from_env()
-    _refresh_cors_from_env()
 
 
 
@@ -4678,6 +4680,16 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     try:
         _refresh_rate_limit_from_env()
     except RateLimitConfigError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
+
+    # The CORS policy likewise: resolved once, now that .env is loaded, and
+    # validated - '*' with credentials or any value that cannot work stops the
+    # boot naming the setting (ADR-0048).
+    from tina4_python.core.middleware import CorsConfigError
+    try:
+        _refresh_cors_from_env()
+    except CorsConfigError as exc:
         print(f"\n  {exc}\n", file=sys.stderr)
         sys.exit(1)
 
