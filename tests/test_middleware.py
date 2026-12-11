@@ -158,20 +158,16 @@ class TestCorsMiddlewareNegative:
 
 
 class TestRateLimiter:
-    """Positive tests for rate limiter."""
+    """Positive tests for a route's own rate limiter: RateLimiter(limit, window)."""
 
     def test_allows_under_limit(self):
-        limiter = RateLimiter()
-        limiter.limit = 10
-        limiter.window = 60
+        limiter = RateLimiter(10, 60)
         allowed, info = limiter.check("10.0.0.1")
         assert allowed is True
-        assert info["remaining"] >= 0
+        assert info["remaining"] == 9
 
     def test_tracks_remaining(self):
-        limiter = RateLimiter()
-        limiter.limit = 5
-        limiter.window = 60
+        limiter = RateLimiter(5, 60)
         for i in range(3):
             limiter.check("10.0.0.2")
         allowed, info = limiter.check("10.0.0.2")
@@ -179,9 +175,7 @@ class TestRateLimiter:
         assert info["remaining"] == 1
 
     def test_separate_ips(self):
-        limiter = RateLimiter()
-        limiter.limit = 2
-        limiter.window = 60
+        limiter = RateLimiter(2, 60)
         limiter.check("10.0.0.3")
         limiter.check("10.0.0.3")
         # IP .3 is at limit, but .4 should be fine
@@ -189,14 +183,15 @@ class TestRateLimiter:
         assert allowed is True
 
     def test_headers_applied(self):
-        limiter = RateLimiter()
-        limiter.limit = 100
-        resp = MockResponse()
-        info = {"limit": 100, "remaining": 99, "reset": 60}
+        from tina4_python.core.response import Response
+        limiter = RateLimiter(100, 60)
+        resp = Response()
+        info = {"limit": 100, "remaining": 99, "reset": 1786363060}
         limiter.apply_headers(resp, info)
-        assert resp._headers["x-ratelimit-limit"] == "100"
-        assert resp._headers["x-ratelimit-remaining"] == "99"
-        assert resp._headers["x-ratelimit-reset"] == "60"
+        headers = {name.lower(): value for name, value in resp._headers}
+        assert headers["x-ratelimit-limit"] == "100"
+        assert headers["x-ratelimit-remaining"] == "99"
+        assert headers["x-ratelimit-reset"] == "1786363060"
 
     def test_env_config(self):
         os.environ["TINA4_RATE_LIMIT"] = "50"
@@ -214,9 +209,7 @@ class TestRateLimiterNegative:
     """Negative tests for rate limiter."""
 
     def test_blocks_over_limit(self):
-        limiter = RateLimiter()
-        limiter.limit = 3
-        limiter.window = 60
+        limiter = RateLimiter(3, 60)
         for _ in range(3):
             limiter.check("10.0.0.5")
         allowed, info = limiter.check("10.0.0.5")
@@ -224,26 +217,30 @@ class TestRateLimiterNegative:
         assert info["remaining"] == 0
 
     def test_blocked_response_has_reset(self):
-        limiter = RateLimiter()
-        limiter.limit = 1
-        limiter.window = 60
+        limiter = RateLimiter(1, 60)
         limiter.check("10.0.0.6")
         allowed, info = limiter.check("10.0.0.6")
         assert allowed is False
-        assert info["reset"] > 0
+        # absolute Unix seconds: the bucket is full again about a window from now
+        assert time.time() + 55 <= info["reset"] <= time.time() + 61
+        assert 1 <= info["retry_after"] <= 60
 
     def test_window_expiry(self):
-        limiter = RateLimiter()
-        limiter.limit = 1
-        limiter.window = 1  # 1 second window
+        limiter = RateLimiter(1, 1)  # one token a second
         limiter.check("10.0.0.7")
         # Should be blocked
         allowed, _ = limiter.check("10.0.0.7")
         assert allowed is False
-        # Wait for window to expire
+        # Wait for the token to come back
         time.sleep(1.1)
         allowed, _ = limiter.check("10.0.0.7")
         assert allowed is True
+
+    def test_numbers_that_cannot_work_are_refused(self):
+        from tina4_python.core.rate_limiter import RateLimitConfigError
+        for limit, window in ((0, 60), (-1, 60), (5, 0), (5, float("nan")), (True, 60)):
+            with pytest.raises(RateLimitConfigError):
+                RateLimiter(limit, window)
 
 
 # ── Request logging (v3.13.14) ───────────────────────────────────

@@ -222,7 +222,7 @@ def test_addresses_whose_window_has_passed_are_dropped():
         limiter.check(f"2001:db8::{i:x}")
     time.sleep(1.3)
     limiter.check("203.0.113.9")
-    assert len(limiter._requests) == 1
+    assert limiter._store.size() == 1
 
 
 def test_a_flood_of_other_addresses_never_resets_a_count():

@@ -537,37 +537,25 @@ class CorsMiddleware:
 
 
 class RateLimiterMiddleware:
-    """Static rate limiter middleware — tracks requests per IP, returns 429 when exceeded.
+    """The global rate limit as route middleware (ADR-0049).
 
-    Config via env: TINA4_RATE_LIMIT (default 100; false, 0, no or off switches
-    it off), TINA4_RATE_WINDOW (default 60s). A value that cannot work raises
-    RateLimitConfigError. Delegates to the RateLimiter class for the actual
-    sliding window logic.
+    Delegates to the process's one coordinator: registering it on a route
+    while the global limiter is on never takes a second token for the same
+    request, and it never keeps a bucket store of its own. Config via env:
+    TINA4_RATE_LIMIT (off by default; true or a positive number turns it on),
+    TINA4_RATE_WINDOW (default 60s). A value that cannot work raises
+    RateLimitConfigError.
     """
-
-    _limiter = None
-    _lock = threading.Lock()
-
-    @classmethod
-    def _get_limiter(cls):
-        with cls._lock:
-            if cls._limiter is None:
-                cls._limiter = RateLimiter()
-            return cls._limiter
 
     @staticmethod
     def before_rate_limit(request, response):
-        """Middleware hook — enforces rate limiting before the route handler."""
-        from tina4_python.core.rate_limiter import current_policy
-        if current_policy().off:
-            return request, response
-        return RateLimiterMiddleware._get_limiter().apply(request, response)
+        """Middleware hook - enforces the global rate limit before the route handler."""
+        return RateLimiter._shared().apply(request, response)
 
     @staticmethod
     def check(ip: str):
-        """Check if an IP is within rate limits. Returns (allowed, info)."""
-        limiter = RateLimiterMiddleware._get_limiter()
-        return limiter.check(ip)
+        """Take one token for an IP. Returns (allowed, info)."""
+        return RateLimiter._shared().check(ip)
 
 
 _CSP_DEFAULT_WARNED: list = []
