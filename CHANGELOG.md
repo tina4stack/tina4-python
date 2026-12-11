@@ -39,6 +39,18 @@ The type of what a handler returns decides the response, never its contents, and
 - **`on_shutdown(callback)`** (`from tina4_python import on_shutdown`) runs a function, sync or async, when the process shuts down gracefully. Hooks run once, newest first, before Tina4 closes its own resources, so the database is still open; one that raises is logged and the next still runs. It returns a handle whose `remove()` takes the registration back, and registering once shutdown has started raises. `shutting_down()` says whether it has started. Both work on the built-in server and under uvicorn/hypercorn (from the ASGI lifespan).
 - Shutdown logs the same events in all four frameworks: `shutdown_started`, `shutdown_timeout` (the drain deadline cut work off), `shutdown_resource_error` and `shutdown_completed outcome=drained|forced`.
 
+### Added
+
+- **`TINA4_COEP`, an opt-in Cross-Origin-Embedder-Policy header (ADR-0097).** Unset or blank sends
+  no header, as before. `require-corp`, `credentialless` or `unsafe-none` is sent as written on
+  every response the security headers reach (routed, static, 404); with `TINA4_COOP=same-origin`
+  that makes the page cross-origin isolated, which `SharedArrayBuffer` and WASM threads need.
+  Any other value sends no header and logs one warning naming it. Proven by `tests/test_coep_contract.py` on a
+  real server.
+- **`ormcollection_contract.json` (ADR-0064).** The shared fixture ADR-0064 owed now drives
+  `tests/test_ormcollection_contract.py` against a real SQLite file and real PostgreSQL. No behaviour change: all
+  four frameworks already agreed on every call.
+
 ### Changed
 
 - A connect failure the database driver itself calls a timeout ("timeout expired", "timed out") is now reported as the Tina4 connect-timeout error naming `TINA4_DATABASE_CONNECT_TIMEOUT`, even when it arrives before the bound (libpq times itself on the wall clock). PHP already did this; the driver's error is kept as the cause.

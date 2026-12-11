@@ -13,19 +13,34 @@ Middleware classes follow a simple convention:
     - Static methods named ``after_*`` run AFTER the route handler
     - Each method receives ``(request, response)``
 
-What a hook RETURNS decides what happens next. One table, every hook
-(``before_*`` and ``after_*``), every scope (global and per-route), and both
-public entry points (this orchestrator and the dispatcher in ``core.server``):
+What a hook RETURNS decides what happens next. ADR-0045 (amended 2026-12-08)
+gives before hooks and after hooks DIFFERENT tables, at every scope (global,
+pre-match and per-route) and through both public entry points (this
+orchestrator and the dispatcher in ``core.server``):
 
+    BEFORE hooks
     ==========================  ==============================================
-    a Response object           SHORT-CIRCUIT. That object IS the response,
-                                at ANY status.
-    the (request, response)     rebind both, continue
-    tuple
-    False                       SHORT-CIRCUIT. Send the response as set; a
-                                still-default/empty response becomes a 403.
+    a Response object           answer with it and stop, at ANY status
+    False                       stop; a still-default response becomes a 403
     None                        continue
+    the (request, response)     continue. It does NOT rebind: hooks mutate the
+    pair (the framework's own)  framework request and response in place
+    anything else               protocol error: logged, clean 500, stop
     ==========================  ==============================================
+
+    After a ``None`` or pair return, a response at 400 or more stops the chain
+    and is sent as it stands (a fail-closed rule, not a legacy path).
+
+    AFTER hooks
+    ==========================  ==============================================
+    a Response object           replaces the current response
+    None                        keeps it
+    anything else (False and    protocol error: logged, clean 500
+    the pair included)
+    ==========================  ==============================================
+
+    The after chain never stops: every remaining after hook still runs, and
+    there is no status rule.
 
 Usage::
 
@@ -84,6 +99,10 @@ def _render_forbidden(request, response) -> None:
         response.status(403).html(html)
     else:
         response.status(403).json(_json_error_body(403, request_id))
+
+
+class MiddlewareProtocolError(TypeError):
+    """A middleware hook returned a value outside its result table (ADR-0045)."""
 
 
 class Middleware:
@@ -150,32 +169,57 @@ class Middleware:
         cls._global_middleware = []
 
     @staticmethod
-    def apply_hook_result(result, request, response):
-        """Interpret what a ``before_*`` / ``after_*`` hook returned.
+    def _is_own_pair(result, request, response) -> bool:
+        """True for the framework's own ``(request, response)`` pair.
 
-        THE contract, in one place, so both public entry points - this
-        orchestrator and ``core.server``'s dispatcher - can never drift apart:
+        A pair carrying any other object is NOT a continue: it used to rebind,
+        and silently ignoring a hook that hands back a different response (a
+        401 it built) would send the request on to the handler - fail open.
+        """
+        return (isinstance(result, (tuple, list)) and len(result) == 2
+                and result[0] is request and result[1] is response)
 
-        * a ``Response`` object -> SHORT-CIRCUIT, and that object IS the
-          response, at ANY status. This is the PRIMARY rule and the only one
-          that can express a 302 redirect.
-        * a ``(request, response)`` pair -> rebind both, continue.
-        * ``False`` -> SHORT-CIRCUIT. Send the response as the hook left it; if
-          it is still default and empty, make it a 403 - a hook that says "no"
-          without saying anything else means Forbidden, not 200.
-        * ``None`` (or anything else) -> continue.
+    @classmethod
+    def apply_before_result(cls, result, request, response, middleware, hook: str):
+        """Read a ``before_*`` hook's return value (ADR-0045, before table).
 
-        Returns ``(request, response, short_circuit)``.
+        Returns ``(response, stop)``. A protocol error is logged here, naming
+        the middleware and hook, and answered with the negotiated 500.
         """
         if isinstance(result, Response):
-            return request, result, True
-        if isinstance(result, (tuple, list)) and len(result) >= 2:
-            return result[0], result[1], False
+            return result, True
         if result is False:
             if response.status_code == 200 and not response.content:
                 _render_forbidden(request, response)
-            return request, response, True
-        return request, response, False
+            return response, True
+        if result is None or cls._is_own_pair(result, request, response):
+            # Fail closed: a hook that left 400 or more has refused the request.
+            return response, response.status_code >= 400
+        return cls.protocol_error(response, middleware, hook, result, request), True
+
+    @classmethod
+    def apply_after_result(cls, result, request, response, middleware, hook: str):
+        """Read an ``after_*`` hook's return value (ADR-0045, after table).
+
+        Returns the response the remaining after hooks see. The after chain
+        never stops here: an after hook cannot cancel cleanup owed to the other
+        layers, and a 4xx is exactly what an after hook exists to decorate.
+        """
+        if isinstance(result, Response):
+            return result
+        if result is None:
+            return response
+        return cls.protocol_error(response, middleware, hook, result, request)
+
+    @classmethod
+    def protocol_error(cls, response, middleware, hook: str, result, request=None):
+        """Log a hook return outside its table and answer the negotiated 500."""
+        phase = "before" if hook.startswith("before") else "after"
+        allowed = ("a Response, False, None or the (request, response) pair"
+                   if phase == "before" else "a Response or None")
+        error = MiddlewareProtocolError(
+            f"returned {type(result).__name__}; a {phase} hook returns {allowed} (ADR-0045)")
+        return cls.middleware_500(response, middleware, hook, error, request)
 
     @staticmethod
     def middleware_500(response, middleware, method_name: str, error: Exception, request=None):
@@ -212,15 +256,9 @@ class Middleware:
     def run_before(cls, middleware_classes, request, response):
         """Run every ``before_*`` static method on the given classes.
 
-        Obeys the return-value contract in ``apply_hook_result``. A hook that
-        RAISES is logged and becomes a clean 500, and short-circuits - the
-        remaining hooks do not run.
-
-        Also retained: a LEGACY COMPAT path where a response status >= 400
-        short-circuits even when the hook returned ``None``. Real middleware
-        takes that shape (Rails decides on response state), so it stays - but
-        it is NOT the main mechanism, because a status test cannot express a
-        3xx redirect. The Response-object rule above is.
+        Obeys the before table in ``apply_before_result``. A hook that RAISES
+        is logged and becomes a clean 500, and stops - the remaining hooks do
+        not run.
 
         Returns ``(request, response)``.
         """
@@ -230,12 +268,8 @@ class Middleware:
                     result = getattr(mw_class, method_name)(request, response)
                 except Exception as error:
                     return request, cls.middleware_500(response, mw_class, method_name, error, request)
-                request, response, short_circuit = cls.apply_hook_result(result, request, response)
-                if short_circuit:
-                    return request, response
-                # Legacy compat path — see the docstring.
-                status = getattr(response, "status_code", None) or getattr(response, "status", 0)
-                if isinstance(status, int) and status >= 400:
+                response, stop = cls.apply_before_result(result, request, response, mw_class, method_name)
+                if stop:
                     return request, response
         return request, response
 
@@ -243,13 +277,10 @@ class Middleware:
     def run_after(cls, middleware_classes, request, response):
         """Run every ``after_*`` static method on the given classes.
 
-        Same return-value contract as ``run_before``. The one difference is how
-        a THROW is handled: an after hook that raises is logged and becomes a
-        clean 500, but the REMAINING after hooks still run - they add headers
-        and logging that an error response needs just as much as a success.
-
-        There is no >= 400 legacy path here: the handler has already run, and a
-        4xx response must not stop the after chain.
+        Obeys the after table in ``apply_after_result``: a returned Response
+        replaces the current one, and a throw or a protocol error becomes a
+        clean 500. In every case the REMAINING after hooks still run - they add
+        headers and logging an error response needs as much as a success.
         """
         for mw_class in middleware_classes:
             for method_name in cls._discover_methods(mw_class, "after_"):
@@ -258,9 +289,7 @@ class Middleware:
                 except Exception as error:
                     response = cls.middleware_500(response, mw_class, method_name, error, request)
                     continue
-                request, response, short_circuit = cls.apply_hook_result(result, request, response)
-                if short_circuit:
-                    return request, response
+                response = cls.apply_after_result(result, request, response, mw_class, method_name)
         return request, response
 
     @staticmethod
@@ -607,6 +636,46 @@ def _csp_default_warn_once() -> None:
         logging.getLogger("tina4").warning(message)
 
 
+# The values a browser recognises in Cross-Origin-Embedder-Policy (WHATWG HTML,
+# "embedder policy"). Matched exactly, as the browser matches them.
+COEP_VALUES = ("require-corp", "credentialless", "unsafe-none")
+_COEP_INVALID_WARNED: set = set()
+
+
+def resolve_coep() -> str | None:
+    """The Cross-Origin-Embedder-Policy value to send, or None to send none (ADR-0097).
+
+    TINA4_COEP is an opt-in with no default: unset or blank sends no header, so a
+    default app embeds cross-origin images, scripts and frames exactly as before.
+    Set it to require-corp or credentialless (with TINA4_COOP=same-origin) and the
+    page becomes crossOriginIsolated, which is what SharedArrayBuffer and WASM
+    threads need; unsafe-none is sent as written.
+
+    Any other value sends NO header and logs one warning per distinct value. A
+    browser reads an unrecognised COEP as unsafe-none anyway, so sending it would
+    only make the response look isolated when it is not; refusing a boot or a
+    request over a header would be worse.
+    """
+    value = os.environ.get("TINA4_COEP", "").strip()
+    if not value:
+        return None
+    if value in COEP_VALUES:
+        return value
+    if value not in _COEP_INVALID_WARNED:
+        _COEP_INVALID_WARNED.add(value)
+        message = (
+            f'TINA4_COEP="{value}" is not a Cross-Origin-Embedder-Policy value, so no '
+            "Cross-Origin-Embedder-Policy header is sent. Use require-corp, "
+            "credentialless or unsafe-none."
+        )
+        try:
+            from tina4_python.debug import Log
+            Log.warning(message)
+        except Exception:  # pragma: no cover - logging must never break a request
+            logging.getLogger("tina4").warning(message)
+    return None
+
+
 class SecurityHeadersMiddleware:
     """Injects security headers on every response.
 
@@ -623,6 +692,8 @@ class SecurityHeadersMiddleware:
         TINA4_REFERRER_POLICY      — Referrer-Policy (default: strict-origin-when-cross-origin)
         TINA4_PERMISSIONS_POLICY   — Permissions-Policy (default: camera=(), microphone=(), geolocation=())
         TINA4_COOP                 — Cross-Origin-Opener-Policy (default: same-origin-allow-popups)
+        TINA4_COEP                 — Cross-Origin-Embedder-Policy (default: unset = no header;
+                                     require-corp | credentialless | unsafe-none)
     """
 
     @staticmethod
@@ -695,6 +766,12 @@ class SecurityHeadersMiddleware:
             "Cross-Origin-Opener-Policy",
             os.environ.get("TINA4_COOP", "same-origin-allow-popups"),
         )
+        # Cross-Origin-Embedder-Policy is opt-in (ADR-0097): absent unless
+        # TINA4_COEP names a value the browser recognises. With COOP same-origin
+        # it makes the page crossOriginIsolated (SharedArrayBuffer, WASM threads).
+        coep = resolve_coep()
+        if coep is not None:
+            response.header("Cross-Origin-Embedder-Policy", coep)
 
         return request, response
 
@@ -1005,4 +1082,4 @@ class RequestLoggerMiddleware:
         status = getattr(response, "status_code", None) or getattr(response, "status", 0)
         from tina4_python.debug import Log
         Log.info(f"{method} {path} -> {status} ({elapsed_ms}ms)")
-        return request, response
+        return None

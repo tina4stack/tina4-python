@@ -37,7 +37,7 @@ class AppWidePair:
     @staticmethod
     def after_app_wide(request, response):
         TRACE.append("app after")
-        return request, response
+        return None
 
 
 class RoutePair:
@@ -49,7 +49,7 @@ class RoutePair:
     @staticmethod
     def after_route_pair(request, response):
         TRACE.append("route after")
-        return request, response
+        return None
 
 
 def _register_routes():
