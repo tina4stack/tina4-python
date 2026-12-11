@@ -663,6 +663,39 @@ class TestCrudGeneratedTestPasses:
             shutil.rmtree(child_tmp, ignore_errors=True)
         assert result.returncode == 0, result.stdout + "\n" + result.stderr
 
+    def _run_generated(self, tmp_project, test_file):
+        env = {**os.environ, "PYTHONPATH": child_pythonpath(tmp_project)}
+        env.pop("TINA4_API_KEY", None)
+        anchor_pytest_project(tmp_project)
+        child_tmp = tempfile.mkdtemp(prefix="tina4-cligen-pytmp-")
+        env["TMPDIR"] = env["TMP"] = env["TEMP"] = child_tmp
+        try:
+            return subprocess.run(
+                [sys.executable, "-m", "pytest", str(test_file), "-q"],
+                cwd=str(tmp_project), env=env, capture_output=True, text=True,
+            )
+        finally:
+            shutil.rmtree(child_tmp, ignore_errors=True)
+
+    def test_generated_tests_create_the_referenced_table_first(self, tmp_project):
+        # ADR-0122: an opted-in fk makes create_table() return False while the
+        # referenced table is missing, so the co-emitted model and crud tests
+        # must create the parent's table first or they are red on generation.
+        _gen_model("Writer", {"fields": "name:string"})
+        _gen_model("Essay", {"fields": "title:string,writer_id:fk:Writer:cascade"})
+        _gen_crud("Review", {"fields": "body:string,writer_id:fk:Writer:set_null"})
+        for name in ("test_essay_model.py", "test_review.py"):
+            src = (tmp_project / "tests" / name).read_text()
+            assert "Writer.create_table()" in src
+            result = self._run_generated(tmp_project, tmp_project / "tests" / name)
+            assert result.returncode == 0, name + "\n" + result.stdout + "\n" + result.stderr
+
+    def test_crud_with_unknown_fk_action_writes_nothing(self, tmp_project, capsys):
+        _gen_crud("Gizmo", {"fields": "owner_id:fk:Writer:explode"})
+        assert "unknown foreign key action" in capsys.readouterr().out
+        assert not (tmp_project / "src").exists() or not any((tmp_project / "src").rglob("*.py"))
+        assert not (tmp_project / "tests").exists() or not any((tmp_project / "tests").glob("test_gizmo*"))
+
     def test_crud_default_routes_secure(self, tmp_project):
         # ADR-0094: the admin page is secured by default; AutoCrud keeps the
         # writes gated (public=False). No @noauth anywhere.

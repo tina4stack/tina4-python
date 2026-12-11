@@ -202,6 +202,16 @@ def _fk_field_line(fname: str, model: str, action: str | None) -> str:
     return f'    {fname} = ForeignKeyField(to="{model}"{opts})'
 
 
+def _fk_parent_setup(fk_specs: dict, model: str) -> tuple[str, str]:
+    """Imports and setup lines a generated test needs so the referenced tables of
+    every opted-in fk exist before this model's create_table() (ADR-0122: a
+    missing referenced table makes create_table() return False)."""
+    parents = sorted({m for m, action in (fk_specs or {}).values() if action and m != model})
+    imports = "".join(f"from src.orm.{m} import {m}\n" for m in parents)
+    setup = "".join(f"        {m}.create_table()\n" for m in parents)
+    return imports, setup
+
+
 def _migration_creates_table(table: str) -> bool:
     """True when a migration in ./migrations already creates ``table``."""
     folder = Path("migrations")
@@ -1999,7 +2009,7 @@ def _gen_model(name: str, flags: dict, *, emit_test: bool = True):
 
     # Co-emit a real SQLite roundtrip test next to the model.
     if emit_test:
-        _emit_model_test(name, table, fields)
+        _emit_model_test(name, table, fields, fk_specs)
 
 
 def _gen_route(name: str, flags: dict, *, emit_test: bool = True):
@@ -2233,6 +2243,11 @@ def _gen_crud(name: str, flags: dict):
     # The table name (singular, e.g. "product"; reserved words pluralised, e.g.
     # "orders") is the canonical path: the model declares table_name "<table>",
     # AutoCrud serves /api/<table>, and the page route + gate test key off it.
+    try:
+        fk_specs = _parse_fk_specs(flags.get("fields", ""))
+    except ValueError as e:
+        print(f"  ✗ {e}")
+        return
     table = _resolve_table(name, flags)
     is_public = bool(flags.get("public"))
 
@@ -2255,7 +2270,8 @@ def _gen_crud(name: str, flags: dict):
 
     # 4. Test — secure-by-default gate test (behavioural, real TestClient),
     #    keyed off the table so it imports the page route + hits /api/<table>.
-    _gen_test(table, {"model": name, "secure_writes": True, "public": is_public})
+    _gen_test(table, {"model": name, "secure_writes": True, "public": is_public,
+                      "fk_specs": fk_specs})
 
     print(f"\n  CRUD generation complete for {name}.")
     print(f"  Run: tina4python migrate")
@@ -2580,6 +2596,7 @@ def _gen_test(name: str, flags: dict = None):
             "from tina4_python.orm.model import bind_database\n"
             "from tina4_python.test_client import TestClient\n"
             "from src.orm.__MODEL__ import __MODEL__\n"
+            "__FK_IMPORTS__"
             "import src.routes.__MODULE__  # noqa: F401 — importing registers the routes\n"
             "\n"
             "\n"
@@ -2593,6 +2610,7 @@ def _gen_test(name: str, flags: dict = None):
             "\n"
             "    def setup_method(self, _method):\n"
             '        bind_database(Database("sqlite:///test___SNAKE__.db"))\n'
+            "__FK_SETUP__"
             "        __MODEL__.create_table()\n"
             "\n"
             "    def test_list___SNAKE___is_public(self):\n"
@@ -2603,8 +2621,11 @@ def _gen_test(name: str, flags: dict = None):
             "\n"
             "__WRITE_POS__"
         )
+        fk_imports, fk_setup = _fk_parent_setup(flags.get("fk_specs"), model)
         content = (
-            gate_template.replace("__WRITE_NEG__", write_neg)
+            gate_template.replace("__FK_IMPORTS__", fk_imports)
+            .replace("__FK_SETUP__", fk_setup)
+            .replace("__WRITE_NEG__", write_neg)
             .replace("__WRITE_POS__", write_pos)
             .replace("__POSTURE__", "open (--public)" if flags.get("public") else "gated")
             .replace("__NAME__", name)
@@ -2726,10 +2747,11 @@ def _sample_literal(field_type: str) -> str:
         "bool": "True", "boolean": "True",
         "datetime": '"2020-01-01 00:00:00"',
         "blob": 'b"x"',
+        "fk": "None",   # NULL references nothing, so it is valid with or without the constraint
     }.get((field_type or "string").lower(), '"sample"')
 
 
-def _emit_model_test(model: str, table: str, fields: list) -> None:
+def _emit_model_test(model: str, table: str, fields: list, fk_specs: dict | None = None) -> None:
     """model → real SQLite roundtrip (create / read back / missing → None)."""
     # Reuse the single DEFAULT_FIELDS constant rather than re-stating the literal,
     # so the co-emitted test can never describe a shape the model does not have.
@@ -2752,6 +2774,7 @@ def _emit_model_test(model: str, table: str, fields: list) -> None:
         "from tina4_python.database import Database\n"
         "from tina4_python.orm.model import bind_database\n"
         "from src.orm.__MODEL__ import __MODEL__\n"
+        "__FK_IMPORTS__"
         "\n"
         "\n"
         "class Test__MODEL__Model:\n"
@@ -2759,6 +2782,7 @@ def _emit_model_test(model: str, table: str, fields: list) -> None:
         "\n"
         "    def setup_method(self, _method):\n"
         '        bind_database(Database("sqlite:///test___TABLE___model.db"))\n'
+        "__FK_SETUP__"
         "        __MODEL__.create_table()\n"
         "\n"
         "    def test_create_and_read_back(self):\n"
@@ -2772,8 +2796,11 @@ def _emit_model_test(model: str, table: str, fields: list) -> None:
         "    def test_find_missing_returns_none(self):\n"
         "        assert __MODEL__.find_by_id(999999) is None\n"
     )
+    fk_imports, fk_setup = _fk_parent_setup(fk_specs, model)
     content = (
         content.replace("__PAYLOAD__", payload)
+        .replace("__FK_IMPORTS__", fk_imports)
+        .replace("__FK_SETUP__", fk_setup)
         .replace("__VALUE_ASSERT__", value_assert)
         .replace("__MODEL__", model)
         .replace("__TABLE__", table)
