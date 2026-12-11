@@ -1119,14 +1119,14 @@ class AuthMiddleware:
     def before_auth(request, response):
         """Block unauthenticated requests."""
         if "authorization" not in request.headers:
-            return request, response("Unauthorized", 401)
-        return request, response
+            return response("Unauthorized", 401)   # a Response answers and stops
+        return None                                # nothing continues
 
     @staticmethod
     def after_headers(request, response):
         """Add custom headers to every response."""
         response.add_header("X-Powered-By", "Tina4")
-        return request, response
+        return None   # change in place and return nothing, or return a Response to replace it
 
 @middleware(AuthMiddleware)
 @get("/api/protected")
@@ -1140,7 +1140,12 @@ async def protected(request, response):
 Request → before_* methods → any-methods → Route Handler → any-methods → after_* methods → Response
 ```
 
-If any before-method returns an error status (401, 403, 500), the route handler is skipped.
+What a hook returns decides what happens next (ADR-0045):
+
+- `before_*`: a Response answers and stops; `False` refuses with a 403; nothing continues.
+  A response left at 400 or more also stops the chain. Anything else is a logged 500.
+- `after_*`: a Response replaces the response; nothing keeps it. Anything else (`False`,
+  the `(request, response)` pair) is a logged 500. Every after hook always runs.
 
 ### Reuse middleware across routes
 
@@ -1151,8 +1156,8 @@ class AdminOnly:
     @staticmethod
     def before_check_admin(request, response):
         if request.headers.get("x-role") != "admin":
-            return request, response("Forbidden", 403)
-        return request, response
+            return response("Forbidden", 403)
+        return None
 
 # src/routes/admin.py
 from src.app.middleware import AdminOnly

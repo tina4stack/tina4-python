@@ -1436,11 +1436,11 @@ class ResponseCache:
             # HTML and cached JSON stays JSON (a str alone is text/plain).
             hit_response = response(entry.body, entry.status_code, entry.content_type or None)
             self._set_cache_headers(hit_response, "HIT", remaining)
-            # Returning the Response OBJECT is what short-circuits — see
-            # Middleware.apply_hook_result: "a Response object -> SHORT-CIRCUIT,
-            # and that object IS the response, at ANY status". Returning the
-            # (request, response) pair only REBINDS and continues, so the
-            # handler still ran and the cache never saved a single call.
+            # Returning the Response OBJECT is what answers - see the before
+            # table in Middleware.apply_before_result (ADR-0045): a Response
+            # answers at ANY status. The (request, response) pair only
+            # continues, so the handler would still run and the cache would
+            # never save a single call.
             return hit_response
 
         with self._lock:
@@ -1460,33 +1460,33 @@ class ResponseCache:
         middleware never worked outside the test stubs.
         """
         if self.ttl <= 0:
-            return request, response
+            return None
 
         method = getattr(request, "method", "GET")
         if method.upper() != "GET":
-            return request, response
+            return None
 
         # This response came OUT of the cache — the after pass still runs on a
         # short-circuit (by design, so audit/header hooks fire), so without this
         # the HIT would be re-stored and its X-Cache header overwritten to MISS.
         if _header_value(response, "X-Cache") == "HIT":
-            return request, response
+            return None
 
         route_ttl = self._get_route_ttl(request)
         cache_ttl = route_ttl if route_ttl is not None else self.ttl
         if cache_ttl <= 0:
-            return request, response
+            return None
 
         status_code = self._extract_status(response)
         if status_code not in self.status_codes:
-            return request, response
+            return None
 
         if not self._may_store(request, response):
-            return request, response
+            return None
 
         cache_ttl = _store_ttl(response, cache_ttl)
         if cache_ttl <= 0:
-            return request, response
+            return None
 
         vary = _vary_fields(response)
         entry = _CacheEntry(
@@ -1504,7 +1504,7 @@ class ResponseCache:
         # HIT will live.
         self._set_cache_headers(response, "MISS", cache_ttl)
 
-        return request, response
+        return None
 
     # ── RFC 9111 conformance ─────────────────────────────────────
 
