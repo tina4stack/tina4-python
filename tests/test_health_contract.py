@@ -62,17 +62,21 @@ if os.environ.get("TEST_BLOCKING_MW") == "1":
     Middleware.use(Blocker)
 
 
-@get("/{slug}")
-async def cms(slug, request, response):
-    return response("cms page " + slug)
+async def late(request, response):
+    return response("late")
 
 
 @get("/register-more")
 async def register_more(request, response):
     from tina4_python.core.router import Router
     for n in range(5):
-        Router.add("GET", f"/late/{n}", cms)
+        Router.add("GET", f"/late/{n}", late)
     return response("registered")
+
+
+@get("/{slug}")
+async def cms(slug, request, response):
+    return response("cms page " + slug)
 
 
 conflict = os.environ.get("TEST_CONFLICT", "")
@@ -343,7 +347,9 @@ class TestUptime:
         try:
             time.sleep(1.2)
             before = json.loads(_request(port, "GET", "/health")[2])["uptime"]
-            assert _request(port, "GET", "/register-more")[0] == 200
+            # Registered BEFORE the catch-all, so this really adds routes.
+            assert _request(port, "GET", "/register-more")[2] == "registered"
+            assert _request(port, "GET", "/late/3")[2] == "late"
             after = json.loads(_request(port, "GET", "/health")[2])["uptime"]
             assert before >= 1.0
             assert after >= before, (before, after)
