@@ -727,9 +727,13 @@ When helping a developer build with Tina4 Python, always follow these:
    Verbose names, lean code.
 
 3. **The framework is smart** — It handles type conversion automatically:
-   - Return a dict/object → JSON response
-   - Return a string → HTML response
-   - Return a number → Status code
+   - Return a dict, a list, an ORM model or a `DatabaseResult` → strict JSON (ISO 8601 dates,
+     base64 bytes, UUID and Decimal as strings)
+   - Return a string → `text/plain`, even when it looks like HTML: use `response.html(...)` or
+     `response.render(...)` for markup
+   - Return bytes → `application/octet-stream`
+   - Return a number or a bool → a JSON value (`return 404` is the body `404`, never a status)
+   - Return nothing → the response as the handler left it, or 204 when it never touched it
    - Receive a JSON POST body → automatically parsed into `request.body`
    - No manual `json.dumps()` needed to return JSON
 
