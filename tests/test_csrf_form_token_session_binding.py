@@ -120,12 +120,13 @@ def test_a_token_rendered_for_a_session_passes_on_that_session():
     assert victim.post("/save", own).status == 200
 
 
-def test_a_page_that_writes_no_session_still_binds_and_keeps_the_session():
-    # Nothing else stores the session on /fresh, so without a marker it would
-    # send no cookie, and the visitor's own POST would arrive under a new id.
+def test_a_page_that_writes_no_session_binds_to_the_csrf_cookie():
+    # Nothing stores a session on /fresh, so the token is bound to the signed
+    # tina4_csrf cookie instead (ADR-0119): the visitor's own POST passes,
+    # even after it signs in, and nobody else's does.
     visitor, other = Browser(), Browser()
     token = _rendered_token(visitor, "/fresh")
-    assert visitor.cookies, "rendering a bound token must leave a session cookie"
+    assert list(visitor.cookies) == ["tina4_csrf"], "no session is stored for the form"
     visitor.get("/login")
     other.get("/login")
 
@@ -173,9 +174,10 @@ def test_a_dispatch_does_not_leave_its_session_bound_afterwards():
 #
 # The check used to run only when BOTH sides had an id: a token with no
 # session_id claim skipped it, and so did a write whose session id could not be
-# resolved. Every dispatched request has a session before any template renders,
-# and a token rendered on a fresh session keeps that session (see above), so
-# the normal form flow always produces a bound token that its own POST matches.
+# resolved. A token rendered for a visitor with a session is bound to it, and
+# one rendered for a visitor without one is bound to the signed CSRF cookie
+# (ADR-0119, see above), so the normal form flow always produces a bound token
+# that its own POST matches.
 
 
 def _unbound_token():

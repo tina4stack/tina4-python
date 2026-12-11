@@ -11,6 +11,12 @@ authority for shipped versions.
 
 ## Unreleased (3.13.171)
 
+### A public form page stores no session (ADR-0119)
+
+- `{{ form_token() }}` rendered for a visitor without a session binds the token to a signed `tina4_csrf` cookie (HttpOnly, SameSite=Lax, Path=/, Secure on HTTPS, browser-session lifetime) instead of storing a session. A visitor with a session keeps the session binding. The CSRF middleware refuses a cookie-bound token without its cookie, with a cookie whose signature does not verify, or with another visitor's cookie (403 `CSRF_INVALID`).
+- A response carrying a cookie-bound token is sent `Cache-Control: no-store`, replacing any `Cache-Control` the route set, and `ResponseCache` never stores it.
+- Upgrading: forms rendered before the upgrade keep working (their session was stored and lives until it expires). During a rolling upgrade, an anonymous form rendered by 3.13.171 and posted to an older instance is refused with 403.
+
 ### Breaking: one buffered response, strict JSON (ADR-0050)
 
 The type of what a handler returns decides the response, never its contents, and every helper builds one buffered response that the framework sends once.
@@ -22,6 +28,18 @@ The type of what a handler returns decides the response, never its contents, and
 - **Status codes are 200-599** (`InvalidResponseStatus`); `redirect()` takes only 301, 302, 303, 307 or 308. `header()` replaces a header case-insensitively; `add_header()` appends. 204, 205 and 304 never carry a body, and HEAD gets the headers without one.
 - The dev admin shows raw driver values (a MySQL `TIME`, a `timedelta`) with a display-only conversion; a response never does.
 - The response cache now replays a cached entry with the content type it was stored with.
+
+### Added
+
+- **`TINA4_COEP`, an opt-in Cross-Origin-Embedder-Policy header (ADR-0097).** Unset or blank sends
+  no header, as before. `require-corp`, `credentialless` or `unsafe-none` is sent as written on
+  every response the security headers reach (routed, static, 404); with `TINA4_COOP=same-origin`
+  that makes the page cross-origin isolated, which `SharedArrayBuffer` and WASM threads need.
+  Any other value sends no header and logs one warning naming it. Proven by `tests/test_coep_contract.py` on a
+  real server.
+- **`ormcollection_contract.json` (ADR-0064).** The shared fixture ADR-0064 owed now drives
+  `tests/test_ormcollection_contract.py` against a real SQLite file and real PostgreSQL. No behaviour change: all
+  four frameworks already agreed on every call.
 
 ### Changed
 
