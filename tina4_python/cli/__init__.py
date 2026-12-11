@@ -179,21 +179,25 @@ def _parse_fk_specs(fields_str: str) -> dict[str, tuple[str, str | None]]:
     specs: dict[str, tuple[str, str | None]] = {}
     for part in (fields_str or "").split(","):
         bits = [b.strip() for b in part.strip().split(":")]
-        if len(bits) < 2 or bits[1].lower() != "fk":
-            continue
-        if len(bits) < 3 or not bits[2]:
-            raise ValueError(f"'{part.strip()}': an fk field needs a model, e.g. {bits[0]}:fk:Author")
-        action = None
-        if len(bits) > 3:
-            key = bits[3].lower()
-            if key not in FK_ACTIONS or len(bits) > 4:
-                raise ValueError(
-                    f"'{part.strip()}': unknown foreign key action '{bits[3]}'; "
-                    f"use one of: {', '.join(FK_ACTIONS)}"
-                )
-            action = FK_ACTIONS[key]
-        specs[bits[0]] = (bits[2], action)
+        if len(bits) >= 2 and bits[1].lower() == "fk":
+            specs[bits[0]] = _parse_fk_spec(part.strip(), bits)
     return specs
+
+
+def _parse_fk_spec(part: str, bits: list[str]) -> tuple[str, str | None]:
+    """``(Model, action or None)`` for one ``col:fk:Model[:action]`` part."""
+    if len(bits) < 3 or not bits[2]:
+        raise ValueError(f"'{part}': an fk field needs a model, e.g. {bits[0]}:fk:Author")
+    extra = bits[3:]
+    if not extra:
+        return bits[2], None
+    key = extra[0].lower()
+    if key not in FK_ACTIONS or len(extra) > 1:
+        raise ValueError(
+            f"'{part}': unknown foreign key action '{extra[0]}'; "
+            f"use one of: {', '.join(FK_ACTIONS)}"
+        )
+    return bits[2], FK_ACTIONS[key]
 
 
 def _fk_field_line(fname: str, model: str, action: str | None) -> str:
