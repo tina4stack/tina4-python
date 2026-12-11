@@ -113,7 +113,7 @@
     {
       "id": "cors-registered-by-default-in-php",
       "adr": "ADR-0048",
-      "rule": "A default app applies the CORS policy without the app registering CORS middleware: PHP's App start registers it as Python, Ruby and Node always have, and an app that also calls Router::use(CorsMiddleware::class) gets it once, not twice.",
+      "rule": "A default app applies the CORS policy without the app registering CORS middleware: PHP's App start registers it as Python, Ruby and Node always have (an app that still calls Router::use(CorsMiddleware::class) keeps working; the registration is idempotent).",
       "why": "PHP never enabled CORS in a normal application (Feature 34 H10-01): every TINA4_CORS_* setting was a no-op until application code opted in, so the same .env behaved differently in PHP than in the other three.",
       "suites": {
         "python": "tests/test_cors_contract.py",
