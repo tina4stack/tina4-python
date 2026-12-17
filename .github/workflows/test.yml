@@ -518,6 +518,19 @@ jobs:
                        "expected 140+. The leg ran but exercised almost nothing.")
           print(f"zero-dependency leg exercised {passed} passing tests, {skipped} driver-variant skips")
           PY
+          # The swallowed-error warning on the raw transport, with the driver
+          # really absent. Its driver variants run in the main job; they are
+          # deselected here (not skipped), so this leg must report 0 skipped.
+          uv run pytest -v tests/test_cache_swallowed_error_warning.py -k "not driver" \
+            | tee /tmp/zerodep-swallow.txt
+          python - <<'PY'
+          import re, sys
+          out = open("/tmp/zerodep-swallow.txt").read()
+          m = re.search(r"(\d+) passed", out)
+          if not m or int(m.group(1)) < 9 or re.search(r"\d+ (skipped|failed)", out):
+              sys.exit("the zero-dependency swallowed-error leg must pass 9+ tests with none skipped")
+          print(f"zero-dependency swallowed-error leg: {m.group(1)} passed, 0 skipped")
+          PY
 
       - name: Report results
         if: always()

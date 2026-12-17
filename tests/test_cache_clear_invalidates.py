@@ -177,7 +177,7 @@ def test_clear_leaves_another_tenants_keys_untouched(transport):
     if backend._client is not None:
         backend._client.set(outsider_key, "not-ours")
     else:
-        backend._resp_command("SET", outsider_key, "not-ours")
+        backend._resp_exchange("SET", outsider_key, "not-ours")
 
     backend.set(f"contract-{uuid.uuid4().hex}", {"row": 1}, 300)
     backend.clear()
@@ -185,7 +185,7 @@ def test_clear_leaves_another_tenants_keys_untouched(transport):
     if backend._client is not None:
         survived = backend._client.get(outsider_key)
     else:
-        survived = backend._resp_command("GET", outsider_key)
+        survived = backend._resp_exchange("GET", outsider_key)
     assert survived == "not-ours", (
         "clear() destroyed a key outside the tina4 prefix - it is flushing the "
         "whole server, not this cache"
@@ -194,7 +194,7 @@ def test_clear_leaves_another_tenants_keys_untouched(transport):
     if backend._client is not None:
         backend._client.delete(outsider_key)
     else:
-        backend._resp_command("DEL", outsider_key)
+        backend._resp_exchange("DEL", outsider_key)
 
 
 @redis_up
