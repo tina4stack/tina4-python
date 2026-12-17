@@ -1638,12 +1638,29 @@ class Database(DatabaseAsyncMixin):
 
         if engine == "firebird":
             gen_name = generator_name or f"GEN_{table.upper()}_ID"
-            # Create generator if it doesn't exist
-            try:
-                self.execute(f"CREATE GENERATOR {gen_name}")
-                self.commit()
-            except Exception:
-                pass  # Already exists
+            # First use: create the generator SEEDED from MAX(pk), so a table that
+            # already holds rows never gets back an id it has. It used to be
+            # created at 0, and the first id (1) collided with an existing row.
+            # Firebird 4+ hands out the START WITH value first. A concurrent first
+            # caller's CREATE fails because the sequence exists - then it draws.
+            exists = self.fetch_one(
+                "SELECT COUNT(*) AS n FROM RDB$GENERATORS WHERE RDB$GENERATOR_NAME = ?",
+                [gen_name.upper()],
+            )
+            if not exists or not int(next(iter(exists.values())) or 0):
+                try:
+                    max_row = self.fetch_one(
+                        f"SELECT COALESCE(MAX({pk_column}), 0) AS max_id FROM {table}"
+                    )
+                    start = int(next(iter(max_row.values())) or 0) + 1 if max_row else 1
+                except Exception:
+                    self.rollback()
+                    start = 1  # no such table: a free-standing named sequence
+                try:
+                    self.execute(f"CREATE SEQUENCE {gen_name} START WITH {start}")
+                    self.commit()
+                except Exception:
+                    self.rollback()  # a concurrent first caller created it
             row = self.fetch_one(
                 f"SELECT GEN_ID({gen_name}, 1) AS next_id FROM RDB$DATABASE"
             )
