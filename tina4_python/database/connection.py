@@ -1654,13 +1654,15 @@ class Database(DatabaseAsyncMixin):
                     )
                     start = int(next(iter(max_row.values())) or 0) + 1 if max_row else 1
                 except Exception:
-                    self.rollback()
                     start = 1  # no such table: a free-standing named sequence
                 try:
                     self.execute(f"CREATE SEQUENCE {gen_name} START WITH {start}")
                     self.commit()
                 except Exception:
-                    self.rollback()  # a concurrent first caller created it
+                    # A concurrent first caller created it. A failed statement
+                    # leaves a Firebird transaction usable, so no rollback here:
+                    # it would discard a caller's open transaction.
+                    pass
             row = self.fetch_one(
                 f"SELECT GEN_ID({gen_name}, 1) AS next_id FROM RDB$DATABASE"
             )
