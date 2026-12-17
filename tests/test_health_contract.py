@@ -32,7 +32,8 @@ import pytest
 from conftest import (_TEST_SECRET, boot_child_server, child_pythonpath, free_port,
                       kill_process_tree, send_graceful_shutdown)
 from tina4_python.core import health
-from tina4_python.core.health import Readiness, SystemRouteError
+from tina4_python.core.health import SystemRouteError
+from tina4_python.core.readiness import Readiness
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "health_contract.json").read_text(encoding="utf-8"))
