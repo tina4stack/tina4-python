@@ -187,13 +187,33 @@ class Post(ORM):
 Use `related_name=` on `ForeignKeyField` to rename the reverse accessor
 (`ForeignKeyField(to=Post, related_name="comments")` → `post.comments`).
 
-**Index the foreign key column: nothing does it for you.** `ForeignKeyField(to=User)` is read-side only: it
-wires the accessors, and Tina4 writes no index, no `REFERENCES` and no `ON DELETE` clause on any
-engine. PostgreSQL won't fill the gap. It never indexes a referencing column, even when you add
-the constraint by hand, so without the index every join on `user_id`, and every delete of a user,
-scans the whole posts table. That's quick on a seed database and slow in production. Write the
-index in a migration, and add the constraint in the same migration when the database must refuse
-orphan rows.
+**The column is indexed; the constraint is opt-in.** When `create_table()` or a migration from
+`tina4 generate model` builds the table, every `ForeignKeyField` column gets an index named
+`idx_<table>_<column>`, on every engine. Pass `index=False` to leave it out. Tina4 writes no
+`REFERENCES` and no `ON DELETE` unless the field asks for one:
+
+```python
+class Post(ORM):
+    id = IntegerField(primary_key=True, auto_increment=True)
+    user_id = ForeignKeyField(to=User, constraint=True, on_delete="cascade")
+    title = StringField()
+```
+
+`on_delete` takes `"cascade"`, `"set null"`, `"restrict"` or `"no action"` (the default), and
+only with `constraint=True`: on its own it raises. The database now refuses a `user_id` that
+points at nothing, and deleting a user deletes their posts. Create the users table before the
+posts table, or `create_table()` returns `False` and names the missing table. Firebird keeps its
+no-foreign-key rule: `constraint=True` raises `ForeignKeyNotSupportedError` there, while the
+index still applies.
+
+The generator takes the same choice: `tina4 generate model Post --fields
+"title:string,user_id:fk:User"` indexes the column, and `user_id:fk:User:cascade` adds the
+constraint too (`set_null`, `restrict` and `no_action` work the same way).
+
+A table that already exists, or one built from hand-written DDL, gets none of this. PostgreSQL
+never indexes a referencing column, so every join on `user_id`, and every delete of a user, scans
+the whole posts table. Add the index in a migration, and the constraint too when the database
+must refuse orphan rows:
 
 ```sql
 -- migrations/000005_posts_user_id.sql
@@ -202,8 +222,6 @@ CREATE INDEX idx_posts_user_id ON posts (user_id);
 ALTER TABLE posts ADD CONSTRAINT fk_posts_user
     FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE;
 ```
-
-Leave out `ON DELETE CASCADE` if a user's posts should block the delete instead.
 
 ## Soft Delete
 

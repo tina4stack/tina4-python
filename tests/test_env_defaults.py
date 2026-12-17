@@ -67,19 +67,14 @@ class TestCorsHeadersDefault:
         monkeypatch.setenv("TINA4_CORS_ORIGINS", "https://app.example.com")
 
         from tina4_python.core.middleware import CorsMiddleware
+        from tina4_python.core.request import Request
+        from tina4_python.core.response import Response
 
-        captured = {}
-
-        class FakeResponse:
-            def header(self, name, value):
-                captured[name.lower()] = value
-
-        class FakeRequest:
-            headers = {"origin": "https://app.example.com"}
-
-        mw = CorsMiddleware()
-        mw.apply(FakeRequest(), FakeResponse())
-        assert captured["access-control-allow-headers"] == "X-Custom-Header"
+        request = Request()
+        request.headers = {"origin": "https://app.example.com"}
+        response = Response()
+        CorsMiddleware().apply(request, response)
+        assert dict(response._headers)["access-control-allow-headers"] == "X-Custom-Header"
 
 
 # ── AI URL defaults resolve to localhost ─────────────────────────────

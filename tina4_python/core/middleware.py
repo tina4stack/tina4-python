@@ -59,6 +59,7 @@ import threading
 from urllib.parse import urlparse
 
 from tina4_python.core.rate_limiter import RateLimiter  # noqa: F401 — re-export for backward compat
+from tina4_python.core.cors_policy import CorsConfigError, CorsPolicy, resolve_cors_policy  # noqa: F401
 from tina4_python.core.response import Response
 
 
@@ -346,18 +347,6 @@ def _cors_warn_once(reason: str, message: str) -> None:
         logging.getLogger("tina4").warning(message)
 
 
-_CORS_ENV_KEYS = (
-    "TINA4_CORS_ORIGINS", "TINA4_CORS_METHODS", "TINA4_CORS_HEADERS",
-    "TINA4_CORS_MAX_AGE", "TINA4_CORS_CREDENTIALS",
-)
-
-
-def cors_env() -> tuple:
-    """The TINA4_CORS_* settings ``CorsMiddleware`` reads, as they stand now."""
-    return tuple(os.environ.get(key) for key in _CORS_ENV_KEYS)
-
-
-
 class CorsMiddleware:
     """CORS handler — reads config from env, injects headers.
 
@@ -369,8 +358,14 @@ class CorsMiddleware:
     CORS check treats ``*`` as a literal (not a wildcard) once the request's
     credentials mode is "include", so ``ACAO: *`` plus
     ``Access-Control-Allow-Credentials: true`` is rejected by every browser.
-    Emitting it is a framework bug, so the wildcard wins and credentials are
-    dropped with a warning rather than shipping a pair no browser accepts.
+    The server's policy refuses the pair at startup (ADR-0048,
+    ``resolve_cors_policy``); an instance built by hand with it still never
+    emits the pair - the wildcard wins and credentials are dropped with a
+    warning.
+
+    An allowed actual response carries ``Access-Control-Expose-Headers``
+    (``TINA4_CORS_EXPOSE_HEADERS``, default ``X-Request-ID``) so browser code
+    can read the request id; a preflight and a refusal carry none.
 
     ``Vary: Origin`` is emitted whenever the ACAO value is COMPUTED from the
     request's Origin — i.e. whenever an allow-list is configured, match or miss.
@@ -397,27 +392,44 @@ class CorsMiddleware:
         exact same two lines as the fall-through - it was superseded when the
         preflight moved into the dispatcher stage.
         """
-        CorsMiddleware().apply(request, response)
+        # The server's one policy, resolved at startup - never a second copy
+        # built from the environment on every request (ADR-0048).
+        from tina4_python.core.server import _cors
+        _cors.apply(request, response)
         return request, response
 
-    def __init__(self):
-        # What this instance was built from; the server's singleton is rebuilt
-        # in place when the environment no longer matches it (a policy set
-        # only in .env).
-        self._env_read = cors_env()
-        # Default is EMPTY, not "*" — deny by default (ADR-0018).
-        self.origins = os.environ.get("TINA4_CORS_ORIGINS", "")
-        self.methods = os.environ.get(
-            "TINA4_CORS_METHODS", "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-        )
-        self.headers = os.environ.get(
-            "TINA4_CORS_HEADERS",
-            "Content-Type,Authorization,X-Request-ID"
-        )
-        self.max_age = os.environ.get("TINA4_CORS_MAX_AGE", "86400")
-        self.credentials = os.environ.get(
-            "TINA4_CORS_CREDENTIALS", "false"
-        ).lower() in ("true", "1", "yes")
+    def __init__(self, policy: CorsPolicy | None = None):
+        """Build from ``policy``, or from the environment as it stands.
+
+        The server builds its instance from the validated policy it resolves
+        at startup (``resolve_cors_policy``). Built with no policy, the
+        environment is read as given - an embedding or a test that constructs
+        one by hand gets what it set, unvalidated.
+        """
+        if policy is not None:
+            self.origins = ",".join(policy.origins)
+            self.methods = ",".join(policy.methods)
+            self.headers = ",".join(policy.headers)
+            self.expose_headers = ", ".join(policy.expose_headers)
+            self.max_age = str(policy.max_age)
+            self.credentials = policy.credentials
+        else:
+            # Default is EMPTY, not "*" — deny by default (ADR-0018).
+            self.origins = os.environ.get("TINA4_CORS_ORIGINS", "")
+            self.methods = os.environ.get(
+                "TINA4_CORS_METHODS", "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+            )
+            self.headers = os.environ.get(
+                "TINA4_CORS_HEADERS",
+                "Content-Type,Authorization,X-Request-ID"
+            )
+            self.expose_headers = ", ".join(
+                p.strip() for p in os.environ.get("TINA4_CORS_EXPOSE_HEADERS", "X-Request-ID").split(",") if p.strip()
+            )
+            self.max_age = os.environ.get("TINA4_CORS_MAX_AGE", "86400")
+            self.credentials = os.environ.get(
+                "TINA4_CORS_CREDENTIALS", "false"
+            ).lower() in ("true", "1", "yes")
         # Everything as built, so a refresh can tell the instance was changed
         # by hand (a policy field, or an override set on it) and leave it be.
         self._as_built = dict(vars(self))
@@ -521,6 +533,7 @@ class CorsMiddleware:
         response.header("access-control-allow-methods", self.methods)
         response.header("access-control-allow-headers", self.headers)
         response.header("access-control-max-age", self.max_age)
+        self._expose(request, response)
 
         if self.credentials:
             if origin == "*":
@@ -535,6 +548,13 @@ class CorsMiddleware:
                 response.header("access-control-allow-credentials", "true")
 
         return response
+
+    def _expose(self, request, response) -> None:
+        """What browser code may read off the ACTUAL response (ADR-0048). On a
+        preflight the field means nothing, so it is left off."""
+        expose = getattr(self, "expose_headers", "")
+        if expose and not self.is_preflight(request):
+            response.header("access-control-expose-headers", expose)
 
     @staticmethod
     def _vary_origin(response) -> None:

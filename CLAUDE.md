@@ -69,7 +69,7 @@ Version 3.13.170 - Lightweight Python web framework. See https://tina4.com for f
 
 When using Firebird as the database engine:
 
-- **No triggers, no foreign keys** in migrations — use generators for auto-increment IDs
+- **No triggers, no foreign keys** in migrations — use generators for auto-increment IDs. `ForeignKeyField(constraint=True)` raises `ForeignKeyNotSupportedError` from `create_table()` on Firebird; the default foreign key index is still created
 - **ID generation** — Use generators: `generate_next_id(db, "GEN_FOO_ID", "FOO")` pattern
 - **Pagination** — Use `ROWS {skip+1} TO {skip+per_page}` syntax (not LIMIT/OFFSET)
 - **BLOB handling** — `fetch()` and `fetch_one()` auto-convert memoryview BLOB columns to bytes (PostgreSQL, Firebird). Values are raw bytes, not base64
@@ -282,6 +282,12 @@ class MyModel(ORM):
     # ForeignKeyField(to=Other) auto-wires belongs_to on this class
     # AND has_many on the referenced class (default key: ClassName.lower() + "s")
     # author_id = ForeignKeyField(to=Author, related_name="posts")
+    # create_table() indexes every ForeignKeyField column as idx_<table>_<column>
+    # (index=False opts out). The constraint is opt-in (ADR-0122):
+    # ForeignKeyField(to=Author, constraint=True, on_delete="cascade") emits
+    # FOREIGN KEY ... REFERENCES ... ON DELETE CASCADE on PostgreSQL/MySQL/MSSQL/
+    # SQLite and raises ForeignKeyNotSupportedError on Firebird. on_delete without
+    # constraint=True raises (read-side-only). Create parents before children.
 
 # Instance methods
 model = MyModel(data: dict | str = None, **kwargs)  # dict, JSON object string, or kwargs
