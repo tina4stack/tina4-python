@@ -11,6 +11,17 @@ authority for shipped versions.
 
 ## Unreleased (3.13.171)
 
+### Breaking: health and readiness are system routes (ADR-0046)
+
+- **Health and readiness are answered before everything else**: before sessions, CORS, rate limiting, your middleware and your routes. Middleware no longer runs on `/health`, `/__health`, `/ready`, `/__ready` or the configured paths. Migrate: move probe telemetry out of middleware; the request log still records probes.
+- **A route of your own on an exact reserved path stops the start**, naming the path. Migrate: move it (`/healthz`, `/status`); a parameterised catch-all is fine.
+- **`TINA4_HEALTH_PATH` and `TINA4_READINESS_PATH` are validated, not repaired.** A trailing slash, a parameter, a query, a space or a clash between the two stops the start naming the variable. Migrate: set a plain absolute path. Both are now read after `.env`.
+- **New readiness endpoint**: `/__ready` (`TINA4_READINESS_PATH`) and `/ready`, `{status, uptime, framework, checks}` (+ `version` in debug), 200 or 503. `Readiness.register(name, check)` / `unregister` / `list` / `clear_application_checks` in `tina4_python.core.health`; a check passes only on `True`. All checks share one `TINA4_READINESS_TIMEOUT` deadline (default 5 s). An opened `Database` registers `database`; a shared rate-limit provider registers `rate_limit` (its degraded flag). Migrate: point Kubernetes `readinessProbe` at `/ready`, and `Readiness.unregister("database")` if the database is optional.
+- **Readiness answers 503 from the moment graceful shutdown starts** (ADR-0047), while running requests finish; liveness stays 200.
+- **Uptime is monotonic** and no longer moves with the wall clock.
+- **Probes send `Cache-Control: no-store` and no `ETag`**; any response with `no-store` no longer gets the automatic ETag. OPTIONS answers 204 and other methods 405, with `Allow: GET, HEAD, OPTIONS`.
+- **Every shipped Dockerfile has a `HEALTHCHECK`** on `/health` using the image's own Python. Plain `docker run` does not restart an unhealthy container.
+
 ### Breaking: rate limiting settled (ADR-0049)
 
 The limiter stays off by default, as it was in Python; what it does once on, and what it accepts, changed.
