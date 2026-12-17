@@ -353,11 +353,12 @@ def test_huge_offset_with_limit_one_reports_a_representable_page(db):
 
 
 def test_to_paginate_caps_a_huge_page(db):
-    """DatabaseResult.to_paginate() caps the page at 2^53-1 for a direct caller too.
+    """to_paginate() caps the page at 2^53-1 for a direct caller too.
 
-    PHP, Ruby and Node build the AutoCrud envelope with to_paginate(), so the cap
-    lives there; Python's AutoCrud derives its own page, so its to_paginate() is
-    pinned here to stay at parity for anyone calling it directly.
+    Both envelope producers - DatabaseResult (db.fetch) and ModelCollection (the
+    ORM reads) - derive page = floor(offset / limit) + 1, so both are capped and
+    both are pinned here. Python's AutoCrud derives its own page (the case
+    above); this keeps the direct callers at parity with PHP/Ruby/Node.
     """
     Widget = _make_model()
     Widget.create_table()
@@ -369,3 +370,8 @@ def test_to_paginate_caps_a_huge_page(db):
     assert envelope["page"] == MAX_OFFSET, f"got page {envelope['page']}"
     assert envelope["offset"] == MAX_OFFSET
     assert envelope["records"] == []
+
+    collected = Widget.all(limit=1, offset=MAX_OFFSET).to_paginate()
+    assert collected["page"] == MAX_OFFSET, f"ModelCollection got page {collected['page']}"
+    assert collected["offset"] == MAX_OFFSET
+    assert collected["records"] == []

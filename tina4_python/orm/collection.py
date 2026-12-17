@@ -30,6 +30,8 @@ built-in. ``DatabaseResult`` keeps its ``.count`` property (it is not a list); b
 expose the identical seven-key ``to_paginate()`` envelope.
 """
 
+from tina4_python.core.response_data import SAFE_INTEGER_MAX
+
 
 class ModelCollection(list):
     """A ``list`` of ORM model instances plus the total for the query.
@@ -74,7 +76,8 @@ class ModelCollection(list):
         route returned a raw ``db.fetch()`` or an ORM query.
         """
         per_page = self._limit if self._limit and self._limit > 0 else len(self)
-        page = (self._offset // per_page) + 1 if per_page > 0 else 1
+        # Capped at 2^53-1 so the envelope always serialises (PAGE-DEC-01).
+        page = min((self._offset // per_page) + 1 if per_page > 0 else 1, SAFE_INTEGER_MAX)
         total_pages = max(1, -(-self._total // per_page)) if per_page > 0 else 1
         records = [m.to_dict() if hasattr(m, "to_dict") else m for m in self]
         return {
