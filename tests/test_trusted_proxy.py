@@ -41,7 +41,6 @@ def rate_limited(monkeypatch):
 
     Router.add("GET", "/trusted-proxy-probe", handler)
     server._rate_limiter.reset()
-    server._rate_limiter.configure_from_env()
     yield TestClient()
     server._rate_limiter.reset()
 
@@ -137,12 +136,16 @@ class TestTrustedProxyMatching:
         assert trusted_proxy_networks() == ()
         assert not is_trusted_proxy("10.0.0.1")
 
-    def test_trusted_proxy_ignores_a_malformed_entry(self, monkeypatch):
-        # A typo must not take the whole allow-list down with it.
+    def test_a_malformed_entry_stops_startup_and_trusts_nothing_at_runtime(self, monkeypatch):
+        # ADR-0049 supersedes ADR-0019's skip-and-log: startup refuses the
+        # value, naming it; should the environment change to it later, the
+        # safe reading is to trust no proxy at all.
+        from tina4_python.core.rate_limiter import RateLimitConfigError, load_policy
         monkeypatch.setenv("TINA4_TRUSTED_PROXIES", "10.0.0.0/8, not-an-ip, ::1")
-        assert is_trusted_proxy("10.1.2.3")
-        assert is_trusted_proxy("::1")
-        assert not is_trusted_proxy("192.168.0.1")
+        with pytest.raises(RateLimitConfigError, match="TINA4_TRUSTED_PROXIES"):
+            load_policy()
+        assert not is_trusted_proxy("10.1.2.3")
+        assert not is_trusted_proxy("::1")
 
 
 class TestForwardedForChain:
