@@ -84,9 +84,13 @@ class RouteRef:
             self._route["auth_required"] = True
         return self
 
-    def cache(self):
-        """Mark this route as cacheable."""
-        self._route["cached"] = True
+    def cache(self, max_age: int | None = None):
+        """Serve this route through the response cache.
+
+        ``max_age`` is the entry's lifetime in seconds; omitted, it is
+        TINA4_CACHE_TTL (default 60). The route gets the ResponseCache with all
+        of its rules (ADR-0020, RFC 9111 freshness, ADR-0119)."""
+        _mark_cached(self._route, max_age)
         return self
 
     def max_body_size(self, limit: int):
@@ -462,10 +466,13 @@ class Router:
             "max_body_size": (_valid_body_limit(options["max_body_size"])
                               if "max_body_size" in options
                               else getattr(handler, "_max_body_size", None)),
-            "cache_max_age": options.get("cache_max_age", 60),
+            "cache_max_age": options.get("cache_max_age"),
             "swagger_meta": swagger_meta or options.get("swagger_meta", {}),
             "template": template or options.get("template"),
         }
+        if getattr(handler, "_cached", False) or options.get("cached"):
+            _mark_cached(route, getattr(handler, "_cache_max_age", None) or options.get("cache_max_age"))
+
         # Replace semantics: re-registering the same (method, path) overwrites
         # the existing entry in place rather than appending a second one.
         # This is what makes dev hot-reload work — when a changed module is
@@ -1172,12 +1179,50 @@ def _valid_body_limit(limit) -> int:
 
 
 def cached(max_age: int = 60):
-    """Cache the response of this route."""
+    """Serve this route through the response cache for ``max_age`` seconds.
+
+    Works above or below the route decorator, with no middleware listed: the
+    route gets the ResponseCache with all of its rules (ADR-0020, RFC 9111
+    freshness, ADR-0119). A ResponseCache the route already lists is used, not
+    doubled, and ``max_age`` overrides its TTL.
+    """
     def decorator(fn):
+        # Below the route decorators: registration reads these attributes.
         fn._cached = True
         fn._cache_max_age = max_age
+        # Above them: every route already registered for this handler.
+        for ref in getattr(fn, "_route_refs", ()):
+            _mark_cached(ref._route, max_age)
         return fn
     return decorator
+
+
+def _mark_cached(route: dict, max_age=None) -> None:
+    """Put a route behind the response cache.
+
+    The route's own middleware gains a ResponseCache unless it already lists
+    one (class, instance or "ResponseCache[:ttl]" string); the dispatcher runs
+    one per class, so a ResponseCache listed later still runs only once. A
+    declared ``max_age`` is the entry's TTL; without one, TINA4_CACHE_TTL.
+    """
+    from tina4_python.cache import ResponseCache
+    route["cached"] = True
+    if max_age is not None:
+        route["cache_max_age"] = int(max_age)
+    ttl = route.get("cache_max_age")
+
+    def is_response_cache(mw):
+        if isinstance(mw, str):
+            return mw.partition(":")[0] == "ResponseCache"
+        return mw is ResponseCache or isinstance(mw, ResponseCache)
+
+    middleware = list(route.get("middleware") or [])
+    listed = [i for i, mw in enumerate(middleware) if is_response_cache(mw)]
+    if not listed:
+        middleware.append(ResponseCache(ttl=ttl) if ttl is not None else ResponseCache())
+    elif max_age is not None:
+        middleware[listed[0]] = ResponseCache(ttl=ttl)
+    route["middleware"] = middleware
 
 
 # ── Template Decorator ────────────────────────────────────────
