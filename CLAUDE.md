@@ -180,7 +180,7 @@ from tina4_python.core.router import get, post, put, patch, delete, any_method, 
 # Wildcard routes: @get("/api/files/*")  — * matches all remaining path segments
 @noauth()                        # Make write route public
 @secured()                       # Protect a GET route
-@cached(max_age: int = 60)
+@cached(max_age: int = 60)        # Response-cache this GET route for max_age seconds (no middleware needed; above or below @get)
 @max_body_size(limit: int)       # Per-route body cap in bytes (replaces TINA4_MAX_UPLOAD_SIZE; applies before the auth gate)
 @middleware(middleware_class, specific_methods: list | None = None)
 @template(twig_file: str)        # Auto-render dict return through Frond template
@@ -834,7 +834,8 @@ from tina4_python.cache import ResponseCache, cache_stats, clear_cache
 async def products(request, response):
     return response(expensive_query())
 
-# Per-route TTL override via @cached decorator
+# Per-route cache with its own TTL: no middleware needed, above or below @get.
+# Router.get(path, handler).cache() / .cache(120) does the same.
 @cached(max_age=120)
 @get("/api/slow")
 async def slow(request, response):
@@ -1016,7 +1017,7 @@ uv run tina4python test   # Discovers @tests in src/**/*.py
 - SameSite=Lax default on session cookies (`TINA4_SESSION_SAMESITE`)
 - `tina4 deploy docker` generates Dockerfile and .dockerignore
 - Demos: none ship with the framework. They live in tina4stack/tina4-demos (`python/` folder), and the welcome page links to them (see `demos/README.md`)
-- Race-safe `get_next_id()` with atomic sequence table (`tina4_sequences`) for SQLite/MySQL/MSSQL; PostgreSQL auto-creates sequences
+- Race-safe `get_next_id()` with atomic sequence table (`tina4_sequences`) for SQLite/MySQL/MSSQL; PostgreSQL auto-creates sequences; Firebird creates `GEN_<TABLE>_ID` on first use seeded from `MAX(pk)`, so a table that already holds rows never gets back an id it has
 - Frond template engine optimizations: pre-compiled regexes, lazy loop context (copy-on-write), filter chain caching, path split caching, inline common filters (11-15% speedup)
 - SSE/Streaming via `response.stream()` — Server-Sent Events support for real-time data push. Pass an async generator; framework handles chunked transfer encoding, `text/event-stream` content type, and connection keep-alive
 - MCP server (`tina4_python.mcp`): built-in dev tools auto-start when MCP is a capability of the deployment. Developer API: `McpServer`, `@mcp_tool`, `@mcp_resource`. JSON-RPC 2.0 over SSE. **Security is a two-layer gate (v3.13.40):** `is_enabled()` is a pure capability gate (explicit `TINA4_MCP` wins, else `TINA4_DEBUG`; host-independent), and `is_request_allowed(remote_ip, has_valid_token)` authorises each request on the RAW socket peer (`request.remote_ip`, never X-Forwarded-For): loopback always; a remote caller needs `TINA4_MCP_REMOTE=true` AND a token matching `TINA4_MCP_TOKEN` (sent as Authorization Bearer / X-MCP-Token). When `TINA4_MCP_TOKEN` is unset the MCP transport alone keeps its documented `TINA4_API_KEY` fallback (ADR-0082 s4); the other `/__dev` routes never accept the API key (ADR-0078). With no token configured at all, remote is always denied. Every `/__dev` request (reads too), the MCP endpoints and the `/__dev_reload` socket also require a loopback Host (`localhost`, `127.0.0.1`, `[::1]` or `TINA4_HOST`) and refuse `Sec-Fetch-Site: same-site`/`cross-site` (ADR-0078). `/health` omits `version` outside debug. All MCP surfaces (REST shim, JSON-RPC, SSE) 404 a disallowed caller. `database_query` is SELECT/WITH-only and rejects stacked statements; the file tools are sandboxed to the project root. `is_localhost()` is informational only, not the gate. **`TINA4_DEV_ALLOWED_PEERS`** (opt-in, default none) is a comma-separated IP/CIDR allow-list of RAW socket peers (v4/v6, never a forwarded header) admitted to `/__dev` - the documented way to reach the dashboard from a Docker dev box whose requests arrive from the container-network gateway, e.g. `172.16.0.0/12` (#279). `/__dev/toolbar.css` and `/__dev/toolbar.js` are static and always load; a viewer the gate would refuse gets no toolbar injected

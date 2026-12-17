@@ -53,6 +53,13 @@ from tina4_python.debug import Log
 # a client could request the whole table in one query (?limit=1000000).
 MAX_PER_PAGE = 100
 
+# The offset ceiling, 2^53-1: the largest integer every runtime in the family
+# (JavaScript's Number included) holds exactly, and inside PostgreSQL's bigint.
+# A bigger ?offset= (or one derived from a huge ?page=) is clamped to it rather
+# than reaching the driver, where it was an OverflowError on SQLite and
+# "bigint out of range" on PostgreSQL - a 500 either way.
+MAX_OFFSET = 9007199254740991
+
 
 # CRUD-MASS-ASSIGNMENT: the columns a write BODY is allowed to set. A client
 # body is never trusted verbatim — only fields the model DECLARES pass
@@ -93,19 +100,26 @@ def _parse_list_pagination(query) -> tuple[int, int, int]:
     (REQ-PARAM-POLLUTION, 3.13.99). PAGE-DEC-01: page < 1 clamps to 1 BEFORE the
     offset is derived (so offset can never go negative), and per_page/limit are
     capped at MAX_PER_PAGE BEFORE the same derivation so offset lines up with the
-    size actually used. Any bad value falls back to limit 10 / offset 0 / page 1.
+    size actually used. PAGE-DEC-01 completed (3.13.171): the same clamp-not-
+    refuse rule at the other end - limit/per_page are floored at 1 and offset is
+    clamped to [0, MAX_OFFSET] on both paths, so a ?limit=0 can no longer bypass
+    the cap (it read the whole table), a ?offset=-5 never reaches SQL as a
+    negative offset, and a huge offset or page is clamped instead of overflowing
+    the driver. page is derived from the clamped offset, so the envelope always
+    describes the query that ran. Any non-numeric value falls back to limit 10 /
+    offset 0 / page 1.
     """
     try:
         limit = int(query.get("limit", query.get("per_page", 10)))
         offset = int(query.get("offset", 0))
         if "page" in query and "offset" not in query:
             page = max(1, int(query.get("page", 1)))
-            per_page = min(int(query.get("per_page", limit)), MAX_PER_PAGE)
-            offset = (page - 1) * per_page
-            limit = per_page
+            limit = max(1, min(int(query.get("per_page", limit)), MAX_PER_PAGE))
+            offset = (page - 1) * limit
         else:
-            limit = min(limit, MAX_PER_PAGE)
-            page = (offset // limit) + 1 if limit else 1
+            limit = max(1, min(limit, MAX_PER_PAGE))
+        offset = min(max(0, offset), MAX_OFFSET)
+        page = (offset // limit) + 1
     except (ValueError, TypeError):
         return 10, 0, 1
     return limit, offset, page

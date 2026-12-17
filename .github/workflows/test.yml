@@ -634,6 +634,18 @@ jobs:
             echo "::error::foreign key contract skipped Firebird cases - the live coverage did not run."; exit 1
           fi
 
+      # The get_next_id seed case on Firebird: rows 1..5 exist, the first id must
+      # be 6. Collected only when TINA4_TEST_FIREBIRD_URL is set, so it runs here.
+      - name: Run Firebird next-id seed case (no-silent-skip guard)
+        run: |
+          set -o pipefail
+          out=$(uv run pytest tests/test_nextid_contract.py -k "continues_after and firebird" -v 2>&1 | tee /dev/stderr)
+          printf '%s\n' "$out" | grep -qE "[1-9][0-9]* passed" || {
+            echo "::error::the Firebird next-id seed case did not run."; exit 1; }
+          if printf '%s\n' "$out" | grep -qE "[1-9][0-9]* skipped"; then
+            echo "::error::the Firebird next-id seed case skipped."; exit 1
+          fi
+
       # The driver-level live class in the shared driver suite. Its gate imports
       # firebird-driver first (the adapter's own preference order), so with the
       # driver installed and the server up it must RUN, not skip.

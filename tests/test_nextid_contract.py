@@ -306,3 +306,53 @@ def test_concurrent_mongo_next_id_yields_distinct_ids():
         except Exception:
             pass
         _close(db)
+
+
+# -- nextid-seeds-from-existing-rows ------------------------------------------
+# A table that already holds rows (loaded by raw SQL, a migration, an import)
+# must not hand out an id it already has. The first get_next_id() on it returns
+# MAX(pk) + 1, on every engine. Firebird used to create its generator at 0, so
+# the first id was 1 and the insert collided with the existing row.
+from tests.db_engine_matrix import engines as _matrix  # noqa: E402
+
+_SEED_ENGINES = [e for e, *_ in _matrix() if e in ("sqlite", "postgres", "mysql", "mssql", "firebird")]
+
+
+def _drop_seed_artifacts(db, engine, table):
+    """Drop the table and whatever counter get_next_id() made for it."""
+    statements = [f"DROP TABLE {table}"]
+    if engine == "firebird":
+        statements.append(f"DROP SEQUENCE GEN_{table.upper()}_ID")
+    elif engine == "postgres":
+        statements.append(f"DROP SEQUENCE IF EXISTS {table}_id_seq")
+    else:
+        statements.append(f"DELETE FROM tina4_sequences WHERE seq_name = '{table}.id'")
+    for sql in statements:
+        try:
+            db.execute(sql)
+            db.commit()
+        except Exception:
+            db.rollback()
+
+
+@pytest.mark.parametrize("engine", _SEED_ENGINES)
+def test_first_next_id_on_a_table_with_rows_continues_after_the_max_id(engine, tmp_path):
+    url, user, password = next((u, us, pw) for e, u, us, pw in _matrix(str(tmp_path / "seed.db")) if e == engine)
+    db = Database(url, user, password)
+    table = f"nid_seed_{uuid.uuid4().hex[:8]}"
+    try:
+        db.execute(f"CREATE TABLE {table} (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20))")
+        db.commit()
+        for i in range(1, 6):
+            db.execute(f"INSERT INTO {table} (id, name) VALUES (?, ?)", [i, f"row{i}"])
+        db.commit()
+        first = db.get_next_id(table)
+        second = db.get_next_id(table)
+        assert (first, second) == (6, 7), f"{engine}: first next id {first}, then {second}"
+        # The id really is free: inserting it succeeds and there are now six rows.
+        db.execute(f"INSERT INTO {table} (id, name) VALUES (?, ?)", [first, "new"])
+        db.commit()
+        assert db.fetch_one(f"SELECT COUNT(*) AS n FROM {table}")
+    finally:
+        _drop_seed_artifacts(db, engine, table)
+        db.close()
