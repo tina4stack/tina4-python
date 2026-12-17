@@ -20,6 +20,7 @@ import http.client
 import json
 import re
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,19 @@ ROUTES = textwrap.dedent('''
     @get("/route-cache/form")
     async def form(request, response):
         return response.render("form.twig", {})
+
+
+    @cached(max_age=%(ttl)d)
+    @get("/route-cache/ttl-clock")
+    async def ttl_clock(request, response):
+        return response({"calls": _count("ttl-clock")})
+
+
+    @cached(max_age=%(ttl)d)
+    @get("/route-cache/miss-lifetime")
+    async def miss_lifetime(request, response):
+        response.header("Cache-Control", "max-age=%(max_age)d")
+        return response({"calls": _count("miss-lifetime")})
 
 
     @get("/route-cache/plain")
@@ -194,3 +208,32 @@ def test_a_route_not_declared_cached_is_not_cached(port):
     _, headers, second = _get(port, "/route-cache/plain")
     assert "x-cache" not in headers
     assert _calls(second) == _calls(first) + 1
+
+
+# -- x-cache-ttl-reports-the-entry-lifetime -----------------------------------
+
+
+def test_a_miss_reports_the_lifetime_the_entry_was_stored_with(port):
+    _, headers, _ = _get(port, "/route-cache/miss-lifetime")
+    assert headers.get("x-cache") == "MISS"
+    assert headers.get("x-cache-ttl") == str(VALUES["response_max_age"])
+
+
+def test_a_hit_reports_the_seconds_the_entry_has_left(port):
+    _, miss, _ = _get(port, "/route-cache/ttl-clock")
+    assert miss.get("x-cache") == "MISS"
+    assert miss.get("x-cache-ttl") == str(VALUES["declared_ttl"])
+    time.sleep(VALUES["hit_wait_seconds"])
+    _, hit, body = _get(port, "/route-cache/ttl-clock")
+    assert hit.get("x-cache") == "HIT"
+    left = int(hit["x-cache-ttl"])
+    expected = VALUES["declared_ttl"] - VALUES["hit_wait_seconds"]
+    assert expected - 1 <= left <= expected, left
+    assert _calls(body) == 1
+
+
+def test_a_response_the_cache_does_not_store_carries_no_x_cache_header(port):
+    for _ in range(2):
+        _, headers, _ = _get(port, "/route-cache/no-store")
+        assert "x-cache" not in headers
+        assert "x-cache-ttl" not in headers
