@@ -804,15 +804,29 @@ class Log:
     })
 
     @classmethod
-    def _caller_name(cls) -> str | None:
+    def _caller_name(cls, levels_back: int = 0) -> str | None:
+        """Return the calling application function's name, or None.
+
+        The logger's own frames (``_OWN_FRAMES``) are always skipped.
+        ``levels_back`` then skips that many ADDITIONAL application frames above
+        the direct caller, so a logging wrapper can pass ``levels_back=1`` and
+        have the log name its own caller instead of the wrapper. Walking past
+        the top of the stack yields None rather than raising. Default 0 keeps
+        the original behaviour unchanged.
+        """
         try:
             import inspect
+            skip = levels_back if levels_back > 0 else 0
             frame = inspect.currentframe()
-            for _ in range(16):
+            for _ in range(16 + skip):
                 if frame is None:
                     return None
                 name = frame.f_code.co_name
                 if name not in cls._OWN_FRAMES:
+                    if skip > 0:
+                        skip -= 1
+                        frame = frame.f_back
+                        continue
                     if name in ("<module>", "<lambda>", "<genexpr>", "<listcomp>", "<setcomp>", "<dictcomp>"):
                         return None
                     return name
@@ -824,7 +838,7 @@ class Log:
     # ── event methods (Decision 23, section 5) ──────────────────────────
 
     @classmethod
-    def _emit(cls, level: str, message, context=None) -> None:
+    def _emit(cls, level: str, message, context=None, levels_back: int = 0) -> None:
         snap = cls._ensure()
         console_ok = snap.stdout_enabled and LEVELS[level] >= LEVELS[snap.level]
         file_ok = snap.file_enabled and LEVELS[level] >= LEVELS[snap.file_level]
@@ -832,7 +846,7 @@ class Log:
             return
 
         request_id = get_request_id()
-        caller_name = cls._caller_name() if snap.caller else None
+        caller_name = cls._caller_name(levels_back) if snap.caller else None
         event = _build_event(level, message, request_id, caller_name, context)
 
         if console_ok:
@@ -879,26 +893,27 @@ class Log:
         return merged
 
     @classmethod
-    def debug(cls, message, context=None, **kwargs):
-        cls._emit("DEBUG", message, cls._merge_context(context, kwargs))
+    def debug(cls, message, context=None, *, levels_back: int = 0, **kwargs):
+        cls._emit("DEBUG", message, cls._merge_context(context, kwargs), levels_back)
 
     @classmethod
-    def info(cls, message, context=None, **kwargs):
-        cls._emit("INFO", message, cls._merge_context(context, kwargs))
+    def info(cls, message, context=None, *, levels_back: int = 0, **kwargs):
+        cls._emit("INFO", message, cls._merge_context(context, kwargs), levels_back)
 
     @classmethod
-    def warning(cls, message, context=None, **kwargs):
-        cls._emit("WARNING", message, cls._merge_context(context, kwargs))
+    def warning(cls, message, context=None, *, levels_back: int = 0, **kwargs):
+        cls._emit("WARNING", message, cls._merge_context(context, kwargs), levels_back)
 
     @classmethod
-    def error(cls, message, context=None, **kwargs):
-        cls._emit("ERROR", message, cls._merge_context(context, kwargs))
+    def error(cls, message, context=None, *, levels_back: int = 0, **kwargs):
+        cls._emit("ERROR", message, cls._merge_context(context, kwargs), levels_back)
 
     @classmethod
-    def critical(cls, message, context=None, **kwargs):
+    def critical(cls, message, context=None, *, levels_back: int = 0, **kwargs):
         """Critical-level log -- the highest severity. Always emitted like
-        every other level, subject only to the configured threshold."""
-        cls._emit("CRITICAL", message, cls._merge_context(context, kwargs))
+        every other level, subject only to the configured threshold. Like the
+        other event methods, ``levels_back`` skips extra caller frames."""
+        cls._emit("CRITICAL", message, cls._merge_context(context, kwargs), levels_back)
 
 
 def ensure_utf8_stdio() -> None:

@@ -444,6 +444,35 @@ def test_optional_fields_and_sorted_context_have_exact_order(tmp_path, monkeypat
     assert list(entry["context"]["a"].keys()) == ["b", "y"]
 
 
+def test_caller_depth_override_names_the_wrappers_caller(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def log_via_wrapper(message):
+        Log.info(message, levels_back=1)  # stamp my caller, not me
+
+    def wrapper_caller():
+        log_via_wrapper("through a wrapper")
+
+    wrapper_caller()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "wrapper_caller"     # the wrapper's caller
+    assert entry["function"] != "log_via_wrapper"    # not the wrapper itself
+
+
+def test_caller_depth_beyond_the_stack_omits_the_function(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def log_off_the_top():
+        Log.info("off the top", levels_back=999)  # more frames than exist
+
+    log_off_the_top()  # must not raise
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["message"] == "off the top"
+    assert "function" not in entry  # walked off the top: no name, no crash
+
+
 def test_native_scalar_messages_use_json_spelling(tmp_path):
     Log.configure(format="json", output="file", log_dir=str(tmp_path))
     for message in (None, True, False, 42, 1.5):
