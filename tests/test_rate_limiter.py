@@ -11,6 +11,10 @@ from tina4_python.core.middleware import RateLimiter
 from tina4_python.core.response import Response
 
 
+def _hdr(resp):
+    return {name.lower(): value for name, value in resp._headers}
+
+
 @pytest.fixture
 def clean_rate_env(monkeypatch):
     """Remove rate limiter env vars so defaults apply."""
@@ -21,8 +25,9 @@ def clean_rate_env(monkeypatch):
 class TestRateLimiterDefaults:
 
     def test_default_limit(self, clean_rate_env):
+        # ADR-0049: off by default; when switched on the default is 240 per 60s.
         rl = RateLimiter()
-        assert rl.limit == 100
+        assert rl.limit == 240
 
     def test_default_window(self, clean_rate_env):
         rl = RateLimiter()
@@ -53,7 +58,7 @@ class TestRateLimiterCheck:
         rl = RateLimiter()
         _, info = rl.check("192.168.1.1")
         assert "limit" in info
-        assert info["limit"] == 100
+        assert info["limit"] == 240
 
     def test_info_has_remaining_field(self, clean_rate_env):
         rl = RateLimiter()
@@ -106,47 +111,42 @@ class TestRateLimiterHeaders:
         resp = Response()
         info = {"limit": 100, "remaining": 99, "reset": 60}
         rl.apply_headers(resp, info)
-        header_dict = dict(resp._headers)
-        assert header_dict.get("x-ratelimit-limit") == "100"
+        assert _hdr(resp).get("x-ratelimit-limit") == "100"
 
     def test_apply_headers_sets_remaining(self, clean_rate_env):
         rl = RateLimiter()
         resp = Response()
         info = {"limit": 100, "remaining": 50, "reset": 60}
         rl.apply_headers(resp, info)
-        header_dict = dict(resp._headers)
-        assert header_dict.get("x-ratelimit-remaining") == "50"
+        assert _hdr(resp).get("x-ratelimit-remaining") == "50"
 
     def test_apply_headers_sets_reset(self, clean_rate_env):
         rl = RateLimiter()
         resp = Response()
-        info = {"limit": 100, "remaining": 50, "reset": 30}
+        info = {"limit": 100, "remaining": 50, "reset": 1786363030}
         rl.apply_headers(resp, info)
-        header_dict = dict(resp._headers)
-        assert header_dict.get("x-ratelimit-reset") == "30"
+        assert _hdr(resp).get("x-ratelimit-reset") == "1786363030"
 
 
 class TestRateLimiterCleanup:
+    """A bucket that has refilled carries no state and is swept (ADR-0049)."""
 
-    def test_cleanup_removes_expired_ips(self, monkeypatch):
-        monkeypatch.setenv("TINA4_RATE_LIMIT", "100")
-        monkeypatch.setenv("TINA4_RATE_WINDOW", "1")
-        rl = RateLimiter()
-        rl.check("10.0.0.1")
-        # Simulate time passage by manipulating timestamps
-        now = time.monotonic()
-        rl._requests["10.0.0.1"] = [now - 10]  # expired
-        rl._cleanup(now)
-        assert "10.0.0.1" not in rl._requests
+    def test_cleanup_removes_expired_ips(self):
+        from tina4_python.core.rate_limiter import MemoryStore
+        store = MemoryStore()
+        store.consume("ip:10.0.0.1", 100, 1, 0.0, 1786363000.0)
+        # one token back in 1/100 s; a window later the sweep finds it full
+        store.consume("ip:10.0.0.2", 100, 1, 10.0, 1786363010.0)
+        assert store.size() == 1
 
-    def test_cleanup_keeps_active_ips(self, monkeypatch):
-        monkeypatch.setenv("TINA4_RATE_LIMIT", "100")
-        monkeypatch.setenv("TINA4_RATE_WINDOW", "60")
-        rl = RateLimiter()
-        rl.check("10.0.0.1")
-        now = time.monotonic()
-        rl._cleanup(now)
-        assert "10.0.0.1" in rl._requests
+    def test_cleanup_keeps_active_ips(self):
+        from tina4_python.core.rate_limiter import MemoryStore
+        store = MemoryStore()
+        store.consume("ip:10.0.0.9", 100, 60, 0.0, 1786363000.0)   # full again at 0.6s
+        for _ in range(50):
+            store.consume("ip:10.0.0.1", 100, 60, 59.0, 1786363059.0)  # full again at 89s
+        store.consume("ip:10.0.0.2", 100, 60, 60.0, 1786363060.0)  # the next sweep
+        assert store.size() == 2
 
 
 class TestRateLimiterEnforcement:
@@ -170,32 +170,30 @@ class TestRateLimiterEnforcement:
         resp = Response()
         _, out = rl.apply(self._request(), resp)
         assert out.status_code == 200
-        assert dict(resp._headers).get("x-ratelimit-limit") == "3"
+        assert _hdr(resp).get("x-ratelimit-limit") == "3"
 
     def test_apply_refuses_over_limit_with_429_and_retry_after(self, monkeypatch):
         monkeypatch.setenv("TINA4_RATE_LIMIT", "3")
         monkeypatch.setenv("TINA4_RATE_WINDOW", "60")
         rl = RateLimiter()
-        req = self._request()
         statuses = []
         for _ in range(4):
             resp = Response()
-            _, out = rl.apply(req, resp)
+            _, out = rl.apply(self._request(), resp)
             statuses.append(out.status_code)
         assert statuses == [200, 200, 200, 429]
         # the refused response carries retry-after and the rate-limit headers
-        assert dict(resp._headers).get("retry-after") is not None
-        assert dict(resp._headers).get("x-ratelimit-remaining") == "0"
+        assert _hdr(resp).get("retry-after") is not None
+        assert _hdr(resp).get("x-ratelimit-remaining") == "0"
 
     def test_shared_before_rate_limit_refuses_over_limit(self, monkeypatch):
         monkeypatch.setenv("TINA4_RATE_LIMIT", "2")
         monkeypatch.setenv("TINA4_RATE_WINDOW", "60")
         RateLimiter._shared_instance = None
-        req = self._request("10.0.0.2")
         statuses = []
         for _ in range(3):
             resp = Response()
-            _, out = RateLimiter.before_rate_limit(req, resp)
+            _, out = RateLimiter.before_rate_limit(self._request("10.0.0.2"), resp)
             statuses.append(out.status_code)
         RateLimiter._shared_instance = None
         assert statuses == [200, 200, 429]
@@ -204,12 +202,9 @@ class TestRateLimiterEnforcement:
         from tina4_python.core.middleware import RateLimiterMiddleware
         monkeypatch.setenv("TINA4_RATE_LIMIT", "2")
         monkeypatch.setenv("TINA4_RATE_WINDOW", "60")
-        RateLimiterMiddleware._limiter = None
-        req = self._request("10.0.0.3")
         statuses = []
         for _ in range(3):
             resp = Response()
-            _, out = RateLimiterMiddleware.before_rate_limit(req, resp)
+            _, out = RateLimiterMiddleware.before_rate_limit(self._request("10.0.0.3"), resp)
             statuses.append(out.status_code)
-        RateLimiterMiddleware._limiter = None
         assert statuses == [200, 200, 429]

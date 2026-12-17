@@ -55,7 +55,7 @@ class PreMatchAfter:
     def after_release(request, response):
         PreMatchAfter.in_flight -= 1
         PreMatchAfter.runs += 1
-        return request, response
+        return None
 
 
 class PostMatchAfter:
@@ -64,7 +64,7 @@ class PostMatchAfter:
     @staticmethod
     def after_count(request, response):
         PostMatchAfter.runs += 1
-        return request, response
+        return None
 
 
 @pytest.fixture(autouse=True)

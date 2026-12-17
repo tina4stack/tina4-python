@@ -55,7 +55,7 @@ ROUTES = textwrap.dedent('''
         @staticmethod
         def after_audit(request, response):
             time.sleep(1.5)
-            return request, response
+            return None
 
 
     class AsyncDeny:
@@ -76,7 +76,7 @@ ROUTES = textwrap.dedent('''
         async def after_tag(request, response):
             await asyncio.sleep(0.01)
             response.header("X-Async-After", "awaited")
-            return request, response
+            return None
 
 
     class SetsTenant:
@@ -89,7 +89,7 @@ ROUTES = textwrap.dedent('''
         @staticmethod
         def after_tenant(request, response):
             response.header("X-Tenant-After", TENANT.get())
-            return request, response
+            return None
 
 
     @middleware(BlockingLookup)

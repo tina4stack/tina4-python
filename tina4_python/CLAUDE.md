@@ -1119,14 +1119,14 @@ class AuthMiddleware:
     def before_auth(request, response):
         """Block unauthenticated requests."""
         if "authorization" not in request.headers:
-            return request, response("Unauthorized", 401)
-        return request, response
+            return response("Unauthorized", 401)   # a Response answers and stops
+        return None                                # nothing continues
 
     @staticmethod
     def after_headers(request, response):
         """Add custom headers to every response."""
         response.add_header("X-Powered-By", "Tina4")
-        return request, response
+        return None   # change in place and return nothing, or return a Response to replace it
 
 @middleware(AuthMiddleware)
 @get("/api/protected")
@@ -1140,7 +1140,12 @@ async def protected(request, response):
 Request → before_* methods → any-methods → Route Handler → any-methods → after_* methods → Response
 ```
 
-If any before-method returns an error status (401, 403, 500), the route handler is skipped.
+What a hook returns decides what happens next (ADR-0045):
+
+- `before_*`: a Response answers and stops; `False` refuses with a 403; nothing continues.
+  A response left at 400 or more also stops the chain. Anything else is a logged 500.
+- `after_*`: a Response replaces the response; nothing keeps it. Anything else (`False`,
+  the `(request, response)` pair) is a logged 500. Every after hook always runs.
 
 ### Reuse middleware across routes
 
@@ -1151,8 +1156,8 @@ class AdminOnly:
     @staticmethod
     def before_check_admin(request, response):
         if request.headers.get("x-role") != "admin":
-            return request, response("Forbidden", 403)
-        return request, response
+            return response("Forbidden", 403)
+        return None
 
 # src/routes/admin.py
 from src.app.middleware import AdminOnly
@@ -1711,7 +1716,7 @@ TINA4_DEBUG=true                  # Enable dev mode (toolbar, live reload, error
 TINA4_LOG_LEVEL=INFO              # Log verbosity: ALL, DEBUG, INFO, WARNING, ERROR, CRITICAL (default: INFO)
 TINA4_LOCALE=en                   # Language for framework messages (en, fr, af, zh, ja, es)
 TINA4_DEFAULT_WEBSERVER=FALSE     # TRUE pins Tina4's built-in asyncio webserver even when a production ASGI server (uvicorn/hypercorn/granian) is installed. Unset/FALSE: a production server is used when one is importable and TINA4_DEBUG is off
-TINA4_SHUTDOWN_TIMEOUT=30         # Seconds to drain in-flight requests on SIGTERM/SIGINT (default 30). Honoured on the built-in server, and mapped onto uvicorn's timeout_graceful_shutdown / hypercorn's graceful_timeout. granian has no drain deadline, so it is not honoured there (logged at startup). A non-positive or unparseable value warns and uses 30
+TINA4_SHUTDOWN_TIMEOUT=30         # Total shutdown budget in seconds on SIGTERM/SIGINT (default 30, ADR-0047): requests drain for timeout - min(5, timeout/4), then on_shutdown hooks (LIFO, database still open) and resource close get the reserve. uvicorn gets ceil(drain) as timeout_graceful_shutdown, hypercorn the drain as graceful_timeout; granian has no drain deadline, so it is not honoured there (logged at startup). 0, a negative or a malformed value stops the boot naming the variable
 TINA4_OVERRIDE_CLIENT=false       # Set to true to allow running without tina4 CLI (e.g. Docker)
 HOST_NAME=localhost:7145
 

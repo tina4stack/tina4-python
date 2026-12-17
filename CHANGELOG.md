@@ -11,6 +11,25 @@ authority for shipped versions.
 
 ## Unreleased (3.13.171)
 
+### Breaking: rate limiting settled (ADR-0049)
+
+The limiter stays off by default, as it was in Python; what it does once on, and what it accepts, changed.
+
+- **A token bucket replaces the sliding window.** The limit is the burst and tokens come back at limit/window a second, so a client that used its quota gets one request back every window/limit seconds instead of all of them at the end of the window. A refused request takes no token.
+- **`TINA4_RATE_LIMIT=true` (or `on`, `yes`) turns it on at 240 per 60 seconds**; a positive whole number is still the limit. `TINA4_RATE_WINDOW` accepts decimals (`0.5`) and is checked even while the limiter is off.
+- **`X-RateLimit-Reset` is now the Unix time the bucket is full again**, not a number of seconds. Migrate: a client that slept for `X-RateLimit-Reset` seconds sleeps for `X-RateLimit-Reset - now`, or uses `Retry-After`.
+- **The 429 body is `{"error":"Too Many Requests","status":429,"retry_after":N}`** with `Retry-After: N`, `Cache-Control: no-store` and CORS for an allowed origin. A per-route `RateLimiter` refusal used `response.error(...)` before.
+- **`TINA4_TRUSTED_PROXIES` is validated at startup.** A malformed entry (an empty member, a port, brackets, a zone id, a hostname, a zero-padded octet, a bad prefix) stopped being skipped with a log line: the server now refuses to start, naming it. Migrate: fix the entry. A JSON array (`["10.0.0.0/8", "fd00::/8"]`) is accepted too.
+- **A malformed `X-Forwarded-For` from a trusted proxy is ignored as a whole** and the proxy's own address is the client (`request.ip`); when every hop is a trusted proxy the leftmost one is the client, and every address is canonical (IPv6 compressed lower case, IPv4-mapped unmapped). Before, the malformed text itself could become the client address.
+- **New `TINA4_RATE_LIMIT_URL`**: `memory://` (default) or `redis://` / `valkey://` to share one quota between workers, through one atomic script. With limiting on, `memory://` and `WEB_CONCURRENCY` above 1 stops startup, and so does a Redis that does not answer. An outage after startup lets requests through, logs one error a minute and sets `is_degraded()`.
+- `RateLimiterMiddleware` and `RateLimiter()` use the global limiter's buckets and never count one request twice; `RateLimiter(limit, window)` remains a route's own limit. `RateLimiter.configure_from_env()` and the `_requests` table are gone.
+
+### A public form page stores no session (ADR-0119)
+
+- `{{ form_token() }}` rendered for a visitor without a session binds the token to a signed `tina4_csrf` cookie (HttpOnly, SameSite=Lax, Path=/, Secure on HTTPS, browser-session lifetime) instead of storing a session. A visitor with a session keeps the session binding. The CSRF middleware refuses a cookie-bound token without its cookie, with a cookie whose signature does not verify, or with another visitor's cookie (403 `CSRF_INVALID`).
+- A response carrying a cookie-bound token is sent `Cache-Control: no-store`, replacing any `Cache-Control` the route set, and `ResponseCache` never stores it.
+- Upgrading: forms rendered before the upgrade keep working (their session was stored and lives until it expires). During a rolling upgrade, an anonymous form rendered by 3.13.171 and posted to an older instance is refused with 403.
+
 ### Breaking: one buffered response, strict JSON (ADR-0050)
 
 The type of what a handler returns decides the response, never its contents, and every helper builds one buffered response that the framework sends once.
@@ -22,6 +41,28 @@ The type of what a handler returns decides the response, never its contents, and
 - **Status codes are 200-599** (`InvalidResponseStatus`); `redirect()` takes only 301, 302, 303, 307 or 308. `header()` replaces a header case-insensitively; `add_header()` appends. 204, 205 and 304 never carry a body, and HEAD gets the headers without one.
 - The dev admin shows raw driver values (a MySQL `TIME`, a `timedelta`) with a display-only conversion; a response never does.
 - The response cache now replays a cached entry with the content type it was stored with.
+
+### Breaking: a bad shutdown timeout stops the boot (ADR-0047)
+
+- **`TINA4_SHUTDOWN_TIMEOUT` must be a positive number of seconds.** `0`, a negative number, or anything that is not a plain decimal (`abc`, `30s`, `1e3`, `Infinity`) now stops the boot with a message naming the variable. It used to log a warning and drain for 30 seconds. Migrate: set a positive number (fractions are fine, `7.5`), or remove the variable for the 30-second default.
+- **The timeout is the whole shutdown budget, split in two.** In-flight requests drain for `timeout - reserve`; the hooks, the database close and the final log flush then get a guaranteed reserve of `min(5s, timeout / 4)`, so a slow request can no longer eat the cleanup time. With the default 30s, requests drain for 25s. uvicorn's `timeout_graceful_shutdown` is now `ceil(drain)` (it was `round(timeout)`), and hypercorn's `graceful_timeout` is the drain.
+
+### Added
+
+- **`on_shutdown(callback)`** (`from tina4_python import on_shutdown`) runs a function, sync or async, when the process shuts down gracefully. Hooks run once, newest first, before Tina4 closes its own resources, so the database is still open; one that raises is logged and the next still runs. It returns a handle whose `remove()` takes the registration back, and registering once shutdown has started raises. `shutting_down()` says whether it has started. Both work on the built-in server and under uvicorn/hypercorn (from the ASGI lifespan).
+- Shutdown logs the same events in all four frameworks: `shutdown_started`, `shutdown_timeout` (the drain deadline cut work off), `shutdown_resource_error` and `shutdown_completed outcome=drained|forced`.
+
+### Added
+
+- **`TINA4_COEP`, an opt-in Cross-Origin-Embedder-Policy header (ADR-0097).** Unset or blank sends
+  no header, as before. `require-corp`, `credentialless` or `unsafe-none` is sent as written on
+  every response the security headers reach (routed, static, 404); with `TINA4_COOP=same-origin`
+  that makes the page cross-origin isolated, which `SharedArrayBuffer` and WASM threads need.
+  Any other value sends no header and logs one warning naming it. Proven by `tests/test_coep_contract.py` on a
+  real server.
+- **`ormcollection_contract.json` (ADR-0064).** The shared fixture ADR-0064 owed now drives
+  `tests/test_ormcollection_contract.py` against a real SQLite file and real PostgreSQL. No behaviour change: all
+  four frameworks already agreed on every call.
 
 ### Changed
 

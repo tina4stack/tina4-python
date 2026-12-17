@@ -582,7 +582,7 @@ class AfterHook:
     def after_mark(request, response):
         response.header("X-After", "1")
         response.status(202)
-        return request, response
+        return None
 
 
 @get("/a01")

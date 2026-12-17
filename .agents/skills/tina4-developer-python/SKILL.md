@@ -727,9 +727,13 @@ When helping a developer build with Tina4 Python, always follow these:
    Verbose names, lean code.
 
 3. **The framework is smart** — It handles type conversion automatically:
-   - Return a dict/object → JSON response
-   - Return a string → HTML response
-   - Return a number → Status code
+   - Return a dict, a list, an ORM model or a `DatabaseResult` → strict JSON (ISO 8601 dates,
+     base64 bytes, UUID and Decimal as strings)
+   - Return a string → `text/plain`, even when it looks like HTML: use `response.html(...)` or
+     `response.render(...)` for markup
+   - Return bytes → `application/octet-stream`
+   - Return a number or a bool → a JSON value (`return 404` is the body `404`, never a status)
+   - Return nothing → the response as the handler left it, or 204 when it never touched it
    - Receive a JSON POST body → automatically parsed into `request.body`
    - No manual `json.dumps()` needed to return JSON
 
@@ -789,6 +793,14 @@ When helping a developer build with Tina4 Python, always follow these:
    if r["error"] is None:
        users = r["body"]
    ```
+
+9. **Index every foreign key column yourself: PostgreSQL won't, and Tina4 doesn't.**
+   `ForeignKeyField(to=User)` wires the relationship accessors and stops there: Tina4 writes no
+   index, no `REFERENCES` and no `ON DELETE` clause on any engine. PostgreSQL never indexes a
+   referencing column, even when the constraint is there, so every join on that column and every
+   delete of a parent row scans the whole child table. Put the index in a migration beside the
+   table, and add the constraint there too when the database must refuse orphan rows. The example
+   is in `references/data-and-orm.md`.
 
 ### Authentication — Do It Right, Don't Reach for `@noauth()`
 

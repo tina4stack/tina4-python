@@ -1828,12 +1828,23 @@ def _generate_form_jwt(descriptor: str = "", session_id: str = "") -> str:
         else:
             payload["context"] = descriptor
 
-    # Include session_id in payload for CSRF session binding
-    sid = session_id or _request_session_id() or _form_token_session_id
+    secret = _resolve_secret()
+
+    # Bind the token (CSRF-DEC-02, ADR-0119): to the visitor's session when it
+    # has one; otherwise, during a request, to the signed tina4_csrf cookie, so
+    # an anonymous form page stores no session; outside a request, to the
+    # legacy module-level id when one was set.
+    sid = session_id or _request_session_id()
     if sid:
         payload["session_id"] = sid
+    else:
+        from tina4_python.core import csrf_cookie
+        cookie_value = csrf_cookie.bind_value(secret)
+        if cookie_value is not None:
+            payload[csrf_cookie.BINDING_CLAIM] = csrf_cookie.binding(cookie_value, secret)
+        elif _form_token_session_id:
+            payload["session_id"] = _form_token_session_id
 
-    secret = _resolve_secret()
     # Minutes, through the SAME rule Auth uses (TINA4_TOKEN_EXPIRES_IN, then
     # TINA4_TOKEN_LIMIT, then 60; a bad value falls back to 60), so a form token
     # lives exactly as long as configured in every framework (ADR-0079 s5).
@@ -1914,11 +1925,12 @@ def reset_request_session(token) -> None:
 
 
 def _request_session_id() -> str:
-    """The current request's session id, or "" outside a request.
+    """The id of the current request's session when the visitor has one, else "".
 
-    A session that holds nothing is sent no cookie, so the form's own POST
-    would arrive under a newly minted id and fail its own token. Rendering a
-    bound token therefore stores a marker, which makes the session persist.
+    A fresh session (only an id, nothing stored) is not the visitor's session:
+    it is sent no cookie, so the form's own POST would arrive under another id.
+    Such a visitor's token is bound to the signed CSRF cookie instead, and
+    nothing is written to the session store (ADR-0119).
     """
     session = _request_session.get()
     sid = getattr(session, "session_id", None) if session is not None else None
@@ -1926,7 +1938,7 @@ def _request_session_id() -> str:
         return ""
     is_fresh = getattr(session, "is_fresh", None)
     if callable(is_fresh) and is_fresh():
-        session.set("_tina4_csrf", True)
+        return ""
     return sid
 
 

@@ -676,21 +676,9 @@ def test_close_bound_databases_really_closes_them(tmp_path):
         orm_model._database, orm_model._databases = saved_default, saved_named
 
 
-def test_invalid_shutdown_timeout_falls_back_to_30_seconds(monkeypatch):
-    """An unusable TINA4_SHUTDOWN_TIMEOUT warns and uses 30s, never a silent 0."""
-    from tina4_python.core.server import DEFAULT_SHUTDOWN_TIMEOUT, _resolve_shutdown_timeout
-
-    monkeypatch.delenv("TINA4_SHUTDOWN_TIMEOUT", raising=False)
-    assert _resolve_shutdown_timeout() == DEFAULT_SHUTDOWN_TIMEOUT == 30.0
-
-    monkeypatch.setenv("TINA4_SHUTDOWN_TIMEOUT", "5")
-    assert _resolve_shutdown_timeout() == 5.0
-
-    for bad in ("0", "-1", "abc", "  ", "None"):
-        monkeypatch.setenv("TINA4_SHUTDOWN_TIMEOUT", bad)
-        assert _resolve_shutdown_timeout() == DEFAULT_SHUTDOWN_TIMEOUT, (
-            f"TINA4_SHUTDOWN_TIMEOUT={bad!r} must fall back to 30s, never 0"
-        )
+# TINA4_SHUTDOWN_TIMEOUT validation and the drain knob uvicorn receives are
+# ADR-0047 contract cases now (an invalid value stops the boot; uvicorn gets
+# ceil(timeout - reserve)): tests/test_shutdown_contract.py, SD-T and SD-V.
 
 
 def test_a_teardown_throw_during_shutdown_still_exits_zero(tmp_path):
@@ -698,8 +686,8 @@ def test_a_teardown_throw_during_shutdown_still_exits_zero(tmp_path):
 
     PARITY with PHP's testATeardownThrowDuringShutdownStillExitsZero. The
     built-in asyncio server's teardown tail LOGS as it tears down — the
-    invalid-timeout WARNING from _resolve_shutdown_timeout(), then the
-    "Server stopped." / Log.reset() finale. Under TINA4_LOG_STRICT a log sink
+    shutdown_timeout WARNING when the drain deadline cuts a request off, then
+    the "Server stopped." / Log.reset() finale. Under TINA4_LOG_STRICT a log sink
     that fails to WRITE turns those into a raise, and before the teardown guard
     that raise escaped _serve() → asyncio.run() re-raised → a handled SIGTERM
     exited NON-ZERO, the opposite of the contract (clause 8: exit 0).
@@ -718,13 +706,14 @@ def test_a_teardown_throw_during_shutdown_still_exits_zero(tmp_path):
         ``IsADirectoryError``. A directory can never be opened for writing — not
         even as root — so this gate holds under CAP_DAC_OVERRIDE, unlike a
         ``chmod 0400`` the test runner's root would walk straight through.
-      * ``TINA4_SHUTDOWN_TIMEOUT=-5`` is invalid, so the teardown emits exactly
-        that WARNING into the now-unwritable sink — a real throw in the signal
-        path.
+      * ``TINA4_SHUTDOWN_TIMEOUT=1`` with a request still in flight makes the
+        drain deadline pass, so the teardown emits the shutdown_timeout WARNING
+        into the now-unwritable sink — a real throw in the signal path. (An
+        invalid value used to provoke it; since ADR-0047 that stops the boot.)
 
-    Mutation proof is by construction: delete the ``try/except`` around the
-    teardown tail in server.py and this raise escapes _serve(), asyncio.run()
-    re-raises it, and the child exits non-zero instead of 0.
+    Mutation proof: make the coordinator's log helpers re-raise (and drop the
+    ``try/except`` around the teardown tail in server.py) and this raise
+    escapes _serve(), asyncio.run() re-raises it, and the child exits non-zero.
     """
     if IS_WINDOWS:
         # The sabotage swaps the live error.log for a directory while the child
@@ -746,7 +735,7 @@ def test_a_teardown_throw_during_shutdown_still_exits_zero(tmp_path):
                 "TINA4_LOG_STRICT": "true",          # a failed log write RAISES
                 "TINA4_LOG_OUTPUT": "both",          # force the file sinks on
                 "TINA4_LOG_DIR": str(app_log_dir),   # directory layout -> error.log
-                "TINA4_SHUTDOWN_TIMEOUT": "-5",       # invalid -> teardown WARNING
+                "TINA4_SHUTDOWN_TIMEOUT": "1",        # drain cut -> teardown WARNING
             },
         )
 
@@ -765,8 +754,11 @@ def test_a_teardown_throw_during_shutdown_still_exits_zero(tmp_path):
         error_log.mkdir()
         assert error_log.is_dir(), "error.log must be a directory to fail the write"
 
+        sock = _begin_request(port, "/very-slow")
+        time.sleep(SIGNAL_AFTER_SECONDS)
         send_graceful_shutdown(proc)
         _wait_for_exit(proc, timeout=15)
+        _read_all(sock)
 
         # A handled signal drains to exit 0 — never a negative (killed BY the
         # signal) and never a positive (crashed out of asyncio.run). The single
@@ -878,25 +870,6 @@ def test_production_path_honours_tina4_shutdown_timeout(tmp_path):
         assert proc.returncode == UVICORN_REREAISED_EXIT  # uvicorn re-raises; see above
     finally:
         _reap(proc)
-
-
-def test_shutdown_timeout_whole_seconds_never_floors_to_zero(monkeypatch):
-    """uvicorn's knob is int-typed; a sub-second timeout must not become 0."""
-    from tina4_python.core.server import _shutdown_timeout_whole_seconds
-
-    monkeypatch.delenv("TINA4_SHUTDOWN_TIMEOUT", raising=False)
-    assert _shutdown_timeout_whole_seconds() == 30
-
-    monkeypatch.setenv("TINA4_SHUTDOWN_TIMEOUT", "5")
-    assert _shutdown_timeout_whole_seconds() == 5
-
-    # int() would truncate every one of these to 0 — "no grace at all" wearing
-    # the costume of a graceful shutdown.
-    for tiny in ("0.4", "0.5", "0.9"):
-        monkeypatch.setenv("TINA4_SHUTDOWN_TIMEOUT", tiny)
-        assert _shutdown_timeout_whole_seconds() >= 1, (
-            f"TINA4_SHUTDOWN_TIMEOUT={tiny} floored to 0 seconds of grace"
-        )
 
 
 # ── TINA4_DEFAULT_WEBSERVER ───────────────────────────────────────────────

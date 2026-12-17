@@ -64,10 +64,15 @@ above are already protected — you write nothing extra.
 
 ## Smart Response Types
 
-The framework infers what you want:
-- Return an **object/dict** → JSON response with `Content-Type: application/json`
-- Return a **string** → HTML response
-- Return a **number** → status code only
+A handler's return value picks the representation by its type (ADR-0050); nothing is guessed
+from the content:
+- Return a **dict**, a **list**, an ORM model or a `DatabaseResult` → strict JSON
+  (`Content-Type: application/json`)
+- Return a **string** → `text/plain; charset=utf-8`, even when it looks like HTML. Use
+  `response.html(...)` or `response.render(...)` for markup
+- Return **bytes** → `application/octet-stream`
+- Return a **number** or a **bool** → a JSON value (`return 404` is the body `404`, never a status)
+- Return **nothing** → the response as the handler left it, or 204 when it never touched it
 - Call `response.render("template.twig", data)` → Frond template rendering
 - Call `response.redirect("/path")` → HTTP redirect
 - Call `response.file("path/to/file")` → file download
@@ -123,9 +128,14 @@ class AuthCheck:
         # a Frond form token, which any page with {{ form_token() }} hands to
         # anonymous visitors. Only an identity token is a login.
         if not is_identity_payload(payload):
-            return request, response.json({"error": "Unauthorized"}, 401)
+            return response.json({"error": "Unauthorized"}, 401)   # a Response answers and stops
         request.user = payload
-        return request, response
+        return None                                              # nothing continues
+
+    @staticmethod
+    def after_stamp(request, response):                  # after_* — runs after the handler
+        response.header("X-Served-By", "tina4")
+        return None                                      # keep the response (changed in place)
 
 @middleware(AuthCheck)
 @get("/protected")
@@ -133,9 +143,18 @@ async def protected(request, response):
     return response({"secret": "data"})
 ```
 
-A middleware hook returns `(request, response)`. Returning a response with a non-2xx status
-short-circuits the route. When a route carries custom middleware, the framework assumes the
-middleware handles auth and does not additionally apply the default Bearer gate.
+What a hook returns decides what happens next (ADR-0045):
+
+- `before_*`: return a `Response` to answer and stop (any status, so a redirect works too),
+  `False` to refuse with a 403, or `None` to continue. Returning `(request, response)` also
+  continues, but it does not swap objects: change the request and response in place. A
+  response left at 400 or more after the hook stops the chain. Anything else is a logged 500.
+- `after_*`: change the response in place and return `None`, or return a `Response` to replace
+  it. Returning `(request, response)`, `False` or anything else is a logged 500. Every
+  `after_*` runs, whatever an earlier one returned.
+
+Middleware is additive: it never changes a route's auth requirement. Write routes stay
+Bearer-gated (open one with `@noauth()`), and GET routes stay public unless `@secured()`.
 
 ## Swagger / OpenAPI
 
@@ -211,30 +230,42 @@ credentials and warns). The other keys are `TINA4_CORS_METHODS`, `TINA4_CORS_HEA
 
 ## Rate Limiting
 
-Built-in, and off until you set `TINA4_RATE_LIMIT`. Setting it alone switches the limiter on for
-every request: `TINA4_RATE_LIMIT=100` allows 100 requests per window per client address, and
-`TINA4_RATE_WINDOW` sets the window in seconds (default 60). The policy is read once, at startup.
+Built-in and off by default (ADR-0049). `TINA4_RATE_LIMIT=true` turns it on at 240 requests per
+60 seconds per client address; a number sets the limit (`TINA4_RATE_LIMIT=100`), and
+`TINA4_RATE_WINDOW` sets the window in seconds (default 60, decimals allowed). The policy is read
+once, at startup.
 
-- `TINA4_RATE_LIMIT=false` (or `0`, `no`, `off`) switches limiting off, including any
-  `RateLimiterMiddleware` you attached, and says so once in the log.
-- Any other value that is not a positive whole number stops startup with a message naming the
-  setting (`RateLimitConfigError`).
+- It is a token bucket: the limit is the burst, and tokens come back at limit/window a second. A
+  refused request takes no token.
+- `TINA4_RATE_LIMIT=false` (or `0`, `no`, `off`, or unset) leaves it off; `false`/`off` also stand
+  down any `RateLimiterMiddleware` you attached, and say so once in the log.
+- A value that cannot work stops startup with a message naming the setting
+  (`RateLimitConfigError`): the limit, the window, `TINA4_RATE_LIMIT_URL` and
+  `TINA4_TRUSTED_PROXIES` are all checked.
+- One process counts in memory (`TINA4_RATE_LIMIT_URL=memory://`, the default). Several workers
+  share one quota through Redis or Valkey:
+  `TINA4_RATE_LIMIT_URL=redis://:password@redis:6379/0?prefix=my-app`. Limiting on with
+  `memory://` and `WEB_CONCURRENCY` above 1 stops startup, because each worker would count on its
+  own. If Redis stops answering, requests are let through, one error is logged a minute, and
+  `is_degraded()` (in `tina4_python.core.rate_limiter`) reports it until Redis is back.
 - Every request counts before route matching and before the auth gate, so a 404 and a failed
-  sign-in count too. To slow down sign-in guessing, rely on this global limiter (`TINA4_RATE_LIMIT`):
-  a `RateLimiterMiddleware` attached to one route runs after the auth gate and never sees a
-  refused token.
-- Health and readiness probes
-  (`TINA4_HEALTH_PATH` or `/__health`, `/health`, `/__ready`, `/ready`) are never counted.
+  sign-in count too. To slow down sign-in guessing, rely on this global limiter: a
+  `RateLimiterMiddleware` attached to one route uses the same buckets and never counts a request
+  twice.
+- Health and readiness probes (`TINA4_HEALTH_PATH` or `/__health`, `/health`, `/__ready`, `/ready`,
+  exact paths only) and a CORS preflight are never counted.
 - The client address is `request.ip`, which honours `X-Forwarded-For` only from proxies listed in
-  `TINA4_TRUSTED_PROXIES`. Behind a proxy or load balancer, list it there, or every client shares
-  one limit.
-- Addresses whose window has passed are swept once a window.
-- The `RateLimiter` class lives in `tina4_python/core/rate_limiter.py`; a `RateLimiterMiddleware`
-  attached to a route gives that route its own count.
-- Known limitation until Feature 35 (ADR-0049): counts are kept per process, so each
-  `uvicorn --workers` process counts on its own.
+  `TINA4_TRUSTED_PROXIES` (exact addresses or CIDR ranges, as a comma list or a JSON array). A
+  malformed forwarded chain is ignored and the proxy's own address is used. Behind a proxy or load
+  balancer, list it there, or every client shares one limit.
+- Every allowed response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
+  `X-RateLimit-Reset` (the Unix time the bucket is full again). A refusal is a 429 with
+  `Retry-After`, `Cache-Control: no-store` and the body
+  `{"error":"Too Many Requests","status":429,"retry_after":17}`.
+- `RateLimiter(limit, window)` attached to a route gives that route its own limit, on top of the
+  global one.
 
 **Hooks:**
 - `before_rate_limit(request, response)` — called before the rate-limit check; returns modified
   request/response
-- `check(request, response)` — performs the check and returns a 429 if exceeded
+- `check(ip)` — takes one token for that address and returns `(allowed, info)`

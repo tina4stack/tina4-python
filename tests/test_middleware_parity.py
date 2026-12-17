@@ -295,7 +295,7 @@ class TestFunctionMiddleware:
             @staticmethod
             def after_log(req, resp):
                 trace.append("class.after_log")
-                return req, resp
+                return None
 
         req = _make_request()
         resp = Response()
@@ -373,7 +373,7 @@ class TestGlobalMiddlewareDispatched:
             @staticmethod
             def after_mark(req, resp):
                 fired["after"] = True
-                return req, resp
+                return None
 
         Middleware.use(GlobalMarker)
         route = {"middleware": []}
