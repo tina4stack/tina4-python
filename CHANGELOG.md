@@ -85,6 +85,10 @@ The type of what a handler returns decides the response, never its contents, and
 - **`levels_back` on every `Log` event method** (`debug`, `info`, `warning`, `error`, `critical`; keyword-only). A logging helper passes `levels_back=1` and the `function` field (`TINA4_LOG_FUNC=true`) names the helper's caller instead of the helper. The default of 0 stamps exactly as before, a negative value counts as 0, and a depth past the top of the stack leaves `function` out. A lambda counts as a frame. The value must be an integer: `"1"`, `1.5`, `True` or `None` raises `LogArgumentError` naming `levels_back`, and nothing is written. A context field called `levels_back` is still ordinary data. Started by Schalk in #426.
 - **The logger finds its own frames by module, not by function name.** An app function or facade method called `info` or `error` used to be skipped as if it were the logger: it was never stamped, and a facade that passed `levels_back=1` named one frame too high. Both are fixed.
 
+### AutoCrud pagination bounds (PAGE-DEC-01)
+
+- The list endpoint now clamps the low end the way it already capped the high end. `?limit=0`, a negative `?limit=` or a zero or negative `?per_page=` gives a one-row page (it used to read the whole table, past the 100-row cap), a negative `?offset=` becomes 0, and an offset past 9007199254740991 (2^53-1), sent directly or worked out from a huge `?page=`, is clamped to it instead of answering 500 (`OverflowError` on SQLite, `bigint out of range` on PostgreSQL). The envelope's `page` is worked out from the clamped offset. Thanks to Schalk (SAB13711), who wrote the clamp.
+
 ## 3.13.170 - 2026-12-05
 
 ### Hardening and behaviour changes
