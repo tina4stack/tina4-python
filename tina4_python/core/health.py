@@ -373,8 +373,20 @@ def liveness_body(version: str) -> dict:
     return body
 
 
+def _draining() -> bool:
+    """True once a graceful shutdown has begun (ADR-0047)."""
+    from tina4_python.core.shutdown import shutting_down
+    return shutting_down()
+
+
 async def readiness_body(version: str) -> tuple[int, dict]:
-    ready, checks = await Readiness.run()
+    """The readiness answer. A draining instance is not ready, whatever its checks
+    would say: the orchestrator must stop sending it traffic the moment shutdown
+    starts, while in-flight requests finish (ADR-0047). Its checks are not run."""
+    if _draining():
+        ready, checks = False, {}
+    else:
+        ready, checks = await Readiness.run()
     body = {"status": "ok" if ready else "error", "uptime": uptime(),
             "framework": "tina4-python", "checks": checks}
     if _is_debug():

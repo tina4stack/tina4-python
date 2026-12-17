@@ -23,12 +23,14 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from conftest import _TEST_SECRET, boot_child_server, child_pythonpath, free_port
+from conftest import (_TEST_SECRET, boot_child_server, child_pythonpath, free_port,
+                      kill_process_tree, send_graceful_shutdown)
 from tina4_python.core import health
 from tina4_python.core.health import Readiness, SystemRouteError
 
@@ -64,6 +66,13 @@ if os.environ.get("TEST_BLOCKING_MW") == "1":
 
 async def late(request, response):
     return response("late")
+
+
+@get("/slow")
+async def slow(request, response):
+    import asyncio
+    await asyncio.sleep(4)
+    return response("drained")
 
 
 @get("/register-more")
@@ -463,6 +472,61 @@ class TestReadinessEndpoint:
             _stop(proc)
 
 
+# ── readiness-during-shutdown ─────────────────────────────────────────────
+
+
+class TestReadinessDuringShutdown:
+
+    def test_readiness_is_not_ready_while_shutdown_drains(self, tmp_path):
+        """ADR-0047 x ADR-0046: the moment a graceful shutdown starts, readiness
+        answers 503 while an in-flight request still drains; liveness stays 200.
+
+        The listener closes at QUIESCING, so the probe rides a keep-alive
+        connection opened before the signal - exactly how a load balancer's
+        pooled health-check connection sees a draining instance."""
+        proc, port = boot_child_server(
+            tmp_path, _write_app, unset_env=PROBE_ENV, new_session=True,
+            extra_env={"TINA4_DEBUG": "false", "TINA4_SHUTDOWN_TIMEOUT": "20",
+                       "TEST_READY_MODES": "pass", "TINA4_DEFAULT_WEBSERVER": "TRUE"})
+        try:
+            probe = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            probe.request("GET", "/__ready")
+            first = probe.getresponse()
+            assert first.status == 200, first.read()
+            first.read()
+
+            slow = {}
+
+            def in_flight():
+                slow["answer"] = _request(port, "GET", "/slow", timeout=30)
+
+            worker = threading.Thread(target=in_flight)
+            worker.start()
+            time.sleep(0.8)  # the slow request is now in flight
+            send_graceful_shutdown(proc)
+            time.sleep(0.8)  # the signal has been handled; the request still drains
+            assert worker.is_alive(), "the slow request finished before the probe could see the drain"
+
+            probe.request("GET", "/__ready")
+            during = probe.getresponse()
+            body = json.loads(during.read())
+            assert during.status == 503, body
+            assert body["status"] == "error" and body["checks"] == {}, body
+            assert list(body) == FIXTURE["readiness_body"]["keys"]
+
+            probe.request("GET", "/health")
+            live = probe.getresponse()
+            assert live.status == 200, "a draining process is still alive"
+            live.read()
+            probe.close()
+
+            worker.join(timeout=30)
+            assert slow["answer"][0] == 200 and slow["answer"][2] == "drained", slow
+            assert proc.wait(timeout=30) == 0
+        finally:
+            kill_process_tree(proc)
+
+
 # ── readiness-registry (the registry itself; no I/O to double) ────────────
 
 
@@ -637,6 +701,50 @@ class TestReadinessDatabase:
                 assert _request(port, "GET", "/health", timeout=5)[0] == 200
             finally:
                 _stop(proc)
+
+
+# ── readiness-rate-limit ──────────────────────────────────────────────────
+
+
+REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL", "")
+
+
+@pytest.mark.skipif(not REDIS_URL, reason="[needs:redis] TINA4_TEST_REDIS_URL is not set")
+def test_a_degraded_rate_limit_provider_is_not_ready(tmp_path):
+    """ADR-0046 decision D x ADR-0049: a shared rate-limit provider is an activated
+    dependency. While it is unreachable the limiter fails open and reports
+    degraded, and readiness withdraws the instance. The outage is REAL: the lab
+    Redis sits behind a TCP relay, and the relay is cut. The check reads the flag
+    only, so the probe answers at once, with no network call of its own."""
+    import uuid
+    from test_rate_limit_contract import Relay
+
+    rest = REDIS_URL[REDIS_URL.index("://") + 3:]
+    host, port = rest.split("/")[0].rsplit(":", 1)
+    db = rest.partition("/")[2] or "0"
+    relay = Relay(host, int(port))
+    proc = None
+    try:
+        proc, app_port = _serve(tmp_path, TINA4_RATE_LIMIT="1000", TINA4_RATE_WINDOW="60",
+                                TINA4_RATE_LIMIT_URL=f"redis://127.0.0.1:{relay.port}/{db}"
+                                                     f"?prefix=t46-{uuid.uuid4().hex[:8]}")
+        status, body, _ = _ready(app_port)
+        assert status == 200 and body["checks"]["rate_limit"]["status"] == "ok", body
+        assert _request(app_port, "GET", "/a-page")[0] == 200
+
+        relay.close()
+        time.sleep(0.2)
+        assert _request(app_port, "GET", "/a-page")[0] == 200, "the limiter fails open"
+        started = time.monotonic()
+        status, body, raw = _ready(app_port)
+        assert status == 503 and body["checks"]["rate_limit"]["status"] == "error", body
+        assert time.monotonic() - started < 1.0, "the rate_limit check made a network call"
+        assert str(relay.port) not in raw
+        assert _request(app_port, "GET", "/health")[0] == 200
+    finally:
+        relay.close()
+        if proc is not None:
+            _stop(proc)
 
 
 # ── dockerfile-healthcheck ────────────────────────────────────────────────
