@@ -11,6 +11,19 @@ authority for shipped versions.
 
 ## Unreleased (3.13.171)
 
+### Breaking: rate limiting settled (ADR-0049)
+
+The limiter stays off by default, as it was in Python; what it does once on, and what it accepts, changed.
+
+- **A token bucket replaces the sliding window.** The limit is the burst and tokens come back at limit/window a second, so a client that used its quota gets one request back every window/limit seconds instead of all of them at the end of the window. A refused request takes no token.
+- **`TINA4_RATE_LIMIT=true` (or `on`, `yes`) turns it on at 240 per 60 seconds**; a positive whole number is still the limit. `TINA4_RATE_WINDOW` accepts decimals (`0.5`) and is checked even while the limiter is off.
+- **`X-RateLimit-Reset` is now the Unix time the bucket is full again**, not a number of seconds. Migrate: a client that slept for `X-RateLimit-Reset` seconds sleeps for `X-RateLimit-Reset - now`, or uses `Retry-After`.
+- **The 429 body is `{"error":"Too Many Requests","status":429,"retry_after":N}`** with `Retry-After: N`, `Cache-Control: no-store` and CORS for an allowed origin. A per-route `RateLimiter` refusal used `response.error(...)` before.
+- **`TINA4_TRUSTED_PROXIES` is validated at startup.** A malformed entry (an empty member, a port, brackets, a zone id, a hostname, a zero-padded octet, a bad prefix) stopped being skipped with a log line: the server now refuses to start, naming it. Migrate: fix the entry. A JSON array (`["10.0.0.0/8", "fd00::/8"]`) is accepted too.
+- **A malformed `X-Forwarded-For` from a trusted proxy is ignored as a whole** and the proxy's own address is the client (`request.ip`); when every hop is a trusted proxy the leftmost one is the client, and every address is canonical (IPv6 compressed lower case, IPv4-mapped unmapped). Before, the malformed text itself could become the client address.
+- **New `TINA4_RATE_LIMIT_URL`**: `memory://` (default) or `redis://` / `valkey://` to share one quota between workers, through one atomic script. With limiting on, `memory://` and `WEB_CONCURRENCY` above 1 stops startup, and so does a Redis that does not answer. An outage after startup lets requests through, logs one error a minute and sets `is_degraded()`.
+- `RateLimiterMiddleware` and `RateLimiter()` use the global limiter's buckets and never count one request twice; `RateLimiter(limit, window)` remains a route's own limit. `RateLimiter.configure_from_env()` and the `_requests` table are gone.
+
 ### A public form page stores no session (ADR-0119)
 
 - `{{ form_token() }}` rendered for a visitor without a session binds the token to a signed `tina4_csrf` cookie (HttpOnly, SameSite=Lax, Path=/, Secure on HTTPS, browser-session lifetime) instead of storing a session. A visitor with a session keeps the session binding. The CSRF middleware refuses a cookie-bound token without its cookie, with a cookie whose signature does not verify, or with another visitor's cookie (403 `CSRF_INVALID`).

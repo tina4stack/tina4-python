@@ -4,110 +4,156 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# Tina4 RateLimiter — sliding window per-IP rate limiter.
+# Tina4 rate limiting - one token bucket per canonical client IP (ADR-0049).
 """
-In-memory sliding window rate limiter.
+Rate limiting, as ADR-0049 settles it (amended 2026-12-08: OFF by default).
 
-Thread-safe. Addresses whose window has passed are swept once a window, so the
-table holds only the addresses active in the current window.
+The policy is read once, at startup:
 
-The server's limiter reads its policy once, at startup:
-    TINA4_RATE_LIMIT  — max requests per window. Setting it switches the
-                        limiter on (default 100 when the limiter is used without
-                        it). ``false``, ``0``, ``no`` or ``off`` switches every
-                        limiter that reads it off, and that is logged once.
-    TINA4_RATE_WINDOW — window duration in seconds (default: 60)
+    TINA4_RATE_LIMIT      off when unset, empty, 0, false, off or no; true, on
+                          or yes turn it on at 240 per window; a positive whole
+                          number turns it on at that limit.
+    TINA4_RATE_WINDOW     seconds, a decimal greater than zero (default 60).
+                          Checked even while limiting is off.
+    TINA4_RATE_LIMIT_URL  memory:// (default, one process) or
+                          redis://[[user]:password@]host[:port][/db][?prefix=name]
+                          (valkey:// too) to share one quota between workers.
+    TINA4_TRUSTED_PROXIES validated here too, since it decides the client key.
 
-Any other value that is not a positive whole number stops startup with a
-message naming the setting (``RateLimitConfigError``).
+A value that cannot work stops startup (``RateLimitConfigError``) naming the
+setting. Limiting on with memory:// and more than one worker stops startup too:
+the quota would silently be multiplied by the worker count.
 
-Health and readiness probes (``TINA4_HEALTH_PATH`` or ``/__health``,
-``/health``, ``TINA4_READINESS_PATH`` or ``/__ready``, ``/ready``) are never
-counted. The client address is ``request.ip``, which honours forwarding headers
-only from ``TINA4_TRUSTED_PROXIES``.
+The bucket: capacity = limit, refill = limit/window tokens a second on a
+monotonic clock, one token per request; a refused request takes no token. The
+shared provider runs one Lua script (the same bytes in all four frameworks,
+from rate_limit_contract.json) so the consume is atomic across workers.
 
-Known limitation until Feature 35 (ADR-0049): counts are kept per process.
+Health and readiness probes and a valid CORS preflight are never counted. A
+provider outage lets requests through, logs a bounded error and reports the
+limiter degraded until the provider answers again; it never falls back to
+process memory.
 """
+import json
 import os
-import time
 import threading
-from typing import NamedTuple
+import time
 
-DEFAULT_LIMIT = 100
-DEFAULT_WINDOW = 60
-#: The values that switch limiting off, as for every Tina4 opt-out (ADR-0101).
-OFF_VALUES = ("false", "0", "no", "off")
+# The public names stay importable from here.
+from tina4_python.core.rate_limit_config import (  # noqa: F401
+    DEFAULT_LIMIT, DEFAULT_PREFIX, DEFAULT_URL, DEFAULT_WINDOW, OFF_VALUES, ON_VALUES,
+    SAFE_INTEGER_MAX, ProviderUrl, RateLimitConfigError, RateLimitPolicy, effective_workers,
+    parse_policy, parse_url, redact_url, validate_topology,
+)
+from tina4_python.core.rate_limit_redis import REDIS_SCRIPT, RedisStore, build_store  # noqa: F401
+from tina4_python.core.rate_limit_store import (  # noqa: F401
+    MemoryStore, ProviderUnavailable, RateLimitDecision, bucket_step,
+)
+
+UNKNOWN_KEY = "ip:unknown"
 
 #: Settings already logged, so each is logged once per process.
 _WARNED: set = set()
 
 
-class RateLimitConfigError(ValueError):
-    """TINA4_RATE_LIMIT or TINA4_RATE_WINDOW holds a value that cannot work."""
+def _log(level: str, message: str) -> None:
+    try:
+        from tina4_python.debug import Log
+        getattr(Log, level)(message)
+    except Exception:  # pragma: no cover - logging must never break a request
+        import logging
+        getattr(logging.getLogger("tina4"), level if level != "warning" else "warning")(message)
 
 
-class RateLimitPolicy(NamedTuple):
-    #: The server's limiter runs (TINA4_RATE_LIMIT is set and not an off value).
-    enabled: bool
-    #: The operator switched limiting off, so a registered limiter stands down too.
-    off: bool
-    limit: int
-    window: int
-    #: Health and readiness paths, never counted.
-    probe_paths: frozenset
-
-
-def _log_once(key, message: str) -> None:
+def _log_once(key, message: str, level: str = "warning") -> None:
     if key in _WARNED:
         return
     _WARNED.add(key)
-    try:
-        from tina4_python.debug import Log
-        Log.warning(message)
-    except Exception:  # pragma: no cover - logging must never break a request
-        import logging
-        logging.getLogger("tina4").warning(message)
+    _log(level, message)
 
 
-def _positive_int(name: str, raw: str, what: str) -> int:
-    value = raw.strip()
-    if value.isascii() and value.isdigit() and int(value) > 0:
-        return int(value)
-    raise RateLimitConfigError(
-        f"{name}={raw!r} is not valid: set it to a positive whole number of {what}"
-        + (", or to off to switch rate limiting off." if name == "TINA4_RATE_LIMIT" else ".")
-    )
+class RateLimitCoordinator:
+    """The one owner of the global policy's buckets in this process."""
 
+    #: Seconds between two outage diagnostics, so an outage cannot flood the log.
+    OUTAGE_LOG_INTERVAL = 60.0
 
-def _probe_paths(environ) -> frozenset:
-    health = environ.get("TINA4_HEALTH_PATH", "").strip() or "/__health"
-    ready = environ.get("TINA4_READINESS_PATH", "").strip() or "/__ready"
-    return frozenset(p.rstrip("/") or "/" for p in (health, "/__health", "/health", ready, "/__ready", "/ready"))
+    def __init__(self, policy: RateLimitPolicy, store=None):
+        self.policy = policy
+        self.store = store if store is not None else build_store(policy.url)
+        self.degraded = False
+        self._next_outage_log = 0.0
+        self._lock = threading.Lock()
 
+    def consume(self, key: str, limit=None, window=None) -> RateLimitDecision | None:
+        """Take one token for ``key``. None means the provider is down: let it through."""
+        try:
+            decision = self.store.consume(key, limit or self.policy.limit, window or self.policy.window)
+        except ProviderUnavailable as exc:
+            self._outage(exc)
+            return None
+        if self.degraded:
+            with self._lock:
+                self.degraded = False
+            _log("info", "Rate-limit provider answered again; limiting resumed.")
+        return decision
 
-def parse_policy(environ=None) -> RateLimitPolicy:
-    """Read the policy from the environment. Raises ``RateLimitConfigError``."""
-    environ = os.environ if environ is None else environ
-    raw_limit = environ.get("TINA4_RATE_LIMIT", "")
-    raw_window = environ.get("TINA4_RATE_WINDOW", "")
-    value = raw_limit.strip()
-    off = value.lower() in OFF_VALUES
-    limit = DEFAULT_LIMIT if off or value == "" else _positive_int("TINA4_RATE_LIMIT", raw_limit, "requests per window")
-    window = DEFAULT_WINDOW if raw_window.strip() == "" else _positive_int("TINA4_RATE_WINDOW", raw_window, "seconds")
-    return RateLimitPolicy(value != "" and not off, off, limit, window, _probe_paths(environ))
+    def _outage(self, exc) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self.degraded = True
+            if now < self._next_outage_log:
+                return
+            self._next_outage_log = now + self.OUTAGE_LOG_INTERVAL
+        _log("error", f"Rate-limit provider {redact_url(self.policy.url)} is unavailable "
+                      f"({exc}); requests are allowed until it answers.")
+
+    def close(self) -> None:
+        self.store.close()
 
 
 _policy: RateLimitPolicy | None = None
+_coordinator: RateLimitCoordinator | None = None
+_coordinator_lock = threading.Lock()
 
 
 def load_policy() -> RateLimitPolicy:
-    """Read the policy once, at startup. Raises ``RateLimitConfigError``."""
-    global _policy
-    _policy = parse_policy()
-    if _policy.off:
+    """Read and check the policy once, at startup. Raises ``RateLimitConfigError``.
+
+    With limiting on this also checks the topology and that a shared provider
+    answers, so a deployment that cannot hold its quota never starts.
+    """
+    global _policy, _coordinator
+    policy = parse_policy()
+    validate_topology(policy.enabled, policy.url, effective_workers())
+    coordinator = RateLimitCoordinator(policy)
+    if policy.enabled:
+        try:
+            coordinator.store.ping()
+        except ProviderUnavailable as exc:
+            coordinator.close()
+            raise RateLimitConfigError(
+                f"TINA4_RATE_LIMIT_URL={redact_url(policy.url)!r} is unreachable ({exc}). Start the "
+                "provider, fix the URL, or use memory:// with one worker."
+            ) from None
+    with _coordinator_lock:
+        old, _coordinator, _policy = _coordinator, coordinator, policy
+    if old is not None:
+        old.close()
+    if policy.off:
         _log_once(("TINA4_RATE_LIMIT", "off"),
                   f"TINA4_RATE_LIMIT={os.environ.get('TINA4_RATE_LIMIT', '')}: rate limiting disabled.")
-    return _policy
+    elif policy.enabled:
+        _log_once(("policy", policy), (
+            f"Rate limiting on: {policy.limit} per {policy.window}s, store "
+            f"{parse_url(policy.url).scheme}, {len(_trusted_entries())} trusted proxy entries, "
+            f"{effective_workers()} worker(s)."), level="info")
+    return policy
+
+
+def _trusted_entries() -> tuple:
+    from tina4_python.core.request import trusted_proxy_networks
+    return trusted_proxy_networks()
 
 
 def current_policy() -> RateLimitPolicy:
@@ -117,133 +163,90 @@ def current_policy() -> RateLimitPolicy:
     return _policy if _policy is not None else parse_policy()
 
 
+def coordinator() -> RateLimitCoordinator:
+    """The process's one coordinator, built from the current policy on first use."""
+    global _coordinator
+    with _coordinator_lock:
+        if _coordinator is None:
+            _coordinator = RateLimitCoordinator(current_policy())
+        return _coordinator
+
+
+def is_degraded() -> bool:
+    """True while the shared provider is unreachable (a readiness signal)."""
+    return _coordinator is not None and _coordinator.degraded
+
+
 def reset_policy() -> None:
-    """Forget the loaded policy and the logged-once ledger (for tests)."""
-    global _policy
-    _policy = None
+    """Forget the loaded policy, its buckets and the logged-once ledger (for tests)."""
+    global _policy, _coordinator
+    with _coordinator_lock:
+        old, _coordinator, _policy = _coordinator, None, None
+    if old is not None:
+        old.close()
     _WARNED.clear()
 
 
 def is_probe(request) -> bool:
-    """A health or readiness probe, which is never counted."""
+    """A health or readiness probe, which is never counted. Exact paths only."""
     path = (getattr(request, "path", "") or "").rstrip("/") or "/"
     return path in current_policy().probe_paths
 
 
-class RateLimiter:
-    """Sliding window rate limiter — per-IP, in-memory.
+def client_key(request) -> str:
+    """The bucket key: ``ip:<canonical client address>``."""
+    ip = getattr(request, "ip", "") or ""
+    return f"ip:{ip}" if ip else UNKNOWN_KEY
 
-    Thread-safe. Addresses whose window has passed are swept once a window.
+
+# ── the wire ────────────────────────────────────────────────────────────
+
+
+def denied_body(decision: RateLimitDecision) -> bytes:
+    return json.dumps({"error": "Too Many Requests", "status": 429,
+                       "retry_after": decision.retry_after}, separators=(",", ":")).encode()
+
+
+def apply_headers(response, decision: RateLimitDecision) -> None:
+    """The framework-owned rate fields, replacing anything a route set."""
+    response.header("X-RateLimit-Limit", str(decision.limit))
+    response.header("X-RateLimit-Remaining", str(decision.remaining))
+    response.header("X-RateLimit-Reset", str(decision.reset))
+
+
+def write_denied(response, decision: RateLimitDecision, head: bool = False) -> None:
+    """Turn ``response`` into the canonical 429 (rate_limit_contract.json wire.denied)."""
+    response.status(429)
+    response.content = b"" if head else denied_body(decision)
+    response.content_type = "application/json"
+    response.header("Content-Type", "application/json")
+    response.header("Cache-Control", "no-store")
+    response.header("Retry-After", str(decision.retry_after))
+    apply_headers(response, decision)
+
+
+_DECISION_ATTR = "_tina4_rate_decision"
+
+
+def decide(request):
+    """The global policy's decision for this request, consumed at most once.
+
+    The dispatcher's stage and any registered RateLimiterMiddleware share the
+    one coordinator, and a second call for the same request returns the first
+    answer instead of taking a second token. None: not limited (off, a probe,
+    or the provider is down).
     """
+    if hasattr(request, _DECISION_ATTR):
+        return getattr(request, _DECISION_ATTR)
+    decision = None
+    if not current_policy().off and not is_probe(request):
+        decision = coordinator().consume(client_key(request))
+    try:
+        setattr(request, _DECISION_ATTR, decision)
+    except AttributeError:  # pragma: no cover - a request type with __slots__
+        pass
+    return decision
 
-    _shared_instance = None
-    _shared_lock = threading.Lock()
 
-    @classmethod
-    def _shared(cls) -> "RateLimiter":
-        with cls._shared_lock:
-            if cls._shared_instance is None:
-                cls._shared_instance = cls()
-            return cls._shared_instance
-
-    @staticmethod
-    def before_rate_limit(request, response):
-        """Class-based middleware entry point — enforces the shared rate limit."""
-        if current_policy().off:
-            return request, response
-        return RateLimiter._shared().apply(request, response)
-
-    def __init__(self, limit: int | None = None, window: int | None = None):
-        """Numbers given here are used as they are; the ones left out are read
-        from the environment now. Raises ``RateLimitConfigError``."""
-        policy = parse_policy() if limit is None or window is None else None
-        self.limit = limit if limit is not None else policy.limit
-        self.window = window if window is not None else policy.window
-        self._requests: dict[str, list[float]] = {}
-        self._lock = threading.Lock()
-        self._last_cleanup = time.monotonic()
-
-    def configure_from_env(self) -> None:
-        """Re-read limit and window from the environment. Raises ``RateLimitConfigError``."""
-        policy = parse_policy()
-        self.limit, self.window = policy.limit, policy.window
-
-    def check(self, ip: str) -> tuple[bool, dict]:
-        """Check if request is allowed.
-
-        Returns (allowed, info) where info has remaining/limit/reset fields.
-        """
-        now = time.monotonic()
-
-        with self._lock:
-            # Sweep addresses whose window has passed, once a window.
-            if now - self._last_cleanup >= self.window:
-                self._cleanup(now)
-                self._last_cleanup = now
-
-            if ip not in self._requests:
-                self._requests[ip] = []
-
-            # Remove expired timestamps
-            cutoff = now - self.window
-            timestamps = self._requests[ip]
-            self._requests[ip] = [t for t in timestamps if t > cutoff]
-            timestamps = self._requests[ip]
-
-            remaining = max(0, self.limit - len(timestamps))
-            reset = int(self.window - (now - timestamps[0])) if timestamps else self.window
-
-            if len(timestamps) >= self.limit:
-                return False, {
-                    "limit": self.limit,
-                    "remaining": 0,
-                    "reset": reset,
-                    "window": self.window,
-                }
-
-            timestamps.append(now)
-            return True, {
-                "limit": self.limit,
-                "remaining": remaining - 1,
-                "reset": self.window,
-                "window": self.window,
-            }
-
-    def _cleanup(self, now: float):
-        """Remove IPs with no recent requests."""
-        cutoff = now - self.window
-        expired = [ip for ip, ts in self._requests.items() if not ts or ts[-1] <= cutoff]
-        for ip in expired:
-            del self._requests[ip]
-
-    def apply(self, request, response):
-        """Apply rate limiting to a request/response pair.
-
-        Checks the IP, sets headers, and returns 429 if over limit. Health and
-        readiness probes pass untouched. Returns (request, response).
-        """
-        if is_probe(request):
-            return request, response
-        ip = getattr(request, "ip", None) or "unknown"
-        allowed, info = self.check(ip)
-        self.apply_headers(response, info)
-        if not allowed:
-            retry_after = max(1, int(info.get("reset", self.window)))
-            response.header("retry-after", str(retry_after))
-            if hasattr(response, "error"):
-                response.error("Too Many Requests", f"Rate limit exceeded. Retry in {retry_after}s.", 429)
-            else:
-                setattr(response, "status_code", 429)
-        return request, response
-
-    def reset(self):
-        """Clear all tracked request data."""
-        with self._lock:
-            self._requests.clear()
-
-    def apply_headers(self, response, info: dict):
-        """Add rate limit headers to response."""
-        response.header("x-ratelimit-limit", str(info["limit"]))
-        response.header("x-ratelimit-remaining", str(info["remaining"]))
-        response.header("x-ratelimit-reset", str(info["reset"]))
-        return response
+# RateLimiter uses this module's coordinator, so it is imported last.
+from tina4_python.core.rate_limit_middleware import RateLimiter  # noqa: E402, F401

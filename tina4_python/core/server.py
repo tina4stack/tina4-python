@@ -43,20 +43,38 @@ from tina4_python import __version__
 
 # Middleware singletons — created once on import
 _cors = CorsMiddleware()
-# Built with fixed numbers so importing never reads (or rejects) the environment;
-# _refresh_rate_limit_from_env() applies the policy at startup.
-_rate_limiter = RateLimiter(100, 60)
+# The global limiter (ADR-0049): the dispatcher's stage delegates to the one
+# coordinator in core/rate_limiter.py. Kept as a module name for code that
+# resets it; importing never reads (or rejects) the environment.
+
+
+class _GlobalLimiterHandle:
+    """``server._rate_limiter``: the global policy's limiter, built on first use."""
+
+    def __getattr__(self, name):
+        return getattr(RateLimiter._shared(), name)
+
+    @staticmethod
+    def reset() -> None:
+        """Empty the global buckets, without reading (or rejecting) the environment."""
+        from tina4_python.core import rate_limiter
+        if rate_limiter._coordinator is not None:
+            rate_limiter._coordinator.store.reset()
+
+
+_rate_limiter = _GlobalLimiterHandle()
 
 
 def _refresh_rate_limit_from_env() -> None:
-    """Read the rate-limit policy once, at startup (run(), asgi(), TestClient).
+    """Read and check the rate-limit policy once, at startup (run(), asgi(), TestClient).
 
-    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT or
-    TINA4_RATE_WINDOW holds a value that cannot work.
+    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT,
+    TINA4_RATE_WINDOW, TINA4_RATE_LIMIT_URL or TINA4_TRUSTED_PROXIES holds a
+    value that cannot work, when memory:// would be shared by several workers,
+    or when the shared provider does not answer.
     """
     from tina4_python.core.rate_limiter import load_policy
-    policy = load_policy()
-    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
+    load_policy()
 
 
 def _refresh_cors_from_env() -> None:
@@ -1582,29 +1600,24 @@ def _init_session(request: Request) -> None:
 
 
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
-    """Check rate limit. Returns an error Response if blocked, else None.
+    """Take one token for this client. Returns the canonical 429, else None.
 
-    Runs when TINA4_RATE_LIMIT is set (to anything but false, 0, no or off).
-    The policy is read once at startup; health and readiness probes are never
-    counted. See core/rate_limiter.py.
+    Runs when TINA4_RATE_LIMIT turns limiting on (it is off by default,
+    ADR-0049). Health and readiness probes are never counted, and a valid CORS
+    preflight has already been answered by the stage before this one. The
+    decision is kept on the request so the response stage writes the rate
+    headers last, where a route cannot overwrite them.
     """
-    from tina4_python.core.rate_limiter import current_policy, is_probe
+    from tina4_python.core.rate_limiter import current_policy, decide, write_denied
     policy = current_policy()
-    if not policy.enabled or is_probe(request):
+    if not policy.enabled:
         return None
-    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
-    allowed, info = _rate_limiter.check(request.ip)
-    _rate_limiter.apply_headers(response, info)
-    if not allowed:
-        _cors.apply(request, response)
-        response.status(429).json({
-            "error": "Too Many Requests",
-            "retry_after": info["reset"],
-            "status": 429,
-        })
-        response.header("retry-after", str(info["reset"]))
-        return response
-    return None
+    decision = decide(request)
+    if decision is None or decision.allowed:
+        return None
+    write_denied(response, decision, request.method.upper() == "HEAD")
+    _cors.apply(request, response)
+    return response
 
 
 async def _handle_dev_admin(request: Request, response: Response) -> Response:
@@ -2589,7 +2602,12 @@ async def _stage_rate_limit(ctx: DispatchContext) -> Response | None:
     The 429 answers before any middleware runs, so it takes the security
     headers here: a refusal is still a page that can be framed or sniffed.
     """
-    refused = _handle_rate_limit(ctx.request, ctx.response)
+    from tina4_python.core.rate_limiter import current_policy, coordinator
+    if current_policy().enabled and coordinator().store.scheme != "memory":
+        # A shared provider is a network round trip: keep it off the event loop.
+        refused = await asyncio.to_thread(_handle_rate_limit, ctx.request, ctx.response)
+    else:
+        refused = _handle_rate_limit(ctx.request, ctx.response)
     if refused is not None:
         _apply_security_headers(ctx.request, refused)
     return refused
@@ -2902,6 +2920,20 @@ def _apply_security_headers(request: Request, response: Response) -> None:
                 response.header(name, value)
 
 
+def _stage_rate_limit_headers(ctx: DispatchContext) -> None:
+    """Write the global limiter's X-RateLimit-* fields last (ADR-0049).
+
+    They are framework-owned while the limiter is on: whatever a route or
+    middleware set under those names is replaced with the decision taken for
+    this request.
+    """
+    from tina4_python.core.rate_limiter import apply_headers
+    decision = getattr(ctx.request, "_tina4_rate_decision", None)
+    if decision is not None and decision.allowed:
+        apply_headers(ctx.response, decision)
+    return None
+
+
 def _stage_security_headers(ctx: DispatchContext) -> None:
     """Every routed or fallback response carries the security headers.
 
@@ -3164,6 +3196,7 @@ _FALLBACK_STAGES = (
 #: Content-Length report the body AFTER injection, which is exactly what the
 #: equivalent GET would send (RFC 9110 s9.3.2).
 _RESPONSE_STAGES = (
+    _stage_rate_limit_headers,
     _stage_security_headers,
     _stage_apply_cors,
     _stage_dev_toolbar_inject,
