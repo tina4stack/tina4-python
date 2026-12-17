@@ -1642,6 +1642,37 @@ class Database(DatabaseAsyncMixin):
             return int(records[0]["current_value"])
         raise RuntimeError(f"get_next_id: sequence row '{seq_name}' missing")
 
+    def _firebird_next_id(self, gen_name: str, table: str, pk_column: str) -> int:
+        """GEN_ID(gen, 1), creating the generator seeded from MAX(pk) on first use."""
+        exists = self.fetch_one(
+            "SELECT COUNT(*) AS n FROM RDB$GENERATORS WHERE RDB$GENERATOR_NAME = ?",
+            [gen_name.upper()],
+        )
+        if not exists or not int(next(iter(exists.values())) or 0):
+            self._firebird_create_seeded_generator(gen_name, table, pk_column)
+        row = self.fetch_one(f"SELECT GEN_ID({gen_name}, 1) AS next_id FROM RDB$DATABASE")
+        return int(row["next_id"]) if row else 1
+
+    def _firebird_create_seeded_generator(self, gen_name: str, table: str, pk_column: str) -> None:
+        """Create the generator so its first value is MAX(pk) + 1.
+
+        It used to be created at 0, so on a table that already held rows the
+        first id (1) collided with an existing row. Firebird 4+ hands out the
+        START WITH value first. A failed statement leaves a Firebird transaction
+        usable, so nothing here rolls back: that would discard a caller's open
+        transaction.
+        """
+        try:
+            max_row = self.fetch_one(f"SELECT COALESCE(MAX({pk_column}), 0) AS max_id FROM {table}")
+            start = int(next(iter(max_row.values())) or 0) + 1 if max_row else 1
+        except Exception:
+            start = 1  # no such table: a free-standing named sequence
+        try:
+            self.execute(f"CREATE SEQUENCE {gen_name} START WITH {start}")
+            self.commit()
+        except Exception:
+            pass  # a concurrent first caller created it
+
     def get_next_id(self, table: str, pk_column: str = "id", generator_name: str = None) -> int:
         """Get the next available ID for a table.
 
@@ -1675,17 +1706,7 @@ class Database(DatabaseAsyncMixin):
                 return adapter.get_next_id(table, pk_column)
 
         if engine == "firebird":
-            gen_name = generator_name or f"GEN_{table.upper()}_ID"
-            # Create generator if it doesn't exist
-            try:
-                self.execute(f"CREATE GENERATOR {gen_name}")
-                self.commit()
-            except Exception:
-                pass  # Already exists
-            row = self.fetch_one(
-                f"SELECT GEN_ID({gen_name}, 1) AS next_id FROM RDB$DATABASE"
-            )
-            return int(row["next_id"]) if row else 1
+            return self._firebird_next_id(generator_name or f"GEN_{table.upper()}_ID", table, pk_column)
 
         if engine == "postgresql":
             seq_name = generator_name or f"{table}_{pk_column}_seq"

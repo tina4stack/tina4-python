@@ -1000,6 +1000,25 @@ for p in Author.find_by_id(1).posts:
 
 The has-many name on the referenced model defaults to the declaring class name lowercased + `s`. Override with `related_name="..."`.
 
+**Index by default, constraint opt-in (ADR-0122).** When `create_table()` or a migration from
+`tina4 generate model` builds the table, every `ForeignKeyField` column gets an index named
+`idx_<table>_<column>` on every engine; `index=False` leaves it out. No `REFERENCES` / `ON DELETE`
+is written unless the field opts in:
+
+```python
+class Comment(ORM):
+    id = IntegerField(primary_key=True, auto_increment=True)
+    post_id = ForeignKeyField(to=Post, constraint=True, on_delete="cascade")
+```
+
+`on_delete` is `"cascade"`, `"set null"`, `"restrict"` or `"no action"` (default), and is only
+accepted with `constraint=True`. The constraint is emitted on PostgreSQL, MySQL, MSSQL and SQLite;
+Firebird raises `ForeignKeyNotSupportedError`. Create the referenced table first, or
+`create_table()` returns `False` naming it. The generator form is
+`--fields "post_id:fk:Post"` (index only) or `"post_id:fk:Post:cascade"` (index + constraint).
+Existing tables are not changed: add `CREATE INDEX idx_<table>_<column> ON <table> (<column>);`
+in a migration.
+
 ## Migrations
 
 **CRITICAL:** All database schema changes must go through migrations (see [Principle 9](#9-always-use-migrations-for-database-changes)). Never create or alter tables outside of migration files.
@@ -1783,7 +1802,7 @@ anywhere (the production on/off switch, wired for real in 3.13.40).
 
 ## CORS
 
-Built-in, and it DENIES by default (ADR-0018). Set `TINA4_CORS_ORIGINS` to the specific origins you want to allow (comma-separated, e.g. `https://app.example.com`). With it unset no `Access-Control-Allow-Origin` is sent and the browser blocks the cross-origin request. A same-origin request (its `Origin` equals the request's own scheme://host[:port], default ports 80/443 ignored) needs no CORS headers and is never warned about; a disallowed cross-origin request logs one warning naming that origin to add. `TINA4_CORS_CREDENTIALS=true` is never sent alongside a `*` origin (the Fetch Standard forbids the pair). OPTIONS pre-flight is handled automatically.
+Built-in, and it DENIES by default (ADR-0018). Set `TINA4_CORS_ORIGINS` to the specific origins you want to allow (comma-separated, e.g. `https://app.example.com`). With it unset no `Access-Control-Allow-Origin` is sent and the browser blocks the cross-origin request. A same-origin request (its `Origin` equals the request's own scheme://host[:port], default ports 80/443 ignored) needs no CORS headers and is never warned about; a disallowed cross-origin request logs one warning naming that origin to add. The six `TINA4_CORS_*` settings are read once at startup, after `.env`, and validated (ADR-0048): `TINA4_CORS_ORIGINS=*` with `TINA4_CORS_CREDENTIALS=true` (the Fetch Standard forbids the pair) or any value that cannot work stops startup with `CorsConfigError` naming the setting. An allowed response carries `Access-Control-Expose-Headers` (`TINA4_CORS_EXPOSE_HEADERS`, default `X-Request-ID`). OPTIONS pre-flight is handled automatically.
 
 ## SCSS Workflow
 

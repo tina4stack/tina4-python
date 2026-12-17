@@ -69,7 +69,7 @@ Version 3.13.170 - Lightweight Python web framework. See https://tina4.com for f
 
 When using Firebird as the database engine:
 
-- **No triggers, no foreign keys** in migrations — use generators for auto-increment IDs
+- **No triggers, no foreign keys** in migrations — use generators for auto-increment IDs. `ForeignKeyField(constraint=True)` raises `ForeignKeyNotSupportedError` from `create_table()` on Firebird; the default foreign key index is still created
 - **ID generation** — Use generators: `generate_next_id(db, "GEN_FOO_ID", "FOO")` pattern
 - **Pagination** — Use `ROWS {skip+1} TO {skip+per_page}` syntax (not LIMIT/OFFSET)
 - **BLOB handling** — `fetch()` and `fetch_one()` auto-convert memoryview BLOB columns to bytes (PostgreSQL, Firebird). Values are raw bytes, not base64
@@ -282,6 +282,12 @@ class MyModel(ORM):
     # ForeignKeyField(to=Other) auto-wires belongs_to on this class
     # AND has_many on the referenced class (default key: ClassName.lower() + "s")
     # author_id = ForeignKeyField(to=Author, related_name="posts")
+    # create_table() indexes every ForeignKeyField column as idx_<table>_<column>
+    # (index=False opts out). The constraint is opt-in (ADR-0122):
+    # ForeignKeyField(to=Author, constraint=True, on_delete="cascade") emits
+    # FOREIGN KEY ... REFERENCES ... ON DELETE CASCADE on PostgreSQL/MySQL/MSSQL/
+    # SQLite and raises ForeignKeyNotSupportedError on Firebird. on_delete without
+    # constraint=True raises (read-side-only). Create parents before children.
 
 # Instance methods
 model = MyModel(data: dict | str = None, **kwargs)  # dict, JSON object string, or kwargs
@@ -1010,7 +1016,7 @@ uv run tina4python test   # Discovers @tests in src/**/*.py
 - SameSite=Lax default on session cookies (`TINA4_SESSION_SAMESITE`)
 - `tina4 deploy docker` generates Dockerfile and .dockerignore
 - Demos: none ship with the framework. They live in tina4stack/tina4-demos (`python/` folder), and the welcome page links to them (see `demos/README.md`)
-- Race-safe `get_next_id()` with atomic sequence table (`tina4_sequences`) for SQLite/MySQL/MSSQL; PostgreSQL auto-creates sequences
+- Race-safe `get_next_id()` with atomic sequence table (`tina4_sequences`) for SQLite/MySQL/MSSQL; PostgreSQL auto-creates sequences; Firebird creates `GEN_<TABLE>_ID` on first use seeded from `MAX(pk)`, so a table that already holds rows never gets back an id it has
 - Frond template engine optimizations: pre-compiled regexes, lazy loop context (copy-on-write), filter chain caching, path split caching, inline common filters (11-15% speedup)
 - SSE/Streaming via `response.stream()` — Server-Sent Events support for real-time data push. Pass an async generator; framework handles chunked transfer encoding, `text/event-stream` content type, and connection keep-alive
 - MCP server (`tina4_python.mcp`): built-in dev tools auto-start when MCP is a capability of the deployment. Developer API: `McpServer`, `@mcp_tool`, `@mcp_resource`. JSON-RPC 2.0 over SSE. **Security is a two-layer gate (v3.13.40):** `is_enabled()` is a pure capability gate (explicit `TINA4_MCP` wins, else `TINA4_DEBUG`; host-independent), and `is_request_allowed(remote_ip, has_valid_token)` authorises each request on the RAW socket peer (`request.remote_ip`, never X-Forwarded-For): loopback always; a remote caller needs `TINA4_MCP_REMOTE=true` AND a token matching `TINA4_MCP_TOKEN` (sent as Authorization Bearer / X-MCP-Token). When `TINA4_MCP_TOKEN` is unset the MCP transport alone keeps its documented `TINA4_API_KEY` fallback (ADR-0082 s4); the other `/__dev` routes never accept the API key (ADR-0078). With no token configured at all, remote is always denied. Every `/__dev` request (reads too), the MCP endpoints and the `/__dev_reload` socket also require a loopback Host (`localhost`, `127.0.0.1`, `[::1]` or `TINA4_HOST`) and refuse `Sec-Fetch-Site: same-site`/`cross-site` (ADR-0078). `/health` omits `version` outside debug. All MCP surfaces (REST shim, JSON-RPC, SSE) 404 a disallowed caller. `database_query` is SELECT/WITH-only and rejects stacked statements; the file tools are sandboxed to the project root. `is_localhost()` is informational only, not the gate. **`TINA4_DEV_ALLOWED_PEERS`** (opt-in, default none) is a comma-separated IP/CIDR allow-list of RAW socket peers (v4/v6, never a forwarded header) admitted to `/__dev` - the documented way to reach the dashboard from a Docker dev box whose requests arrive from the container-network gateway, e.g. `172.16.0.0/12` (#279). `/__dev/toolbar.css` and `/__dev/toolbar.js` are static and always load; a viewer the gate would refuse gets no toolbar injected
