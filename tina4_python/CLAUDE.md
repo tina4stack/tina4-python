@@ -1000,6 +1000,25 @@ for p in Author.find_by_id(1).posts:
 
 The has-many name on the referenced model defaults to the declaring class name lowercased + `s`. Override with `related_name="..."`.
 
+**Index by default, constraint opt-in (ADR-0122).** When `create_table()` or a migration from
+`tina4 generate model` builds the table, every `ForeignKeyField` column gets an index named
+`idx_<table>_<column>` on every engine; `index=False` leaves it out. No `REFERENCES` / `ON DELETE`
+is written unless the field opts in:
+
+```python
+class Comment(ORM):
+    id = IntegerField(primary_key=True, auto_increment=True)
+    post_id = ForeignKeyField(to=Post, constraint=True, on_delete="cascade")
+```
+
+`on_delete` is `"cascade"`, `"set null"`, `"restrict"` or `"no action"` (default), and is only
+accepted with `constraint=True`. The constraint is emitted on PostgreSQL, MySQL, MSSQL and SQLite;
+Firebird raises `ForeignKeyNotSupportedError`. Create the referenced table first, or
+`create_table()` returns `False` naming it. The generator form is
+`--fields "post_id:fk:Post"` (index only) or `"post_id:fk:Post:cascade"` (index + constraint).
+Existing tables are not changed: add `CREATE INDEX idx_<table>_<column> ON <table> (<column>);`
+in a migration.
+
 ## Migrations
 
 **CRITICAL:** All database schema changes must go through migrations (see [Principle 9](#9-always-use-migrations-for-database-changes)). Never create or alter tables outside of migration files.
