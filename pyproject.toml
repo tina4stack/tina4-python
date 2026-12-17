@@ -144,6 +144,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "slow: a test that needs real wall-clock time to reproduce a timing bug (deselect with -m 'not slow')",
+    "graph_live: a case that needs a live graph engine; CI runs these in the graph job (deselect with -m 'not graph_live')",
 ]
 
 [tool.ruff]

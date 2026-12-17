@@ -78,7 +78,14 @@ def graph(request):
         db.close()
 
 
-live = pytest.mark.parametrize("graph", _live_engines(), indirect=True)
+_engines = pytest.mark.parametrize("graph", _live_engines(), indirect=True)
+
+
+def live(test):
+    """Run a case against every graph engine. The graph_live mark lets CI run these
+    in its graph job, where the engines are provisioned, and deselect them from the
+    main test job, where they would only skip."""
+    return pytest.mark.graph_live(_engines(test))
 
 
 # ── driver-optional + URL routing run WITHOUT any live engine ───────────────
