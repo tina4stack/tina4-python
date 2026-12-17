@@ -127,6 +127,12 @@ def _chunk_list(seq: list, size: int):
         yield seq[start:start + size]
 
 
+class ForeignKeyNotSupportedError(NotImplementedError):
+    """A ``ForeignKeyField(constraint=True)`` on an engine Tina4 keeps free of
+    foreign keys (Firebird). tina4: ADR-0122 decision 5 - raised, not logged,
+    because a silently missing constraint means a cascade that never happens."""
+
+
 class ORMMeta(type):
     """Metaclass that collects Field definitions and relationship descriptors."""
 
@@ -1176,9 +1182,25 @@ class ORM(ORMAsyncMixin, metaclass=ORMMeta):
         # other type mappings there is no safe fallback for geometry.
         point_sql = cls._point_column_types(engine)
 
+        # tina4: ADR-0122 - foreign key constraints (opt-in) are resolved, and
+        # refused on Firebird, BEFORE the table_exists short-circuit, so the
+        # refusal never depends on whether the table happens to exist yet.
+        fk_constraints = cls._fk_constraints(engine)
+
         # Don't recreate if table already exists
         if db.table_exists(table):
             return True
+
+        missing = [ref for _, ref, _, _, target in fk_constraints
+                   if target is not cls and not db.table_exists(target._get_table())]
+        if missing:
+            from tina4_python.debug import Log
+            Log.error(
+                f"create_table failed for {table}: it references "
+                f"{', '.join(missing)}, which does not exist yet. Create the "
+                f"referenced model's table first (parents before children)."
+            )
+            return False
 
         col_defs = [
             cls._column_definition(name, field_obj, column_types, point_sql)
@@ -1211,6 +1233,12 @@ class ORM(ORMAsyncMixin, metaclass=ORMMeta):
         # error). The `db.table_exists(table)` guard above already returns early
         # when the table is present, so `IF NOT EXISTS` is pure redundancy on
         # every engine and simply omitted where it does not parse.
+        for col, ref_table, ref_pk, action, _ in fk_constraints:
+            clause = f"FOREIGN KEY ({col}) REFERENCES {ref_table} ({ref_pk})"
+            if action:
+                clause += f" ON DELETE {action}"
+            col_defs.append(clause)
+
         if_not_exists = "" if engine in ("mssql", "sqlserver", "firebird") else "IF NOT EXISTS "
         sql = f"CREATE TABLE {if_not_exists}{table_sql} ({', '.join(col_defs)})"
 
@@ -1219,6 +1247,70 @@ class ORM(ORMAsyncMixin, metaclass=ORMMeta):
         engine_name = db.get_database_type()
         sql = SQLTranslator.auto_increment_syntax(sql, engine_name)
         return cls._execute_create_table(db, sql, engine_name, table)
+
+    @classmethod
+    def _fk_target(cls, field):
+        """The ORM class a ForeignKeyField points at (class or registered name)."""
+        ref = field.references
+        if isinstance(ref, type):
+            return ref
+        name = str(ref)
+        if name == cls.__name__:
+            return cls
+
+        def _search(parent):
+            for sub in parent.__subclasses__():
+                if sub.__name__ == name:
+                    return sub
+                found = _search(sub)
+                if found:
+                    return found
+            return None
+
+        found = _search(ORM)
+        if found is None:
+            raise ValueError(f"ForeignKeyField on {cls.__name__} references unknown model '{name}'")
+        return found
+
+    @classmethod
+    def _fk_constraints(cls, engine: str) -> list[tuple]:
+        """``(column, referenced table SQL, referenced pk column, ON DELETE action
+        or None, referenced class)`` for every ForeignKeyField with constraint=True.
+
+        tina4: ADR-0122 - raises ForeignKeyNotSupportedError on Firebird. (MSSQL has
+        no RESTRICT: the adapter's DDL translation writes NO ACTION there.)
+        """
+        out = []
+        for name, field in cls._fields.items():
+            if getattr(field, "kind", None) != "ForeignKeyField" or not getattr(field, "constraint", False):
+                continue
+            if engine == "firebird":
+                raise ForeignKeyNotSupportedError(
+                    f"{cls.__name__}.{name}: ForeignKeyField(constraint=True) is not "
+                    "supported on Firebird (Tina4 keeps Firebird free of foreign keys). "
+                    "Drop constraint=True, or enforce the relationship yourself."
+                )
+            target = cls._fk_target(field)
+            pks = target._get_pks()
+            if len(pks) != 1:
+                raise ValueError(
+                    f"{cls.__name__}.{name}: the referenced model {target.__name__} has a "
+                    "composite primary key; a ForeignKeyField constraint needs a single-column key."
+                )
+            action = field.on_delete
+            if action == "NO ACTION":
+                action = None
+            ref_table = cls._get_table_sql() if target is cls else target._get_table_sql()
+            out.append((cls.get_db_column(name), ref_table,
+                        target.get_db_column(pks[0]), action, target))
+        return out
+
+    @classmethod
+    def _fk_index_columns(cls) -> list[str]:
+        """DB columns of every ForeignKeyField that gets an index (ADR-0122)."""
+        return [cls.get_db_column(name) for name, field in cls._fields.items()
+                if getattr(field, "kind", None) == "ForeignKeyField"
+                and getattr(field, "index", True) and not field.primary_key]
 
     @classmethod
     def _engine_column_types(cls, engine: str) -> dict[str, str]:
@@ -1361,6 +1453,12 @@ class ORM(ORMAsyncMixin, metaclass=ORMMeta):
                     continue
                 col_name = cls.get_db_column(name)
                 db.execute(SQLTranslator.spatial_index(engine_name, table, col_name))
+            # tina4: ADR-0122 - every foreign key column is indexed (no engine
+            # does it for an unconstrained column; PostgreSQL never does).
+            from tina4_python.database.indexes import ensure_index, fk_index_name
+            for col_name in cls._fk_index_columns():
+                ensure_index(db, table, cls._get_table_sql(), col_name,
+                             fk_index_name(table, col_name))
             db.commit()
         except Exception as e:
             from tina4_python.debug import Log

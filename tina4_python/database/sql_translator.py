@@ -392,6 +392,9 @@ class SQLTranslator:
         elif e == "mssql":
             sql = re.sub(r"\bIF\s+NOT\s+EXISTS\b", "", sql, flags=re.IGNORECASE)
             sql = re.sub(r"\bTIMESTAMP\b", "DATETIME2", sql, flags=re.IGNORECASE)
+            # MSSQL has no RESTRICT referential action; its NO ACTION is checked
+            # at once, which is RESTRICT's behaviour (tina4: ADR-0122).
+            sql = re.sub(r"\bON\s+(DELETE|UPDATE)\s+RESTRICT\b", r"ON \1 NO ACTION", sql, flags=re.IGNORECASE)
         elif e == "mysql":
             sql = re.sub(r"\bTIMESTAMP\b", "DATETIME", sql, flags=re.IGNORECASE)
         return sql

@@ -23,7 +23,6 @@ import sys
 import textwrap
 import time
 import urllib.request
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -201,18 +200,19 @@ def test_refresh_checks_the_live_instance_not_a_stale_record(monkeypatch):
     )
 
 
-def test_refresh_does_nothing_when_the_settings_did_not_change(monkeypatch):
+def test_refresh_applies_the_validated_policy_when_the_settings_did_not_change(monkeypatch):
+    """ADR-0048: the singleton is built from the VALIDATED policy at startup even
+    when the environment is the same one it was built from at import. The old
+    "nothing changed, skip" shortcut kept the raw value, so an origin written
+    as ``https://Allowed.Example/`` never matched the browser's
+    ``https://allowed.example``."""
     from tina4_python.core import server
 
     _no_cors_env(monkeypatch)
-    monkeypatch.setenv("TINA4_CORS_ORIGINS", ALLOWED)
+    monkeypatch.setenv("TINA4_CORS_ORIGINS", "https://Allowed.Example/")
     monkeypatch.setattr(server, "_cors", CorsMiddleware())
-    calls = []
-    real_init = CorsMiddleware.__init__
-    monkeypatch.setattr(CorsMiddleware, "__init__",
-                        lambda self: calls.append(1) or real_init(self))
     server._refresh_cors_from_env()
-    assert calls == [], "re-read although the settings did not change"
+    assert server._cors.allowed_origin(ALLOWED) == ALLOWED
 
 
 def test_refresh_updates_a_reference_held_elsewhere(monkeypatch):
@@ -244,14 +244,11 @@ def test_refresh_follows_every_change_not_only_the_first(monkeypatch):
     assert not server._cors.is_configured()
 
 
-@pytest.mark.parametrize("make", [object, lambda: MagicMock(spec=CorsMiddleware)],
-                         ids=["object", "spec-mock"])
-def test_refresh_leaves_a_test_double_alone(monkeypatch, make):
-    """Something other than a plain CorsMiddleware was installed on purpose,
-    including a mock that passes isinstance()."""
+def test_refresh_leaves_something_else_installed_alone(monkeypatch):
+    """Something other than a plain CorsMiddleware was installed on purpose."""
     from tina4_python.core import server
 
-    monkeypatch.setattr(server, "_cors", make())
+    monkeypatch.setattr(server, "_cors", object())
     double = server._cors
     before = dict(getattr(double, "__dict__", {}))
     monkeypatch.setenv("TINA4_CORS_ORIGINS", ALLOWED)

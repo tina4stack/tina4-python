@@ -727,13 +727,9 @@ When helping a developer build with Tina4 Python, always follow these:
    Verbose names, lean code.
 
 3. **The framework is smart** — It handles type conversion automatically:
-   - Return a dict, a list, an ORM model or a `DatabaseResult` → strict JSON (ISO 8601 dates,
-     base64 bytes, UUID and Decimal as strings)
-   - Return a string → `text/plain`, even when it looks like HTML: use `response.html(...)` or
-     `response.render(...)` for markup
-   - Return bytes → `application/octet-stream`
-   - Return a number or a bool → a JSON value (`return 404` is the body `404`, never a status)
-   - Return nothing → the response as the handler left it, or 204 when it never touched it
+   - Return a dict/object → JSON response
+   - Return a string → HTML response
+   - Return a number → Status code
    - Receive a JSON POST body → automatically parsed into `request.body`
    - No manual `json.dumps()` needed to return JSON
 
@@ -794,13 +790,15 @@ When helping a developer build with Tina4 Python, always follow these:
        users = r["body"]
    ```
 
-9. **Index every foreign key column yourself: PostgreSQL won't, and Tina4 doesn't.**
-   `ForeignKeyField(to=User)` wires the relationship accessors and stops there: Tina4 writes no
-   index, no `REFERENCES` and no `ON DELETE` clause on any engine. PostgreSQL never indexes a
-   referencing column, even when the constraint is there, so every join on that column and every
-   delete of a parent row scans the whole child table. Put the index in a migration beside the
-   table, and add the constraint there too when the database must refuse orphan rows. The example
-   is in `references/data-and-orm.md`.
+9. **A foreign key column is indexed for you; the constraint is yours to ask for.**
+   `ForeignKeyField(to=User)` wires the relationship accessors, and when `create_table()` or a
+   migration from `tina4 generate model` builds the table, it indexes the column as
+   `idx_<table>_<column>` on every engine (opt out with `index=False`). It writes no
+   `REFERENCES` and no `ON DELETE` unless the field opts in:
+   `ForeignKeyField(to=User, constraint=True, on_delete="cascade")` (Firebird refuses the opt-in).
+   A table built from hand-written DDL gets neither: PostgreSQL never indexes a referencing
+   column, so write the index in that migration yourself. The example is in
+   `references/data-and-orm.md`.
 
 ### Authentication — Do It Right, Don't Reach for `@noauth()`
 
