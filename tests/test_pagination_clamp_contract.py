@@ -323,3 +323,49 @@ def test_huge_offset_clamps(db):
         assert body["page"] == MAX_OFFSET // 10 + 1, f"{query} -> page {body['page']}"
         assert body["records"] == [], f"{query} -> {len(body['records'])} records"
         assert body["total"] == 5, f"{query} -> total {body['total']}"
+
+
+def test_huge_offset_with_limit_one_reports_a_representable_page(db):
+    """?offset=<huge>&limit=1 answers 200 with page 9007199254740991, never a 500.
+
+    The offset clamps to 2^53-1, and with a one-row page floor(offset / limit) + 1
+    is 2^53 - one past the largest integer JSON carries exactly, so the strict
+    response encoder refused the envelope. PAGE-DEC-01 (clamp, never refuse):
+    the reported page is capped at 2^53-1 as well. Both spellings: a direct
+    ?offset= and a huge ?page=.
+    """
+    Widget = _make_model()
+    Widget.create_table()
+    db.commit()
+    db.insert("page_clamp_widget", [{"name": f"w{i}"} for i in range(5)])
+    db.commit()
+    AutoCrud.register(Widget)
+
+    for query in ("offset=99999999999999999999&limit=1", "page=99999999999999999999&limit=1"):
+        resp = TestClient().get(f"/api/page_clamp_widget?{query}")
+        assert resp.status == 200, f"{query} must not error (got {resp.status}): {resp.text()}"
+        body = resp.json()
+        assert body["offset"] == MAX_OFFSET, f"{query} -> offset {body['offset']}"
+        assert body["limit"] == 1, f"{query} -> limit {body['limit']}"
+        assert body["page"] == MAX_OFFSET, f"{query} -> page {body['page']}, want {MAX_OFFSET}"
+        assert body["records"] == [], f"{query} -> {len(body['records'])} records"
+        assert body["total"] == 5, f"{query} -> total {body['total']}"
+
+
+def test_to_paginate_caps_a_huge_page(db):
+    """DatabaseResult.to_paginate() caps the page at 2^53-1 for a direct caller too.
+
+    PHP, Ruby and Node build the AutoCrud envelope with to_paginate(), so the cap
+    lives there; Python's AutoCrud derives its own page, so its to_paginate() is
+    pinned here to stay at parity for anyone calling it directly.
+    """
+    Widget = _make_model()
+    Widget.create_table()
+    db.commit()
+    db.insert("page_clamp_widget", [{"name": "w0"}])
+    db.commit()
+
+    envelope = db.fetch("SELECT * FROM page_clamp_widget", limit=1, offset=MAX_OFFSET).to_paginate()
+    assert envelope["page"] == MAX_OFFSET, f"got page {envelope['page']}"
+    assert envelope["offset"] == MAX_OFFSET
+    assert envelope["records"] == []

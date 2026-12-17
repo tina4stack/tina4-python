@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from tina4_python.core.response_data import SAFE_INTEGER_MAX
 
 # ── Bounded connect ───────────────────────────────────────────────────────
 # A connect that can block forever hangs the application with no log, no error
@@ -381,6 +382,10 @@ class DatabaseResult:
 
         per_page = self.limit if self.limit and self.limit > 0 else len(self.records)
         page = (self.offset // per_page) + 1 if per_page > 0 else 1
+        # Capped at 2^53-1, the largest integer a response carries exactly: an
+        # offset at that ceiling with a one-row page would derive 2^53
+        # (PAGE-DEC-01, clamp-not-refuse).
+        page = min(page, SAFE_INTEGER_MAX)
         total_pages = max(1, -(-self.count // per_page)) if per_page > 0 else 1
         return {
             "records": self.records,     # the rows returned, verbatim (never re-sliced)

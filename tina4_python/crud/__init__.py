@@ -44,6 +44,7 @@ import sys
 
 from tina4_python.core.router import Router
 from tina4_python.debug import Log
+from tina4_python.core.response_data import SAFE_INTEGER_MAX
 
 # PAGE-DEC-01: the maximum per-page size the list handler will honour, no matter
 # what a caller asks for via ?limit=/?per_page=. 100 is not an arbitrary pick -
@@ -58,7 +59,7 @@ MAX_PER_PAGE = 100
 # A bigger ?offset= (or one derived from a huge ?page=) is clamped to it rather
 # than reaching the driver, where it was an OverflowError on SQLite and
 # "bigint out of range" on PostgreSQL - a 500 either way.
-MAX_OFFSET = 9007199254740991
+MAX_OFFSET = SAFE_INTEGER_MAX
 
 
 # CRUD-MASS-ASSIGNMENT: the columns a write BODY is allowed to set. A client
@@ -119,7 +120,10 @@ def _parse_list_pagination(query) -> tuple[int, int, int]:
         else:
             limit = max(1, min(limit, MAX_PER_PAGE))
         offset = min(max(0, offset), MAX_OFFSET)
-        page = (offset // limit) + 1
+        # The page is capped at the same 2^53-1: with a one-row page the
+        # clamped offset would otherwise derive 2^53, which the strict response
+        # encoder refuses - a 500 for ?offset=<huge>&limit=1 (PAGE-DEC-01).
+        page = min((offset // limit) + 1, SAFE_INTEGER_MAX)
     except (ValueError, TypeError):
         return 10, 0, 1
     return limit, offset, page
