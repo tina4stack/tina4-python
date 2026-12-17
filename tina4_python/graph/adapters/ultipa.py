@@ -121,10 +121,16 @@ class UltipaGraphAdapter(GraphAdapter):
         sets = ", ".join(f"n.{key} = $p_{key}" for key in (properties or {}))
         params = {f"p_{key}": value for key, value in (properties or {}).items()}
         params["id"] = node_id
-        gql = (f"MATCH (n) WHERE id(n) = $id SET {sets} "
-               f"RETURN id(n) AS id, labels(n) AS labels, properties(n) AS props")
+        # RETURN n, not properties(n): Ultipa 6.3 refuses a SET of two or more keys
+        # the node lacks when the same statement returns properties(n) - a "write
+        # conflict" with no other writer.
+        gql = f"MATCH (n) WHERE id(n) = $id SET {sets} RETURN n"
         rows = self._run(gql, params=params, read_only=False).dicts()
-        return self._node_from_row(rows[0]) if rows else None
+        n = rows[0].get("n") if rows else None
+        if not n:
+            return None
+        return GraphNode(id=n.get("id"), labels=n.get("labels"),
+                         properties=n.get("properties") or {})
 
     def delete_node(self, node_id):
         gql = "MATCH (n) WHERE id(n) = $id DETACH DELETE n"
