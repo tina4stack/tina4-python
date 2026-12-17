@@ -83,6 +83,43 @@ class _CacheBackend:
     # "package is required ... Install it with: ..." text the fallback appends.
     missing_driver_message: str | None = None
 
+    # tina4: ADR-0024 (amendment 2026-12-17, per-operation warning). At most one
+    # swallowed-error warning per operation per this many seconds; the next one
+    # carries how many were held back. A per-instance attribute, not an env var.
+    warn_interval: float = 60.0
+    _warn_lock = threading.Lock()
+
+    def _warn_swallowed(self, op: str, exc: BaseException) -> None:
+        """Log a backend error this cache swallowed to stay fail-open.
+
+        The cache never raises a backend failure to the caller - a failed get
+        is a miss, a failed set a no-op, a failed delete a False - but a silent
+        swallow hides a degrading backend. So the first failure of an operation
+        logs one warning naming it (get, set, delete, clear or stats) and the
+        error, and further failures of that operation within ``warn_interval``
+        seconds are counted instead of logged: an outage costs one line per
+        operation per minute, not one per request. The next warning says how
+        many were held back. A genuine miss raises nothing and never gets here.
+        Logging never breaks the operation.
+        """
+        now = time.monotonic()
+        with self._warn_lock:
+            state = self.__dict__.setdefault("_warn_state", {})
+            logged_at, held = state.get(op, (None, 0))
+            if logged_at is not None and now - logged_at < self.warn_interval:
+                state[op] = (logged_at, held + 1)
+                return
+            state[op] = (now, 0)
+        message = f"Cache {op} failed; serving fail-open (backend error swallowed)"
+        if held:
+            message = (f"Cache {op} failed; serving fail-open (backend error swallowed; "
+                       f"{held} more not logged since the last warning)")
+        try:
+            from tina4_python.debug import Log
+            Log.warning(message, error=str(exc))
+        except Exception:
+            pass
+
     def get(self, key: str):
         raise NotImplementedError
 
@@ -257,8 +294,11 @@ class _RedisBackend(_CacheBackend):
 
     def _probe(self) -> bool:
         # Real AUTH+PING handshake so wrong credentials also fall back to file.
+        # It talks to the socket directly, not through _resp_command: a probe
+        # that fails is the factory's to report ("falling back to 'file'"), not
+        # a swallowed operation, so it must not log "serving fail-open".
         try:
-            return self._resp_command("PING") == "PONG"
+            return self._resp_exchange("PING") == "PONG"
         except Exception:
             return False
 
@@ -275,7 +315,7 @@ class _RedisBackend(_CacheBackend):
         return b"".join(out)
 
     @staticmethod
-    def _resp_read(reader):
+    def _resp_read(reader, error_out=None):
         """Read ONE complete RESP reply and return str | None | list.
 
         Reads through a buffered file object so a reply LARGER than one socket
@@ -283,6 +323,12 @@ class _RedisBackend(_CacheBackend):
         ``recv(65536)`` and string-split the result, which silently truncated
         any bulk value or multi-bulk reply bigger than the buffer - so a large
         cached entry came back corrupt and a key scan came back short.
+
+        ``error_out`` is an optional list: a RESP error reply (the ``-`` prefix,
+        e.g. ``WRONGTYPE``) still returns ``None`` - the caller stays fail-open -
+        but its message is appended here so the caller can log the swallowed
+        backend error instead of losing it silently. Omitted by the callers that
+        do not care (the AUTH/SELECT handshake, the recursive multi-bulk read).
         """
         line = reader.readline()
         if not line:
@@ -291,6 +337,8 @@ class _RedisBackend(_CacheBackend):
         if prefix in (b"+", b":"):
             return body.decode()
         if prefix == b"-":
+            if error_out is not None:
+                error_out.append(body.decode(errors="replace"))
             return None
         if prefix == b"$":
             length = int(body)
@@ -313,43 +361,71 @@ class _RedisBackend(_CacheBackend):
         instead of reconnecting per command.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
-        sock.connect((self._host, self._port))
-        reader = sock.makefile("rb")
-        if self._password:
-            if self._username:
-                sock.sendall(self._resp_encode("AUTH", self._username, self._password))
-            else:
-                sock.sendall(self._resp_encode("AUTH", self._password))
-            if self._resp_read(reader) != "OK":
-                reader.close()
-                sock.close()
-                raise OSError("redis AUTH rejected")
-        if self._db != 0:
-            sock.sendall(self._resp_encode("SELECT", self._db))
-            self._resp_read(reader)
+        reader = None
+        try:
+            sock.settimeout(5)
+            sock.connect((self._host, self._port))
+            reader = sock.makefile("rb")
+            if self._password:
+                if self._username:
+                    sock.sendall(self._resp_encode("AUTH", self._username, self._password))
+                else:
+                    sock.sendall(self._resp_encode("AUTH", self._password))
+                if self._resp_read(reader) != "OK":
+                    raise OSError("redis AUTH rejected")
+            if self._db != 0:
+                # A rejected SELECT raises: carrying on would serve database 0.
+                self._resp_call(sock, reader, "SELECT", self._db)
+        except Exception:
+            self._resp_close(reader, sock)
+            raise
         return sock, reader
 
-    def _resp_command(self, *args):
-        """Send one command using the raw RESP protocol over TCP.
+    def _resp_call(self, sock, reader, *args):
+        """Send one command on an open session and return its reply.
 
-        Returns the decoded reply: a string for simple/bulk/integer replies,
-        ``None`` for a nil or an error, and a LIST for a multi-bulk reply.
+        A RESP error reply (``-WRONGTYPE ...``, ``-NOPERM ...``) raises
+        ``RuntimeError`` with the server's text, so a caller cannot mistake it
+        for a nil and swallow it without a trace.
         """
+        sock.sendall(self._resp_encode(*args))
+        error_out = []
+        reply = self._resp_read(reader, error_out)
+        if error_out:
+            raise RuntimeError(error_out[0])
+        return reply
+
+    @staticmethod
+    def _resp_close(*handles):
+        for handle in handles:
+            try:
+                if handle is not None:
+                    handle.close()
+            except Exception:
+                pass
+
+    def _resp_exchange(self, *args):
+        """One command over a fresh authenticated session. Raises on failure."""
         sock = reader = None
         try:
             sock, reader = self._resp_session()
-            sock.sendall(self._resp_encode(*args))
-            return self._resp_read(reader)
-        except Exception:
-            return None
+            return self._resp_call(sock, reader, *args)
         finally:
-            for handle in (reader, sock):
-                try:
-                    if handle is not None:
-                        handle.close()
-                except Exception:
-                    pass
+            self._resp_close(reader, sock)
+
+    def _resp_command(self, op: str, *args):
+        """Run one cache operation over raw RESP, fail-open.
+
+        ``op`` is the operation name the warning reports (get, set, delete),
+        never the wire command. Returns the decoded reply: a string for
+        simple/bulk/integer replies, ``None`` for a nil or a failure, and a LIST
+        for a multi-bulk reply. A failure is logged through ``_warn_swallowed``.
+        """
+        try:
+            return self._resp_exchange(*args)
+        except Exception as exc:
+            self._warn_swallowed(op, exc)
+            return None
 
     def get(self, key: str):
         full_key = self._prefix + key
@@ -357,10 +433,11 @@ class _RedisBackend(_CacheBackend):
         if self._client:
             try:
                 raw = self._client.get(full_key)
-            except Exception:
+            except Exception as exc:
+                self._warn_swallowed("get", exc)
                 raw = None
         elif self._use_raw:
-            raw = self._resp_command("GET", full_key)
+            raw = self._resp_command("get", "GET", full_key)
 
         if raw is None:
             self._misses += 1
@@ -380,23 +457,24 @@ class _RedisBackend(_CacheBackend):
                     self._client.setex(full_key, ttl, serialized)
                 else:
                     self._client.set(full_key, serialized)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._warn_swallowed("set", exc)
         elif self._use_raw:
             if ttl > 0:
-                self._resp_command("SETEX", full_key, str(ttl), serialized)
+                self._resp_command("set", "SETEX", full_key, str(ttl), serialized)
             else:
-                self._resp_command("SET", full_key, serialized)
+                self._resp_command("set", "SET", full_key, serialized)
 
     def delete(self, key: str) -> bool:
         full_key = self._prefix + key
         if self._client:
             try:
                 return bool(self._client.delete(full_key))
-            except Exception:
+            except Exception as exc:
+                self._warn_swallowed("delete", exc)
                 return False
         elif self._use_raw:
-            result = self._resp_command("DEL", full_key)
+            result = self._resp_command("delete", "DEL", full_key)
             return result == "1"
         return False
 
@@ -423,57 +501,58 @@ class _RedisBackend(_CacheBackend):
 
     def _walk_prefixed_keys(self, delete: bool = False) -> int:
         """Scan every key under our prefix; optionally DEL each batch. Returns
-        how many keys were seen.
+        how many keys were seen, or 0 when the walk fails.
 
         ONE walk drives both clear() and stats(), so the two can never disagree
-        about what this cache holds. On the raw transport the whole cursor loop
-        runs over a SINGLE connection, so a DEL batch does not reconnect.
+        about what this cache holds. A failure on either transport is swallowed
+        here, once, and reported under the operation that asked: clear or stats.
         """
-        seen = 0
-        if self._client:
-            try:
-                batch = []
-                for key in self._client.scan_iter(match=self._prefix + "*", count=500):
-                    batch.append(key)
-                    seen += 1
-                    if len(batch) >= 500:
-                        if delete:
-                            self._client.delete(*batch)
-                        batch = []
-                if batch and delete:
-                    self._client.delete(*batch)
-            except Exception:
-                pass
-            return seen
-        if not self._use_raw:
-            return 0
-        sock = reader = None
         try:
-            sock, reader = self._resp_session()
+            if self._client:
+                return self._walk_with_client(delete)
+            if self._use_raw:
+                return self._walk_with_raw_resp(delete)
+        except Exception as exc:
+            self._warn_swallowed("clear" if delete else "stats", exc)
+        return 0
+
+    def _walk_with_client(self, delete: bool) -> int:
+        seen = 0
+        batch = []
+        for key in self._client.scan_iter(match=self._prefix + "*", count=500):
+            batch.append(key)
+            seen += 1
+            if len(batch) >= 500:
+                if delete:
+                    self._client.delete(*batch)
+                batch = []
+        if batch and delete:
+            self._client.delete(*batch)
+        return seen
+
+    def _walk_with_raw_resp(self, delete: bool) -> int:
+        """The same walk over raw RESP: the whole cursor loop runs over a SINGLE
+        connection, so a DEL batch does not reconnect. An error reply to SCAN or
+        DEL raises (``_resp_call``) instead of ending the walk as if it were
+        empty."""
+        seen = 0
+        sock, reader = self._resp_session()
+        try:
             cursor = "0"
             while True:
-                sock.sendall(self._resp_encode(
-                    "SCAN", cursor, "MATCH", self._prefix + "*", "COUNT", "500"))
-                reply = self._resp_read(reader)
+                reply = self._resp_call(sock, reader, "SCAN", cursor, "MATCH",
+                                        self._prefix + "*", "COUNT", "500")
                 if not isinstance(reply, list) or len(reply) != 2:
                     break
                 cursor, keys = reply[0], reply[1]
                 if isinstance(keys, list) and keys:
                     seen += len(keys)
                     if delete:
-                        sock.sendall(self._resp_encode("DEL", *keys))
-                        self._resp_read(reader)
+                        self._resp_call(sock, reader, "DEL", *keys)
                 if cursor in ("0", 0, None):
                     break
-        except Exception:
-            pass
         finally:
-            for handle in (reader, sock):
-                try:
-                    if handle is not None:
-                        handle.close()
-                except Exception:
-                    pass
+            self._resp_close(reader, sock)
         return seen
 
     def stats(self) -> dict:

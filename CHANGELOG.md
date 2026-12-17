@@ -86,6 +86,11 @@ The type of what a handler returns decides the response, never its contents, and
 - The Api client treats a path as an absolute URL only when it starts with `http://` or `https://`; `httpbin/x` is now joined to the base URL (it was sent as the URL itself).
 - **The gallery has moved to [tina4stack/tina4-demos](https://github.com/tina4stack/tina4-demos)** (ADR-0120) (the `python/` folder). If you deployed a gallery demo into `src/`, delete it; [`demos/README.md`](demos/README.md) lists the files. The package no longer ships `tina4_python/gallery/`, the dev admin no longer serves `/__dev/api/gallery` or `/__dev/api/gallery/deploy`, and the welcome page shows a short Demos section with links to the demos repository instead of the gallery cards and **Try It** buttons. The welcome page makes no request of its own.
 
+### A swallowed cache error is logged (ADR-0024 amendment)
+
+- A Redis/Valkey cache operation that meets a backend error still fails open (a miss, a no-op, `False`, a size of 0) and now logs `Cache <op> failed; serving fail-open (backend error swallowed)` with the error, for get, set, delete, clear and stats, on both the `redis` package and the raw transport. At most one line per operation per 60 seconds; the next one says how many were held back. A genuine miss logs nothing, and building a backend that cannot be reached logs only the "falling back to 'file'" line. Started by Schalk (SAB13711) in #428.
+- The raw transport no longer drops an error reply: a rejected `SELECT` (a database index the server does not have) makes the backend unavailable, so the cache falls back to the file backend instead of running on database 0, and an error reply to the clear/stats key walk is logged instead of reading as an empty cache.
+
 ### Breaking: CORS policy validated at startup (ADR-0048)
 
 - **`TINA4_CORS_ORIGINS=*` with `TINA4_CORS_CREDENTIALS=true` now stops the app at startup** with an error naming both settings (`CorsConfigError`; `run()` and `asgi()` exit 1, `TestClient` raises it). It used to warn and send no credentials header. Migrate: list the exact origins (`TINA4_CORS_ORIGINS=https://app.example.com`), or set `TINA4_CORS_CREDENTIALS=false` if the browser sends no cookies.
