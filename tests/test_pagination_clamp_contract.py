@@ -157,3 +157,57 @@ def test_oversized_per_page_is_capped(db):
     body2 = resp2.json()
     assert body2["limit"] == 100, f"got limit={body2['limit']}"
     assert body2["per_page"] == 100, f"got per_page={body2['per_page']}"
+
+
+def test_negative_offset_clamps_to_zero(db):
+    """A direct ?offset=-5 is clamped to 0 before it reaches SQL (point 06).
+
+    The page/per_page path already forced offset >= 0 via the page clamp, but a
+    direct ?offset=-5 on the limit/offset path slipped a NEGATIVE offset straight
+    to the driver - a hard "OFFSET must not be negative" on PostgreSQL, a
+    silent-wrong page on SQLite. After the fix both engines return 200 with
+    offset 0 (page 1) and the full row set.
+    """
+    Widget = _make_model()
+    Widget.create_table()
+    db.commit()
+    db.insert("page_clamp_widget", [{"name": f"w{i}"} for i in range(5)])
+    db.commit()
+    AutoCrud.register(Widget)
+
+    for bad_offset in ("-5", "-100"):
+        resp = TestClient().get(f"/api/page_clamp_widget?offset={bad_offset}&limit=10")
+        assert resp.status == 200, (
+            f"offset={bad_offset} must not error (got {resp.status}): {resp.text()}"
+        )
+        body = resp.json()
+        assert body["offset"] == 0, f"offset={bad_offset} -> envelope offset {body['offset']}, want 0"
+        assert body["page"] == 1, f"offset={bad_offset} -> envelope page {body['page']}, want 1"
+        assert len(body["records"]) == 5
+
+
+def test_zero_or_negative_limit_clamps_to_one(db):
+    """A direct ?limit=0 (or negative) is clamped to 1 before it reaches SQL (point 06).
+
+    A zero limit produced a degenerate page (limit 0: an empty or whole-table
+    read depending on the driver, and a div-by-zero risk deriving the page).
+    After the fix the endpoint returns 200 with limit 1 - the smallest sane
+    page - never limit 0.
+    """
+    Widget = _make_model()
+    Widget.create_table()
+    db.commit()
+    db.insert("page_clamp_widget", [{"name": f"w{i}"} for i in range(5)])
+    db.commit()
+    AutoCrud.register(Widget)
+
+    for bad_limit in ("0", "-5"):
+        resp = TestClient().get(f"/api/page_clamp_widget?limit={bad_limit}")
+        assert resp.status == 200, (
+            f"limit={bad_limit} must not error (got {resp.status}): {resp.text()}"
+        )
+        body = resp.json()
+        assert body["limit"] == 1, f"limit={bad_limit} -> envelope limit {body['limit']}, want 1"
+        assert body["per_page"] == 1, f"limit={bad_limit} -> envelope per_page {body['per_page']}, want 1"
+        assert len(body["records"]) == 1, f"limit={bad_limit} -> {len(body['records'])} records, want 1"
+        assert body["total"] == 5, f"total must stay the true count: got {body['total']}"

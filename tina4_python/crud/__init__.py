@@ -93,19 +93,24 @@ def _parse_list_pagination(query) -> tuple[int, int, int]:
     (REQ-PARAM-POLLUTION, 3.13.99). PAGE-DEC-01: page < 1 clamps to 1 BEFORE the
     offset is derived (so offset can never go negative), and per_page/limit are
     capped at MAX_PER_PAGE BEFORE the same derivation so offset lines up with the
-    size actually used. Any bad value falls back to limit 10 / offset 0 / page 1.
+    size actually used. Point 06 (PAGE-DEC-02): the resolved values are also
+    LOWER-bounded - limit/per_page to 1, offset to 0 - so a direct ?offset=-5
+    never reaches SQL as a negative offset and a direct ?limit=0 never produces a
+    degenerate zero-limit page. Any bad value (non-numeric) still falls back to
+    limit 10 / offset 0 / page 1.
     """
     try:
         limit = int(query.get("limit", query.get("per_page", 10)))
         offset = int(query.get("offset", 0))
         if "page" in query and "offset" not in query:
             page = max(1, int(query.get("page", 1)))
-            per_page = min(int(query.get("per_page", limit)), MAX_PER_PAGE)
+            per_page = max(1, min(int(query.get("per_page", limit)), MAX_PER_PAGE))
             offset = (page - 1) * per_page
             limit = per_page
         else:
-            limit = min(limit, MAX_PER_PAGE)
-            page = (offset // limit) + 1 if limit else 1
+            limit = max(1, min(limit, MAX_PER_PAGE))
+            offset = max(0, offset)
+            page = (offset // limit) + 1
     except (ValueError, TypeError):
         return 10, 0, 1
     return limit, offset, page
