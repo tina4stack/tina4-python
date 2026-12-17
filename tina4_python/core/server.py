@@ -43,20 +43,38 @@ from tina4_python import __version__
 
 # Middleware singletons — created once on import
 _cors = CorsMiddleware()
-# Built with fixed numbers so importing never reads (or rejects) the environment;
-# _refresh_rate_limit_from_env() applies the policy at startup.
-_rate_limiter = RateLimiter(100, 60)
+# The global limiter (ADR-0049): the dispatcher's stage delegates to the one
+# coordinator in core/rate_limiter.py. Kept as a module name for code that
+# resets it; importing never reads (or rejects) the environment.
+
+
+class _GlobalLimiterHandle:
+    """``server._rate_limiter``: the global policy's limiter, built on first use."""
+
+    def __getattr__(self, name):
+        return getattr(RateLimiter._shared(), name)
+
+    @staticmethod
+    def reset() -> None:
+        """Empty the global buckets, without reading (or rejecting) the environment."""
+        from tina4_python.core import rate_limiter
+        if rate_limiter._coordinator is not None:
+            rate_limiter._coordinator.store.reset()
+
+
+_rate_limiter = _GlobalLimiterHandle()
 
 
 def _refresh_rate_limit_from_env() -> None:
-    """Read the rate-limit policy once, at startup (run(), asgi(), TestClient).
+    """Read and check the rate-limit policy once, at startup (run(), asgi(), TestClient).
 
-    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT or
-    TINA4_RATE_WINDOW holds a value that cannot work.
+    Raises ``RateLimitConfigError`` naming the setting when TINA4_RATE_LIMIT,
+    TINA4_RATE_WINDOW, TINA4_RATE_LIMIT_URL or TINA4_TRUSTED_PROXIES holds a
+    value that cannot work, when memory:// would be shared by several workers,
+    or when the shared provider does not answer.
     """
     from tina4_python.core.rate_limiter import load_policy
-    policy = load_policy()
-    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
+    load_policy()
 
 
 def _refresh_cors_from_env() -> None:
@@ -182,44 +200,18 @@ def stop_all_background_tasks() -> int:
     return sum(1 for task in snapshot if task.stop())
 
 
-# ── Graceful shutdown ────────────────────────────────────────────────────
-# 30 seconds matches Kubernetes' default terminationGracePeriodSeconds and
-# gunicorn's graceful_timeout, so the drain finishes before the orchestrator
-# escalates to SIGKILL. Same env var and same default in all four frameworks.
-DEFAULT_SHUTDOWN_TIMEOUT = 30.0
-
-
-def _resolve_shutdown_timeout() -> float:
-    """Seconds to spend draining in-flight work on shutdown.
-
-    Read from TINA4_SHUTDOWN_TIMEOUT. A value that is not a positive number
-    warns and falls back to the default — NEVER a silent 0, which would look
-    like a graceful drain while actually cutting every in-flight request.
-    """
-    raw = os.environ.get("TINA4_SHUTDOWN_TIMEOUT", "").strip()
-    if not raw:
-        return DEFAULT_SHUTDOWN_TIMEOUT
-    try:
-        seconds = float(raw)
-    except ValueError:
-        seconds = 0.0
-    if seconds <= 0:
-        Log.warning(
-            f"TINA4_SHUTDOWN_TIMEOUT={raw!r} is not a positive number of seconds — "
-            f"draining for the {DEFAULT_SHUTDOWN_TIMEOUT:g}s default instead"
-        )
-        return DEFAULT_SHUTDOWN_TIMEOUT
-    return seconds
-
-
-def _shutdown_timeout_whole_seconds() -> int:
-    """TINA4_SHUTDOWN_TIMEOUT for a server whose own option is int-typed.
-
-    uvicorn's ``timeout_graceful_shutdown`` is an int. Rounding a positive
-    sub-second timeout down to 0 would mean "no grace at all" — the silent zero
-    this feature exists to prevent — so the floor is 1 second.
-    """
-    return max(1, round(_resolve_shutdown_timeout()))
+# ── Graceful shutdown (ADR-0047) ─────────────────────────────────────────
+# The budget, the six-state coordinator and the LIFO hooks live in
+# tina4_python.core.shutdown. TINA4_SHUTDOWN_TIMEOUT is the TOTAL budget: the
+# drain gets timeout - reserve, cleanup a guaranteed min(5s, timeout/4). A bad,
+# zero or negative value stops the boot (see _bootstrap_application).
+from tina4_python.core.shutdown import (  # noqa: E402
+    DEFAULT_TIMEOUT_SECONDS as DEFAULT_SHUTDOWN_TIMEOUT,
+    ShutdownConfigError,
+    coordinator as _shutdown_coordinator,
+    drain_whole_seconds,
+    resolve_budget,
+)
 
 
 def _close_bound_databases() -> int:
@@ -249,6 +241,30 @@ def _close_bound_databases() -> int:
     if closed:
         Log.info(f"Database connections closed ({closed})")
     return closed
+
+
+def _close_logging() -> None:
+    """The last framework resource to close: the final record, then the sinks.
+
+    Graceful shutdown owns the final call to reset() (Decision 24 / LOG-I02):
+    flush and close owned sinks AFTER the shutdown records, exactly once.
+    """
+    Log.info("Server stopped.")
+    Log.reset()
+
+
+def _register_framework_closeables(executor=None) -> None:
+    """Hand the framework's own resources to the coordinator (ADR-0047).
+
+    They close in reverse registration order after the application hooks, so
+    a hook still has its database; logging is pinned last so every step before
+    it can still log.
+    """
+    _shutdown_coordinator.register_closeable("logging", _close_logging, logging=True)
+    _shutdown_coordinator.register_closeable("databases", _close_bound_databases)
+    if executor is not None:
+        _shutdown_coordinator.register_closeable(
+            "background-executor", lambda: executor.shutdown(wait=False, cancel_futures=True))
 
 
 def _start_background_tasks(executor, shutdown) -> list:
@@ -1584,29 +1600,24 @@ def _init_session(request: Request) -> None:
 
 
 def _handle_rate_limit(request: Request, response: Response) -> Response | None:
-    """Check rate limit. Returns an error Response if blocked, else None.
+    """Take one token for this client. Returns the canonical 429, else None.
 
-    Runs when TINA4_RATE_LIMIT is set (to anything but false, 0, no or off).
-    The policy is read once at startup; health and readiness probes are never
-    counted. See core/rate_limiter.py.
+    Runs when TINA4_RATE_LIMIT turns limiting on (it is off by default,
+    ADR-0049). Health and readiness probes are never counted, and a valid CORS
+    preflight has already been answered by the stage before this one. The
+    decision is kept on the request so the response stage writes the rate
+    headers last, where a route cannot overwrite them.
     """
-    from tina4_python.core.rate_limiter import current_policy, is_probe
+    from tina4_python.core.rate_limiter import current_policy, decide, write_denied
     policy = current_policy()
-    if not policy.enabled or is_probe(request):
+    if not policy.enabled:
         return None
-    _rate_limiter.limit, _rate_limiter.window = policy.limit, policy.window
-    allowed, info = _rate_limiter.check(request.ip)
-    _rate_limiter.apply_headers(response, info)
-    if not allowed:
-        _cors.apply(request, response)
-        response.status(429).json({
-            "error": "Too Many Requests",
-            "retry_after": info["reset"],
-            "status": 429,
-        })
-        response.header("retry-after", str(info["reset"]))
-        return response
-    return None
+    decision = decide(request)
+    if decision is None or decision.allowed:
+        return None
+    write_denied(response, decision, request.method.upper() == "HEAD")
+    _cors.apply(request, response)
+    return response
 
 
 async def _handle_dev_admin(request: Request, response: Response) -> Response:
@@ -2425,6 +2436,10 @@ def _render_negotiated_error(request: Request, response: Response, status_code: 
     generic ``"Internal Server Error"`` (CWE-209 -- the real exception never
     reaches the client), so callers pass no message there.
     """
+    # The error replaces the representation, not the response: the old body's
+    # Content-Disposition goes, every other field set so far (a cookie, the
+    # request id, security and CORS headers) stays. Same rule in all four.
+    response._drop_representation_fields()
     _wants_json = getattr(request, "wants_json", None) if request is not None else None
     if callable(_wants_json) and _wants_json():
 
@@ -2587,7 +2602,12 @@ async def _stage_rate_limit(ctx: DispatchContext) -> Response | None:
     The 429 answers before any middleware runs, so it takes the security
     headers here: a refusal is still a page that can be framed or sniffed.
     """
-    refused = _handle_rate_limit(ctx.request, ctx.response)
+    from tina4_python.core.rate_limiter import current_policy, coordinator
+    if current_policy().enabled and coordinator().store.scheme != "memory":
+        # A shared provider is a network round trip: keep it off the event loop.
+        refused = await asyncio.to_thread(_handle_rate_limit, ctx.request, ctx.response)
+    else:
+        refused = _handle_rate_limit(ctx.request, ctx.response)
     if refused is not None:
         _apply_security_headers(ctx.request, refused)
     return refused
@@ -2900,6 +2920,20 @@ def _apply_security_headers(request: Request, response: Response) -> None:
                 response.header(name, value)
 
 
+def _stage_rate_limit_headers(ctx: DispatchContext) -> None:
+    """Write the global limiter's X-RateLimit-* fields last (ADR-0049).
+
+    They are framework-owned while the limiter is on: whatever a route or
+    middleware set under those names is replaced with the decision taken for
+    this request.
+    """
+    from tina4_python.core.rate_limiter import apply_headers
+    decision = getattr(ctx.request, "_tina4_rate_decision", None)
+    if decision is not None and decision.allowed:
+        apply_headers(ctx.response, decision)
+    return None
+
+
 def _stage_security_headers(ctx: DispatchContext) -> None:
     """Every routed or fallback response carries the security headers.
 
@@ -3162,6 +3196,7 @@ _FALLBACK_STAGES = (
 #: Content-Length report the body AFTER injection, which is exactly what the
 #: equivalent GET would send (RFC 9110 s9.3.2).
 _RESPONSE_STAGES = (
+    _stage_rate_limit_headers,
     _stage_security_headers,
     _stage_apply_cors,
     _stage_dev_toolbar_inject,
@@ -3742,6 +3777,8 @@ async def _handle_lifespan(receive, send):
             lifespan_executor, lifespan_runners = _spin_up_background_tasks(
                 lifespan_shutdown
             )
+            _register_framework_closeables(lifespan_executor)
+            _shutdown_coordinator.mark_running()
             # Raw TCP services (feature 142) start on the production server's
             # loop too — without this a tcp_service would be a silent no-op
             # under uvicorn/hypercorn/granian, exactly as background() once was.
@@ -3749,19 +3786,21 @@ async def _handle_lifespan(receive, send):
             await _tcp_services.start_all(os.environ.get("HOST", "0.0.0.0"))
             await send({"type": "lifespan.startup.complete"})
         elif msg["type"] == "lifespan.shutdown":
+            # The production server owns the signal and has already drained
+            # HTTP inside ceil(drain) (see _find_production_server), so the
+            # coordinator starts here with the drain spent: the hooks and the
+            # resource close get the cleanup reserve (ADR-0047).
+            budget = _shutdown_coordinator._budget()
+            _shutdown_coordinator.begin("lifespan", elapsed=budget.drain_seconds)
+            _shutdown_coordinator.enter_draining()
             if lifespan_shutdown is not None:
                 lifespan_shutdown.set()
             for runner in lifespan_runners:
                 runner.cancel()
-            if lifespan_executor is not None:
-                lifespan_executor.shutdown(wait=False, cancel_futures=True)
             from tina4_python import tcp as _tcp_services
             _tcp_services.stop_accepting_all()
             await _tcp_services.drain_all()
-            _close_bound_databases()
-            Log.info("Server stopped.")
-            # Graceful shutdown owns the final reset() (Decision 24 / LOG-I02).
-            Log.reset()
+            await _shutdown_coordinator.run_cleanup_async()
             await send({"type": "lifespan.shutdown.complete"})
             return
         else:
@@ -4158,8 +4197,11 @@ def _find_production_server():
     try:
         import uvicorn
         def _start_uvicorn(host, port, asgi_app):
+            # uvicorn bounds only the drain, and its knob is whole seconds: it
+            # gets ceil(drain), and the hooks + resource close run after it in
+            # the lifespan shutdown, inside the reserve (ADR-0047).
             uvicorn.run(asgi_app, host=host, port=port, log_level="info",
-                        timeout_graceful_shutdown=_shutdown_timeout_whole_seconds())
+                        timeout_graceful_shutdown=drain_whole_seconds(resolve_budget()))
         return "uvicorn", _start_uvicorn
     except ImportError:
         pass
@@ -4170,7 +4212,7 @@ def _find_production_server():
             import asyncio
             cfg = hypercorn.config.Config()
             cfg.bind = [f"{host}:{port}"]
-            cfg.graceful_timeout = _resolve_shutdown_timeout()
+            cfg.graceful_timeout = resolve_budget().drain_seconds
             asyncio.run(hypercorn.asyncio.serve(asgi_app, cfg))
         return "hypercorn", _start_hypercorn
     except ImportError:
@@ -4672,6 +4714,15 @@ def _bootstrap_application(root_dir: str = "src") -> None:
         print(f"\n  {exc}\n", file=sys.stderr)
         sys.exit(1)
 
+    # The shutdown budget is read once, here, and a value that cannot be one
+    # stops the boot naming TINA4_SHUTDOWN_TIMEOUT (ADR-0047). It used to warn
+    # and drain for 30s instead, so a typo silently changed the behaviour.
+    try:
+        _shutdown_coordinator.budget = resolve_budget()
+    except ShutdownConfigError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
+        sys.exit(1)
+
     # Install a top-level exception hook so uncaught exceptions bubbling
     # out of anything (a route handler, a background task, the event
     # loop itself on startup) land in logs/error.log. Without this,
@@ -4884,9 +4935,11 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
     # Graceful shutdown
     shutdown = asyncio.Event()
 
-    def _signal_handler(*_):
-        Log.info("Shutting down gracefully...")
-        shutdown.set()
+    def _signal_handler(reason="signal", *_):
+        # The coordinator enters QUIESCING exactly once; a second signal while
+        # the first shutdown is under way changes nothing (ADR-0047).
+        if _shutdown_coordinator.begin(str(reason)):
+            shutdown.set()
 
     # Run ASGI server
     async def _serve():
@@ -5119,25 +5172,24 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
         # runs under the production ASGI lifespan (see app()), so a background()
         # task behaves identically on the built-in and production servers.
         _executor, bg_tasks = _spin_up_background_tasks(shutdown)
+        _register_framework_closeables(_executor)
+        _shutdown_coordinator.mark_running()
 
         await shutdown.wait()
 
         # The whole teardown tail is EXCEPTION-SAFE: a throw in ANY step must
         # degrade to a stderr line and STILL let a handled SIGTERM/SIGINT exit 0
-        # — it may never fatal the process. Two steps below log while they tear
-        # down (the invalid-timeout WARNING in _resolve_shutdown_timeout(), and
-        # the "Server stopped." / Log.reset() finale), so under TINA4_LOG_STRICT
-        # with a failing log sink they RAISE; before this guard that escaped
-        # _serve() → asyncio.run() re-raised → a handled signal exited non-zero,
-        # the exact opposite of the contract. This mirrors PHP Server::cleanup()
-        # (the \Throwable guard that still exit(0)s) and Ruby's teardown. It is
-        # idempotent (the shutdown event is already consumed and _serve() returns
-        # right after) and does NOT touch the production uvicorn/hypercorn/granian
-        # path, which computes the timeout at config time and returns long before
-        # this tail runs.
+        # - it may never fatal the process (a strict log sink that fails to
+        # write raises from every Log call). This mirrors PHP Server::cleanup()
+        # and Ruby's teardown. The production uvicorn/hypercorn path never
+        # reaches it: there the ASGI lifespan runs the same cleanup.
         try:
-            # 1. Stop accepting FIRST. A connection that arrives after the signal
-            #    must get a clean CONNECTION REFUSED — not a 503, not a TCP reset.
+            coordinator = _shutdown_coordinator
+            coordinator.begin("shutdown")  # already begun by the signal handler
+
+            # 1. QUIESCING: stop accepting FIRST. A connection that arrives
+            #    after the signal gets a clean CONNECTION REFUSED - not a 503,
+            #    not a TCP reset.
             live_servers = [
                 s for s in (ai_server, server, *loopback_servers) if s is not None
             ]
@@ -5145,41 +5197,38 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
                 live_server.close()
             # Raw TCP listeners stop accepting at the same moment as HTTP.
             _tcp_services.stop_accepting_all()
-
-            # 2. Stop background work.
+            # No new background work is scheduled.
             for t in bg_tasks:
                 t.cancel()
 
-            # 3. Drain what is already in flight, BOUNDED. wait_closed() on its
-            #    own waits forever, so one wedged handler (or one idle WebSocket)
-            #    used to hold the process open past any orchestrator's grace
-            #    period.
-            timeout_seconds = _resolve_shutdown_timeout()
+            # 2. DRAINING: what is already in flight finishes, bounded by the
+            #    DRAIN deadline (timeout minus the cleanup reserve), measured
+            #    from the signal. wait_closed() on its own waits forever.
+            coordinator.enter_draining()
+            remaining = max(coordinator.drain_deadline() - time.monotonic(), 0.0)
             try:
-                async with asyncio.timeout(timeout_seconds):
-                    # A live WebSocket never drains by itself — tell it we are
-                    # going away (RFC 6455 close code 1001) so the client
-                    # reconnects elsewhere instead of seeing the socket vanish. A
-                    # dead peer must not turn a clean exit 0 into a crash on the
-                    # way out.
+                async with asyncio.timeout(remaining):
+                    # A live WebSocket never drains by itself - tell it we are
+                    # going away (RFC 6455 close code 1001). A dead peer must
+                    # not turn a clean exit 0 into a crash on the way out.
                     try:
                         await _ws_manager.disconnect_all(
                             code=CLOSE_GOING_AWAY, reason="server shutting down")
-                    except Exception as exc:  # noqa: BLE001 — never fail the exit
+                    except Exception as exc:  # noqa: BLE001 - never fail the exit
                         Log.error(f"Error closing WebSocket connections on shutdown: {exc}")
-                    # Raw TCP services drain their live device connections (firing
-                    # on_close) alongside the HTTP drain, within the same deadline.
+                    # Raw TCP services drain their live device connections
+                    # (firing on_close) alongside the HTTP drain.
                     try:
                         await _tcp_services.drain_all()
-                    except Exception as exc:  # noqa: BLE001 — never fail the exit
+                    except Exception as exc:  # noqa: BLE001 - never fail the exit
                         Log.error(f"Error draining TCP services on shutdown: {exc}")
                     for live_server in live_servers:
                         await live_server.wait_closed()
             except TimeoutError:
-                Log.warning(
-                    f"TINA4_SHUTDOWN_TIMEOUT={timeout_seconds:g}s reached with work still "
-                    f"in flight — forcing the remaining connections closed"
-                )
+                coordinator.drain_timed_out(
+                    f"TINA4_SHUTDOWN_TIMEOUT={coordinator.budget.timeout_seconds:g}s "
+                    f"drain_seconds={coordinator.budget.drain_seconds:g} - forcing the "
+                    f"remaining connections closed")
                 for live_server in live_servers:
                     # Python 3.13+. On 3.12 the tasks are cancelled by
                     # asyncio.run's own teardown instead, which still gets us out.
@@ -5187,21 +5236,16 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
                     if abort_clients is not None:
                         abort_clients()
 
-            # 4. Release the resources the OS would otherwise reap for us.
-            _close_bound_databases()
-            _executor.shutdown(wait=False, cancel_futures=True)
-            Log.info("Server stopped.")
-            # Graceful shutdown owns the final call to reset() (Decision 24 /
-            # LOG-I02): flush+close owned sinks AFTER the shutdown record above is
-            # written, exactly once.
-            Log.reset()
-        except Exception as teardown_error:  # noqa: BLE001 — a handled signal MUST exit 0
-            # A teardown step threw (e.g. a strict-mode log sink that fails to
-            # write). Degrade to a best-effort stderr line and fall through to a
-            # clean exit — never re-raise, which would fatal a handled signal.
+            # 3. CLEANUP inside the guaranteed reserve: application hooks LIFO
+            #    while the database is still open, then the framework's own
+            #    resources, logging last. 4. STOPPED.
+            await coordinator.run_cleanup_async()
+        except Exception as teardown_error:  # noqa: BLE001 - a handled signal MUST exit 0
+            # Degrade to a best-effort stderr line and fall through to a clean
+            # exit - never re-raise, which would fatal a handled signal.
             try:
                 print(
-                    f"tina4: shutdown teardown degraded ({teardown_error!r}) — "
+                    f"tina4: shutdown teardown degraded ({teardown_error!r}) - "
                     f"exiting 0",
                     file=sys.stderr,
                     flush=True,
@@ -5231,11 +5275,11 @@ def _arm_shutdown_signals(loop, handler) -> None:
     """
     if sys.platform != "win32":
         for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, handler)
+            loop.add_signal_handler(sig, handler, sig.name)
         return
 
-    def _on_signal(_signum, _frame):
-        loop.call_soon_threadsafe(handler)
+    def _on_signal(signum, _frame):
+        loop.call_soon_threadsafe(handler, signal.Signals(signum).name)
 
     for name in ("SIGINT", "SIGBREAK", "SIGTERM"):
         try:

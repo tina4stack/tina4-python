@@ -367,6 +367,17 @@ class Response:
         self.content_type = content_type
         return self
 
+    def _drop_representation_fields(self) -> None:
+        """Forget the fields that describe the current body (an error replaces it).
+
+        Content-Type and Content-Length follow the new body; Content-Disposition
+        is the one a route sets by hand (``file(download=True)`` or a header), and
+        on an error body it would save the error page as the download. Every other
+        field - a cookie, the request id, security and CORS headers - stays.
+        """
+        self._headers = [(n, v) for n, v in self._headers if n.lower() != "content-disposition"]
+        self._content_type_from_header = False
+
     def _drop_file(self) -> None:
         if self._file is not None:
             try:

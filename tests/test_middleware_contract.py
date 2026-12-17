@@ -127,6 +127,14 @@ def _witness(name, scope, number, pre_match=False):
 
 def handler(request, response):
     response.header("X-Handler", "ran")
+    case = CASES.get(request.path.rsplit("/", 1)[-1])
+    extra = (case or {}).get("given", {}).get("handler_sets") or {}
+    if "header" in extra:
+        response.header(*extra["header"])
+    if "cookie" in extra:
+        response.cookie(*extra["cookie"])
+    if "content_disposition" in extra:
+        response.header("Content-Disposition", extra["content_disposition"])
     return response.json({"handler": "ran"}, 200)
 
 
@@ -239,6 +247,9 @@ def _run_case(wire, case_id):
             assert _header(headers, name) is not None, (where, "missing", name, headers)
         for name in then.get("headers_absent") or []:
             assert _header(headers, name) is None, (where, "present", name, headers)
+        cookie_names = [v.split("=", 1)[0].strip() for n, v in headers if n.lower() == "set-cookie"]
+        for name in then.get("cookies_present") or []:
+            assert name in cookie_names, (where, "no Set-Cookie for", name, cookie_names)
         if then.get("logged"):
             hook = f"{case['given']['phase']}_probe"
             wanted = f"{PROBE_CLASS[scope]}.{hook}"
@@ -252,7 +263,7 @@ def test_the_fixture_copy_is_the_shared_contract():
     missing = [cid for cid in CASES if cid.replace("-", "_").lower() not in source]
     assert missing == [], f"fixture cases with no test here: {missing}"
     assert "tina4-python/tests/fixtures/middleware_contract.json" in "\n".join(FIXTURE["_comment"])
-    assert len(CASES) == 22 and SCOPES == ["route", "global", "pre_match"]
+    assert len(CASES) == 23 and SCOPES == ["route", "global", "pre_match"]
 
 
 # ── before-hook-result-table ────────────────────────────────────────────────
@@ -345,3 +356,7 @@ def test_mw_a07_an_after_hook_that_returns_the_response_it_was_given_keeps_the_a
 
 def test_mw_a08_an_after_hook_replaces_the_response_after_its_own_before_hook_refused(wire):
     _run_case(wire, "MW-A08")
+
+
+def test_mw_a09_a_clean_500_from_an_after_hook_keeps_the_fields_the_request_set_and_drops_the_failed_bodys(wire):
+    _run_case(wire, "MW-A09")
