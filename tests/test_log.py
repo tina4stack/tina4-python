@@ -311,3 +311,55 @@ class TestFunctionNameInLog:
         line = json.loads((tmp_path / "tina4.log").read_text().splitlines()[0])
         assert line.get("function") != "<lambda>"
         assert line["message"] == "from lambda"
+
+    # levels_back — a wrapper logging on behalf of its caller (idea 02). The
+    # default (0) leaves caller-stamping exactly as it was; a positive value
+    # skips that many extra application frames so the log names the real caller.
+
+    def test_levels_back_zero_names_the_direct_caller(self, tmp_path):
+        Log.configure(output="file", log_dir=str(tmp_path), format="json", caller=True)
+
+        def waterloo():
+            Log.info("hello", levels_back=0)
+
+        waterloo()
+        line = json.loads((tmp_path / "tina4.log").read_text().splitlines()[0])
+        assert line["function"] == "waterloo"
+
+    def test_levels_back_one_names_the_wrappers_caller(self, tmp_path):
+        Log.configure(output="file", log_dir=str(tmp_path), format="json", caller=True)
+
+        def log_helper(message):
+            Log.info(message, levels_back=1)  # stamp my caller, not me
+
+        def mamma_mia():
+            log_helper("through a wrapper")
+
+        mamma_mia()
+        line = json.loads((tmp_path / "tina4.log").read_text().splitlines()[0])
+        assert line["function"] == "mamma_mia"     # the wrapper's caller
+        assert line["function"] != "log_helper"    # not the wrapper itself
+
+    def test_levels_back_reserved_only_as_kwarg_not_as_context_field(self, tmp_path):
+        """A context FIELD named levels_back stays data; only the explicit
+        keyword argument is the caller-depth control."""
+        Log.configure(output="file", log_dir=str(tmp_path), format="json", caller=True)
+
+        def dancing_queen():
+            Log.info("payload", {"levels_back": 7})
+
+        dancing_queen()
+        line = json.loads((tmp_path / "tina4.log").read_text().splitlines()[0])
+        assert line["function"] == "dancing_queen"       # field did NOT shift the frame
+        assert line["context"]["levels_back"] == 7       # preserved as data
+
+    def test_levels_back_past_stack_top_degrades_safely(self, tmp_path):
+        Log.configure(output="file", log_dir=str(tmp_path), format="json", caller=True)
+
+        def fernando():
+            Log.info("off the top", levels_back=999)  # more frames than exist
+
+        fernando()  # must not raise
+        line = json.loads((tmp_path / "tina4.log").read_text().splitlines()[0])
+        assert line["message"] == "off the top"
+        assert "function" not in line  # walked off the top: no name, no crash

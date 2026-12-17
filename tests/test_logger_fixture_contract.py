@@ -444,6 +444,152 @@ def test_optional_fields_and_sorted_context_have_exact_order(tmp_path, monkeypat
     assert list(entry["context"]["a"].keys()) == ["b", "y"]
 
 
+def test_caller_depth_override_names_the_wrappers_caller(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def log_via_wrapper(message):
+        Log.info(message, levels_back=1)  # stamp my caller, not me
+
+    def wrapper_caller():
+        log_via_wrapper("through a wrapper")
+
+    wrapper_caller()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "wrapper_caller"     # the wrapper's caller
+    assert entry["function"] != "log_via_wrapper"    # not the wrapper itself
+
+
+def test_caller_depth_beyond_the_stack_omits_the_function(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def log_off_the_top():
+        Log.info("off the top", levels_back=999)  # more frames than exist
+
+    log_off_the_top()  # must not raise
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["message"] == "off the top"
+    assert "function" not in entry  # walked off the top: no name, no crash
+
+
+class _AppLog:
+    """An application facade whose methods share the logger's method names.
+    The logger must tell its own frames apart by module, not by name."""
+
+    @staticmethod
+    def info(message):
+        Log.info(message, levels_back=1)  # stamp my caller, not me
+
+    @staticmethod
+    def error(message):
+        Log.error(message)  # an app method called `error` logging directly
+
+
+def test_caller_depth_wrapper_named_like_a_log_method_names_its_caller(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def handler_a():
+        _AppLog.info("through a facade")
+
+    def outer_a():
+        handler_a()
+
+    outer_a()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "handler_a"  # not outer_a: the facade's `info` is one app frame
+
+
+def test_caller_depth_application_function_named_like_a_log_method_is_stamped(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def outer():
+        _AppLog.error("from an app method named error")
+
+    outer()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "error"  # the app's own `error`, not skipped as a logger frame
+
+
+def test_caller_depth_counts_a_lambda_wrapper_as_a_frame(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def handler_b():
+        wrap = lambda message: Log.info(message, levels_back=1)  # noqa: E731
+        wrap("through a lambda")
+
+    def outer_b():
+        handler_b()
+
+    outer_b()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "handler_b"  # the lambda is one frame in the skip
+
+
+def test_caller_depth_reaches_deep_stacks(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def descend(n):
+        if n == 0:
+            Log.info("deep", levels_back=20)  # skip all 20 descend frames
+        else:
+            descend(n - 1)
+
+    def deep_top():
+        descend(19)  # 20 descend frames deep
+
+    deep_top()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "deep_top"  # 20 frames up, past any fixed frame cap
+
+
+def test_caller_depth_negative_value_clamps_to_zero(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def direct_caller():
+        Log.info("negative", levels_back=-3)
+
+    def outer():
+        direct_caller()
+
+    outer()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "direct_caller"  # -3 behaves as 0
+
+
+def test_caller_depth_context_field_named_levels_back_stays_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    def direct_caller():
+        Log.info("payload", {"levels_back": 7})
+
+    def outer():
+        direct_caller()
+
+    outer()
+    entry = json.loads(_lines(tmp_path / "tina4.log")[0])
+    assert entry["function"] == "direct_caller"  # the field did not move the stamp
+    assert entry["context"] == {"levels_back": 7}  # it is logged as ordinary data
+
+
+@pytest.mark.parametrize("bad", ["1", 1.5, True, None])
+def test_caller_depth_non_integer_value_raises_an_argument_error(tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("TINA4_LOG_FUNC", "true")
+    Log.configure(format="json", output="file", log_dir=str(tmp_path))
+
+    with pytest.raises(LogArgumentError) as exc:
+        Log.info("never written", levels_back=bad)
+    assert exc.value.category == "argument"
+    assert exc.value.argument == "levels_back"
+    assert _lines(tmp_path / "tina4.log") == []  # rejected before anything is written
+
+
 def test_native_scalar_messages_use_json_spelling(tmp_path):
     Log.configure(format="json", output="file", log_dir=str(tmp_path))
     for message in (None, True, False, 42, 1.5):
