@@ -76,6 +76,27 @@ from pathlib import Path
 # ── Backend interface ──────────────────────────────────────────────
 
 
+def _warn_swallowed(op: str, exc: Exception) -> None:
+    """Record one warning for a backend error the cache swallows to stay fail-open.
+
+    The cache NEVER raises a backend failure to the caller - a failed get is a
+    miss, a failed set a no-op, a failed delete a False - but a SILENT swallow
+    hides a degrading backend (point 07). This logs a single warning naming the
+    operation and the error, before the op returns its fail-open value. Logging
+    must never break the op, so it is fully guarded, and Log is imported lazily
+    to avoid an import cycle. A genuine miss or empty result raises no exception,
+    so it never reaches here and a healthy cache stays quiet.
+    """
+    try:
+        from tina4_python.debug import Log
+        Log.warning(
+            f"Cache {op} failed; serving fail-open (backend error swallowed)",
+            error=str(exc),
+        )
+    except Exception:
+        pass
+
+
 class _CacheBackend:
     """Abstract cache backend."""
 
@@ -275,7 +296,7 @@ class _RedisBackend(_CacheBackend):
         return b"".join(out)
 
     @staticmethod
-    def _resp_read(reader):
+    def _resp_read(reader, error_out=None):
         """Read ONE complete RESP reply and return str | None | list.
 
         Reads through a buffered file object so a reply LARGER than one socket
@@ -283,6 +304,12 @@ class _RedisBackend(_CacheBackend):
         ``recv(65536)`` and string-split the result, which silently truncated
         any bulk value or multi-bulk reply bigger than the buffer - so a large
         cached entry came back corrupt and a key scan came back short.
+
+        ``error_out`` is an optional list: a RESP error reply (the ``-`` prefix,
+        e.g. ``WRONGTYPE``) still returns ``None`` - the caller stays fail-open -
+        but its message is appended here so the caller can log the swallowed
+        backend error instead of losing it silently. Omitted by the callers that
+        do not care (the AUTH/SELECT handshake, the recursive multi-bulk read).
         """
         line = reader.readline()
         if not line:
@@ -291,6 +318,8 @@ class _RedisBackend(_CacheBackend):
         if prefix in (b"+", b":"):
             return body.decode()
         if prefix == b"-":
+            if error_out is not None:
+                error_out.append(body.decode(errors="replace"))
             return None
         if prefix == b"$":
             length = int(body)
@@ -337,11 +366,19 @@ class _RedisBackend(_CacheBackend):
         ``None`` for a nil or an error, and a LIST for a multi-bulk reply.
         """
         sock = reader = None
+        op = str(args[0]).lower() if args else "command"
         try:
             sock, reader = self._resp_session()
             sock.sendall(self._resp_encode(*args))
-            return self._resp_read(reader)
-        except Exception:
+            # A RESP error reply (e.g. WRONGTYPE) decodes to None, not an
+            # exception, so without surfacing it the swallow would be silent.
+            error_out = []
+            reply = self._resp_read(reader, error_out)
+            if error_out:
+                _warn_swallowed(op, RuntimeError(error_out[0]))
+            return reply
+        except Exception as exc:
+            _warn_swallowed(op, exc)
             return None
         finally:
             for handle in (reader, sock):
@@ -357,7 +394,8 @@ class _RedisBackend(_CacheBackend):
         if self._client:
             try:
                 raw = self._client.get(full_key)
-            except Exception:
+            except Exception as exc:
+                _warn_swallowed("get", exc)
                 raw = None
         elif self._use_raw:
             raw = self._resp_command("GET", full_key)
@@ -380,8 +418,8 @@ class _RedisBackend(_CacheBackend):
                     self._client.setex(full_key, ttl, serialized)
                 else:
                     self._client.set(full_key, serialized)
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_swallowed("set", exc)
         elif self._use_raw:
             if ttl > 0:
                 self._resp_command("SETEX", full_key, str(ttl), serialized)
@@ -393,7 +431,8 @@ class _RedisBackend(_CacheBackend):
         if self._client:
             try:
                 return bool(self._client.delete(full_key))
-            except Exception:
+            except Exception as exc:
+                _warn_swallowed("delete", exc)
                 return False
         elif self._use_raw:
             result = self._resp_command("DEL", full_key)
@@ -442,8 +481,8 @@ class _RedisBackend(_CacheBackend):
                         batch = []
                 if batch and delete:
                     self._client.delete(*batch)
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_swallowed("clear" if delete else "stats", exc)
             return seen
         if not self._use_raw:
             return 0
@@ -465,8 +504,8 @@ class _RedisBackend(_CacheBackend):
                         self._resp_read(reader)
                 if cursor in ("0", 0, None):
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_swallowed("clear" if delete else "stats", exc)
         finally:
             for handle in (reader, sock):
                 try:
