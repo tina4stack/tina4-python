@@ -799,20 +799,37 @@ class Log:
 
     # ── caller capture (Decision 16) ────────────────────────────────────
 
-    _OWN_FRAMES = frozenset({
-        "_caller_name", "_emit", "debug", "info", "warning", "error", "critical",
+    # Frames that name no function. They still COUNT toward levels_back (a
+    # lambda wrapper is one frame, like any other); they are only refused as
+    # the frame the stamp lands on.
+    _NOISE_FRAMES = frozenset({
+        "<module>", "<lambda>", "<genexpr>", "<listcomp>", "<setcomp>", "<dictcomp>",
     })
+
+    @staticmethod
+    def _check_levels_back(levels_back) -> None:
+        """levels_back is an integer (Decision 25: an invalid public argument
+        raises the logger's argument error). bool is rejected even though it
+        subclasses int, so True never means 1."""
+        if isinstance(levels_back, bool) or not isinstance(levels_back, int):
+            raise LogArgumentError(
+                f"levels_back must be an integer, got {type(levels_back).__name__}",
+                argument="levels_back", accepted=["integer"],
+            )
 
     @classmethod
     def _caller_name(cls, levels_back: int = 0) -> str | None:
         """Return the calling application function's name, or None.
 
-        The logger's own frames (``_OWN_FRAMES``) are always skipped.
-        ``levels_back`` then skips that many ADDITIONAL application frames above
-        the direct caller, so a logging wrapper can pass ``levels_back=1`` and
-        have the log name its own caller instead of the wrapper. Walking past
-        the top of the stack yields None rather than raising. Default 0 keeps
-        the original behaviour unchanged.
+        The logger's own frames are always skipped. They are recognised by
+        MODULE, never by function name, so an application facade whose method
+        is itself called ``info`` or ``error`` is an application frame like any
+        other (and is stamped when it logs directly). ``levels_back`` then
+        skips that many ADDITIONAL application frames above the direct caller,
+        so a logging wrapper can pass ``levels_back=1`` and have the log name
+        its own caller instead of the wrapper. A negative value is treated as
+        0. Walking past the top of the stack yields None rather than raising.
+        Default 0 keeps the original behaviour unchanged.
         """
         try:
             import inspect
@@ -821,15 +838,11 @@ class Log:
             for _ in range(16 + skip):
                 if frame is None:
                     return None
-                name = frame.f_code.co_name
-                if name not in cls._OWN_FRAMES:
-                    if skip > 0:
-                        skip -= 1
-                        frame = frame.f_back
-                        continue
-                    if name in ("<module>", "<lambda>", "<genexpr>", "<listcomp>", "<setcomp>", "<dictcomp>"):
-                        return None
-                    return name
+                if frame.f_globals.get("__name__") != __name__:
+                    if skip == 0:
+                        name = frame.f_code.co_name
+                        return None if name in cls._NOISE_FRAMES else name
+                    skip -= 1
                 frame = frame.f_back
             return None
         except Exception:
@@ -839,6 +852,7 @@ class Log:
 
     @classmethod
     def _emit(cls, level: str, message, context=None, levels_back: int = 0) -> None:
+        cls._check_levels_back(levels_back)
         snap = cls._ensure()
         console_ok = snap.stdout_enabled and LEVELS[level] >= LEVELS[snap.level]
         file_ok = snap.file_enabled and LEVELS[level] >= LEVELS[snap.file_level]
