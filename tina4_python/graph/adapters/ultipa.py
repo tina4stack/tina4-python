@@ -117,14 +117,26 @@ class UltipaGraphAdapter(GraphAdapter):
         rows = self._run(gql, params={"id": node_id}, read_only=True).dicts()
         return self._node_from_row(rows[0]) if rows else None
 
+    @staticmethod
+    def _node_from_value(value):
+        """A GraphNode from a returned node value, which the driver decodes as
+        {id, labels, properties}."""
+        if not value:
+            return None
+        return GraphNode(id=value.get("id"), labels=value.get("labels"),
+                         properties=value.get("properties") or {})
+
     def update_node(self, node_id, properties):
-        sets = ", ".join(f"n.{key} = $p_{key}" for key in (properties or {}))
-        params = {f"p_{key}": value for key, value in (properties or {}).items()}
+        properties = properties or {}
+        sets = ", ".join(f"n.{key} = $p_{key}" for key in properties)
+        _, params = _prop_clause(properties)
         params["id"] = node_id
-        gql = (f"MATCH (n) WHERE id(n) = $id SET {sets} "
-               f"RETURN id(n) AS id, labels(n) AS labels, properties(n) AS props")
+        # RETURN n, not properties(n): Ultipa 6.3 refuses a SET of two or more keys
+        # the node lacks when the same statement returns properties(n) - a "write
+        # conflict" with no other writer.
+        gql = f"MATCH (n) WHERE id(n) = $id SET {sets} RETURN n"
         rows = self._run(gql, params=params, read_only=False).dicts()
-        return self._node_from_row(rows[0]) if rows else None
+        return self._node_from_value(rows[0].get("n") if rows else None)
 
     def delete_node(self, node_id):
         gql = "MATCH (n) WHERE id(n) = $id DETACH DELETE n"

@@ -78,7 +78,14 @@ def graph(request):
         db.close()
 
 
-live = pytest.mark.parametrize("graph", _live_engines(), indirect=True)
+_engines = pytest.mark.parametrize("graph", _live_engines(), indirect=True)
+
+
+def live(test):
+    """Run a case against every graph engine. The graph_live mark lets CI run these
+    in its graph job, where the engines are provisioned, and deselect them from the
+    main test job, where they would only skip."""
+    return pytest.mark.graph_live(_engines(test))
 
 
 # ── driver-optional + URL routing run WITHOUT any live engine ───────────────
@@ -156,6 +163,18 @@ def test_graph_update_delete_node(graph):
     assert updated.properties["age"] == 36  # merge, not replace
     graph.delete_node(a.id)
     assert graph.get_node(a.id) is None
+
+
+@live
+def test_graph_update_node_adds_several_new_keys(graph):
+    # Ultipa 6.3 refused a SET of two or more keys a node lacks when the same
+    # statement returned properties(n) ("write conflict"); the update must land.
+    a = graph.add_node(LABEL, {"name": "Grace"})
+    out = graph.update_node(a.id, {"city": "New York", "born": 1906, "navy": True})
+    assert out is not None and out.id == a.id and out.properties["city"] == "New York"
+    got = graph.get_node(a.id).properties
+    assert (got["name"], got["city"], got["born"], got["navy"]) == ("Grace", "New York", 1906, True)
+    graph.delete_node(a.id)
 
 
 @live
