@@ -617,6 +617,10 @@ class MongoDBAdapter(DatabaseAdapter):
             adapter=self,
         )
 
+    def readiness_probe(self) -> None:
+        """MongoDB's own liveness command; raises when the server cannot answer."""
+        self._client.admin.command("ping")
+
     def fetch_one(self, sql: str, params: list = None) -> dict | None:
         """Execute a SELECT and return a single row or None."""
         params = list(params or [])

@@ -122,6 +122,9 @@ except ImportError:
 class FirebirdAdapter(SqlCrudMixin, DatabaseAdapter):
     """Firebird database driver using firebird-driver or fdb."""
 
+    #: Firebird has no FROM-less SELECT (ADR-0046 readiness probe).
+    READINESS_SQL = "SELECT 1 AS ready FROM RDB$DATABASE"
+
     # Substring markers (lowercased) that identify a dead-socket Firebird
     # error worth reconnecting for. Idle Firebird connections die silently
     # behind NAT timeouts, server-side ConnectionIdleTimeout, or Docker

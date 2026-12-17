@@ -1107,6 +1107,13 @@ class DatabaseAdapter:
         """Execute a read query and return a single row or None."""
         raise NotImplementedError
 
+    #: The engine's cheapest non-mutating statement, for the readiness probe.
+    READINESS_SQL = "SELECT 1 AS ready"
+
+    def readiness_probe(self) -> None:
+        """One round trip to the server; raises when it cannot answer (ADR-0046)."""
+        self.fetch_one(self.READINESS_SQL)
+
     #: Identifier quoting for this dialect. ANSI double quotes work on SQLite,
     #: PostgreSQL and Firebird; MySQL and SQL Server override this.
     IDENTIFIER_QUOTE = ('"', '"')

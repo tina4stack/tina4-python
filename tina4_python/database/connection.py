@@ -259,6 +259,24 @@ def _resolve_lazy_driver(scheme: str) -> None:
 _LIVE_DATABASES: "weakref.WeakSet[Database]" = weakref.WeakSet()
 
 
+def _database_readiness_check() -> bool:
+    """The framework ``database`` readiness check (ADR-0046).
+
+    Probes every open Database in this process with the engine's cheapest
+    non-mutating statement. It runs on the readiness pool, and the readiness
+    deadline answers the probe at the timeout even when a driver call blocks.
+    """
+    for db in list(_LIVE_DATABASES):
+        if not getattr(db, "_readiness_closed", True):
+            db._readiness_probe()
+    return True
+
+
+def _register_database_readiness() -> None:
+    from tina4_python.core.health import Readiness
+    Readiness._register_framework("database", _database_readiness_check)
+
+
 def _forget_inherited_borrows_after_fork() -> None:
     """In a forked child (ADR-0074): the forking thread's context came through
     the fork, and with it any connection it held (a transaction open in the
@@ -344,6 +362,11 @@ class Database(DatabaseAsyncMixin):
         self._borrowed: contextvars.ContextVar = contextvars.ContextVar(
             f"tina4_db_borrow_{id(self)}", default=None)
         _LIVE_DATABASES.add(self)
+        # ADR-0046 decision D: an opened database is an ACTIVATED dependency, so
+        # it gates readiness by default. close() takes it out of the probe;
+        # Readiness.unregister("database") downgrades it for good.
+        self._readiness_closed = False
+        _register_database_readiness()
         # Manual-commit mode (TINA4_AUTOCOMMIT=false): a write keeps its
         # connection until commit()/rollback(), exactly as the single shared
         # connection used to, but now per context.
@@ -819,7 +842,22 @@ class Database(DatabaseAsyncMixin):
 
     def close(self):
         """Close every pooled connection. The pool reopens lazily if used again."""
+        self._readiness_closed = True
         self._pool.close_all()
+
+    def _readiness_probe(self) -> None:
+        """One non-mutating round trip on a borrowed connection; raises on failure.
+
+        A connection that fails the probe is retired rather than returned, so
+        the next borrower opens a fresh one instead of re-drawing a dead socket.
+        """
+        adapter = self._pool.checkout()
+        try:
+            adapter.readiness_probe()
+        except BaseException:
+            self._pool.discard(adapter)
+            raise
+        self._pool.checkin(adapter)
 
     def get_error(self) -> str | None:
         """Return the last execute() error message, or None if no error."""

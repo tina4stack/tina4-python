@@ -777,8 +777,13 @@ class Response:
         # in server.py) pins its own weak size+mtime ETag BEFORE build_headers
         # runs (CE-DEC-02: one static-ETag format shared with PHP/Ruby/Node), so
         # this never overwrites it with a content hash.
+        # A no-store response gets no validator either: nothing may keep it, so
+        # nothing can revalidate it, and a health probe answered 304 from an
+        # old ETag is a healthy answer for the wrong moment (ADR-0046).
         has_etag = any(name.lower() == "etag" for name, _ in self._headers)
-        if self.content and self.status_code == 200 and not has_etag:
+        no_store = any(name.lower() == "cache-control" and "no-store" in value.lower()
+                       for name, value in self._headers)
+        if self.content and self.status_code == 200 and not has_etag and not no_store:
             etag = hashlib.md5(self.content).hexdigest()[:16]
             self._headers.append(("etag", f'"{etag}"'))
 

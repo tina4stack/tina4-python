@@ -140,6 +140,12 @@ def load_policy() -> RateLimitPolicy:
         old, _coordinator, _policy = _coordinator, coordinator, policy
     if old is not None:
         old.close()
+    if policy.enabled and parse_url(policy.url).scheme != "memory":
+        # A shared provider is an ACTIVATED dependency, so it gates readiness
+        # (ADR-0046 decision D). The check reads the degraded flag only: no
+        # network call, so it can never be the slow part of a probe.
+        from tina4_python.core.health import Readiness
+        Readiness._register_framework("rate_limit", _readiness_check)
     if policy.off:
         _log_once(("TINA4_RATE_LIMIT", "off"),
                   f"TINA4_RATE_LIMIT={os.environ.get('TINA4_RATE_LIMIT', '')}: rate limiting disabled.")
@@ -170,6 +176,11 @@ def coordinator() -> RateLimitCoordinator:
         if _coordinator is None:
             _coordinator = RateLimitCoordinator(current_policy())
         return _coordinator
+
+
+def _readiness_check() -> bool:
+    """The framework ``rate_limit`` readiness check: ready unless degraded."""
+    return not is_degraded()
 
 
 def is_degraded() -> bool:

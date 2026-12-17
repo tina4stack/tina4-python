@@ -48,6 +48,8 @@ def _names(stages):
 
 def test_the_pipeline_declares_its_stages_in_order():
     assert _names(server._PRE_MATCH_STAGES) == [
+        "_stage_system_route",
+        "_stage_load_session",
         "_stage_cors_preflight",
         "_stage_rate_limit",
         "_stage_start_timer",

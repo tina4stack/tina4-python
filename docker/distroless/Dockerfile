@@ -64,4 +64,8 @@ COPY --from=builder /install/lib /usr/local/lib
 COPY --from=builder /app /app
 
 EXPOSE 7145
+# Liveness for Docker/Swarm (ADR-0046): GET /health with the Python already
+# in the image. A non-2xx or a refused connection raises, which exits 1.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import os,sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:'+'7145'+'/health', timeout=2).status < 300 else 1)"]
 ENTRYPOINT ["python", "app.py", "0.0.0.0:7145"]

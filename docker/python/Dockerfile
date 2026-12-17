@@ -64,4 +64,8 @@ RUN ln -s /usr/local/bin/python /usr/local/bin/python3 && \
     ldconfig /usr/local/lib 2>/dev/null || true
 
 EXPOSE 7145
+# Liveness for Docker/Swarm (ADR-0046): GET /health with the Python already
+# in the image. A non-2xx or a refused connection raises, which exits 1.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import os,sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:'+'7145'+'/health', timeout=2).status < 300 else 1)"]
 CMD ["python", "app.py", "0.0.0.0:7145"]
