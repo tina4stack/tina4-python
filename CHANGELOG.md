@@ -21,6 +21,11 @@ authority for shipped versions.
 - **Uptime is monotonic** and no longer moves with the wall clock.
 - **Probes send `Cache-Control: no-store` and no `ETag`**; any response with `no-store` no longer gets the automatic ETag. OPTIONS answers 204 and other methods 405, with `Allow: GET, HEAD, OPTIONS`.
 - **Every shipped Dockerfile has a `HEALTHCHECK`** on `/health` using the image's own Python. Plain `docker run` does not restart an unhealthy container.
+### `@cached` and `.cache()` really cache
+
+- `@cached(max_age=N)` and `Router.get(...).cache()` set a flag nothing read, so the route was never cached unless `ResponseCache` was also listed as middleware. Now either one puts the route behind the response cache with no middleware listed: `@cached` works above or below the route decorator, `.cache(ttl)` takes an optional TTL, and with none the TTL is `TINA4_CACHE_TTL` (default 60). It is the same `ResponseCache` with the same rules (no-store, RFC 9111 freshness, per-credential entries, never a page with a cookie-bound form token). A route that also lists `ResponseCache` runs it once.
+- Upgrading: a route marked `@cached` or `.cache()` that relied on the declaration doing nothing will now serve cached responses for its TTL. Remove the declaration from any route whose GET response must be fresh on every request.
+
 
 ### Breaking: rate limiting settled (ADR-0049)
 
@@ -90,6 +95,10 @@ The type of what a handler returns decides the response, never its contents, and
 - **An invalid `TINA4_CORS_*` value stops startup** naming the setting: an origin with a path, query, userinfo or wildcard host, a scheme other than http(s), `*` beside other origins, an empty list entry (`a,,b`), a method or header name that is not a token, `*` in `TINA4_CORS_EXPOSE_HEADERS`, a credentials value other than true/false/1/0/yes/no/on/off, or a max-age that is not a whole number of seconds. A list may also be a JSON array (`["https://a.example","https://b.example"]`). A configured origin is compared as `scheme://host[:port]` lower-cased, so `https://App.Example:443/` matches the browser's `https://app.example`.
 - **The policy is read once, after `.env`**, and every request uses it, including a `CorsMiddleware` registered by hand; changing the environment while the app runs changes nothing.
 - **New: `Access-Control-Expose-Headers: X-Request-ID`** on an allowed cross-origin response (never on a preflight or a refusal), so browser code can read the request id. `TINA4_CORS_EXPOSE_HEADERS` changes the list.
+
+### AutoCrud pagination bounds (PAGE-DEC-01)
+
+- The list endpoint now clamps the low end the way it already capped the high end. `?limit=0`, a negative `?limit=` or a zero or negative `?per_page=` gives a one-row page (it used to read the whole table, past the 100-row cap), a negative `?offset=` becomes 0, and an offset past 9007199254740991 (2^53-1), sent directly or worked out from a huge `?page=`, is clamped to it instead of answering 500 (`OverflowError` on SQLite, `bigint out of range` on PostgreSQL). The envelope's `page` is worked out from the clamped offset. Thanks to Schalk (SAB13711), who wrote the clamp.
 
 ## 3.13.170 - 2026-12-05
 
