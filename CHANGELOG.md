@@ -9,7 +9,7 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
-## Unreleased (3.13.171)
+## 3.13.171 - 2026-12-17
 
 ### Breaking: health and readiness are system routes (ADR-0046)
 
@@ -67,9 +67,6 @@ The type of what a handler returns decides the response, never its contents, and
 
 - **`on_shutdown(callback)`** (`from tina4_python import on_shutdown`) runs a function, sync or async, when the process shuts down gracefully. Hooks run once, newest first, before Tina4 closes its own resources, so the database is still open; one that raises is logged and the next still runs. It returns a handle whose `remove()` takes the registration back, and registering once shutdown has started raises. `shutting_down()` says whether it has started. Both work on the built-in server and under uvicorn/hypercorn (from the ASGI lifespan).
 - Shutdown logs the same events in all four frameworks: `shutdown_started`, `shutdown_timeout` (the drain deadline cut work off), `shutdown_resource_error` and `shutdown_completed outcome=drained|forced`.
-
-### Added
-
 - **`TINA4_COEP`, an opt-in Cross-Origin-Embedder-Policy header (ADR-0097).** Unset or blank sends
   no header, as before. `require-corp`, `credentialless` or `unsafe-none` is sent as written on
   every response the security headers reach (routed, static, 404); with `TINA4_COOP=same-origin`
