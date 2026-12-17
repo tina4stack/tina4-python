@@ -159,6 +159,18 @@ def test_graph_update_delete_node(graph):
 
 
 @live
+def test_graph_update_node_adds_several_new_keys(graph):
+    # Ultipa 6.3 refused a SET of two or more keys a node lacks when the same
+    # statement returned properties(n) ("write conflict"); the update must land.
+    a = graph.add_node(LABEL, {"name": "Grace"})
+    out = graph.update_node(a.id, {"city": "New York", "born": 1906, "navy": True})
+    assert out is not None and out.properties["city"] == "New York"
+    got = graph.get_node(a.id).properties
+    assert (got["name"], got["city"], got["born"], got["navy"]) == ("Grace", "New York", 1906, True)
+    graph.delete_node(a.id)
+
+
+@live
 def test_graph_neighbors(graph):
     a = graph.add_node(LABEL, {"name": "Ada"})
     b = graph.add_node(LABEL, {"name": "Bob"})
