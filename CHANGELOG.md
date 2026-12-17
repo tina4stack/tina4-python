@@ -21,11 +21,11 @@ authority for shipped versions.
 - **Uptime is monotonic** and no longer moves with the wall clock.
 - **Probes send `Cache-Control: no-store` and no `ETag`**; any response with `no-store` no longer gets the automatic ETag. OPTIONS answers 204 and other methods 405, with `Allow: GET, HEAD, OPTIONS`.
 - **Every shipped Dockerfile has a `HEALTHCHECK`** on `/health` using the image's own Python. Plain `docker run` does not restart an unhealthy container.
+
 ### `@cached` and `.cache()` really cache
 
 - `@cached(max_age=N)` and `Router.get(...).cache()` set a flag nothing read, so the route was never cached unless `ResponseCache` was also listed as middleware. Now either one puts the route behind the response cache with no middleware listed: `@cached` works above or below the route decorator, `.cache(ttl)` takes an optional TTL, and with none the TTL is `TINA4_CACHE_TTL` (default 60). It is the same `ResponseCache` with the same rules (no-store, RFC 9111 freshness, per-credential entries, never a page with a cookie-bound form token). A route that also lists `ResponseCache` runs it once.
 - Upgrading: a route marked `@cached` or `.cache()` that relied on the declaration doing nothing will now serve cached responses for its TTL. Remove the declaration from any route whose GET response must be fresh on every request.
-
 
 ### Breaking: rate limiting settled (ADR-0049)
 
