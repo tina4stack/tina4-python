@@ -553,6 +553,30 @@ class PointField(Field):
         return self._parse_point(value).ewkt
 
 
+# tina4: ADR-0122 - the ON DELETE actions a ForeignKeyField may ask for, keyed by
+# the normalised spelling (lower case, "_" read as a space).
+ON_DELETE_ACTIONS = {
+    "cascade": "CASCADE",
+    "set null": "SET NULL",
+    "restrict": "RESTRICT",
+    "no action": "NO ACTION",
+}
+
+
+def normalise_on_delete(value) -> str:
+    """``"cascade"`` / ``"set_null"`` / ``"Set Null"`` -> the SQL keyword.
+
+    Raises ValueError naming the accepted values for anything else.
+    """
+    key = " ".join(str(value).replace("_", " ").lower().split())
+    if key not in ON_DELETE_ACTIONS:
+        raise ValueError(
+            f"ForeignKeyField on_delete={value!r} is not supported; use one of: "
+            "cascade, set null, restrict, no action"
+        )
+    return ON_DELETE_ACTIONS[key]
+
+
 class ForeignKeyField(Field):
     """Integer field that references another model's primary key.
 
@@ -560,12 +584,16 @@ class ForeignKeyField(Field):
     - ``belongs_to`` on the model that owns the FK
     - ``has_many``   on the referenced model
 
-    Relationships are READ-SIDE-ONLY (REL-DEC-01): declaring a ``ForeignKeyField``
-    wires up traversal accessors, but the framework emits NO DB-level
-    ``REFERENCES`` / ``ON DELETE`` clause. Referential integrity is the
-    migration/DDL's job (consistent with the no-foreign-key Firebird rule), so
-    deleting a parent does NOT cascade to children at the engine level — enforce
-    that with hand-written DDL if you need it.
+    DDL (ADR-0122):
+
+    - **Index, by default.** ``create_table()`` adds ``idx_<table>_<column>`` on
+      the column, on every engine. ``index=False`` opts out.
+    - **Constraint, opt-in.** Without ``constraint=True`` no ``REFERENCES`` /
+      ``ON DELETE`` is emitted (REL-DEC-01, read-side-only). With it,
+      ``create_table()`` adds ``FOREIGN KEY (col) REFERENCES <table> (<pk>)``
+      and the ``on_delete`` action on PostgreSQL, MySQL, MSSQL and SQLite.
+      Firebird keeps its no-foreign-key rule: ``create_table()`` raises
+      ``ForeignKeyNotSupportedError`` there.
 
     Args:
         to:           The referenced model class (or its name as a string for
@@ -573,6 +601,10 @@ class ForeignKeyField(Field):
         related_name: Name for the ``has_many`` accessor on the referenced model.
                       Defaults to ``<owning_model_lower>s``
                       (e.g. Post → ``posts``).
+        constraint:   Emit a real FOREIGN KEY constraint. Default False.
+        on_delete:    ``"cascade"``, ``"set null"``, ``"restrict"`` or
+                      ``"no action"`` (the default). Only with ``constraint=True``.
+        index:        Index the column. Default True.
 
     Usage::
 
@@ -583,27 +615,33 @@ class ForeignKeyField(Field):
             #   user.posts       → [Post, ...]    (has_many)
 
         class Comment(ORM):
-            post_id = ForeignKeyField(to=Post, related_name="comments")
-            # Automatically creates:
-            #   comment.post     → Post instance
-            #   post.comments    → [Comment, ...]
+            post_id = ForeignKeyField(to=Post, related_name="comments",
+                                      constraint=True, on_delete="cascade")
     """
 
-    def __init__(self, to=None, related_name: str = None, **kwargs):
-        # REL-DEC-01: relationships are READ-SIDE-ONLY. The framework emits no
-        # DB-level FK / ON DELETE clause, so the old ``on_delete=`` parameter
-        # silently did NOTHING (a phantom API). It is dropped: passing it now
-        # fails loudly instead of implying a cascade that never happens. Enforce
-        # referential integrity in your migration DDL instead.
-        if "on_delete" in kwargs:
+    def __init__(self, to=None, related_name: str = None, constraint: bool = False,
+                 on_delete: str = None, index: bool = True, **kwargs):
+        # REL-DEC-01 / ADR-0122: on_delete is real only alongside the opt-in.
+        # Without constraint=True nothing would act on it - a phantom cascade.
+        if on_delete is not None and not constraint:
             raise ValueError(
-                "ForeignKeyField no longer accepts on_delete: Tina4 relationships "
-                "are read-side-only and emit no ON DELETE / REFERENCES clause. "
-                "Enforce referential integrity in your migration DDL instead."
+                "ForeignKeyField on_delete needs constraint=True: without it Tina4 "
+                "relationships are read-side-only and emit no ON DELETE / REFERENCES "
+                "clause. Add constraint=True, or enforce referential integrity in "
+                "your migration DDL instead."
             )
+        action = normalise_on_delete(on_delete) if on_delete is not None else None
         super().__init__(int, **kwargs)
+        if action == "SET NULL" and (self.required or self.primary_key):
+            raise ValueError(
+                "ForeignKeyField on_delete='set null' cannot be used on a required "
+                "(NOT NULL) column: the database would refuse to clear it."
+            )
         self.references = to            # model class or string name
         self.related_name = related_name
+        self.constraint = bool(constraint)
+        self.on_delete = action         # None means NO ACTION (no clause written)
+        self.index = bool(index)
         self.kind = "ForeignKeyField"
 
 
