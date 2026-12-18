@@ -253,6 +253,8 @@ def _run_case(wire, case_id):
         if then.get("logged"):
             hook = f"{case['given']['phase']}_probe"
             wanted = f"{PROBE_CLASS[scope]}.{hook}"
+            if "log_contains" in then:
+                wanted += " " + then["log_contains"]
             assert wanted in wire.log_text(), (where, "log does not name", wanted)
 
 
@@ -263,7 +265,7 @@ def test_the_fixture_copy_is_the_shared_contract():
     missing = [cid for cid in CASES if cid.replace("-", "_").lower() not in source]
     assert missing == [], f"fixture cases with no test here: {missing}"
     assert "tina4-python/tests/fixtures/middleware_contract.json" in "\n".join(FIXTURE["_comment"])
-    assert len(CASES) == 23 and SCOPES == ["route", "global", "pre_match"]
+    assert len(CASES) == 24 and SCOPES == ["route", "global", "pre_match"]
 
 
 # ── before-hook-result-table ────────────────────────────────────────────────
@@ -338,7 +340,7 @@ def test_mw_a03_an_after_hook_that_returns_false_is_a_protocol_error_a_clean_500
     _run_case(wire, "MW-A03")
 
 
-def test_mw_a04_an_after_hook_that_returns_the_request_and_response_pair_is_a_protocol_error_a_clean_500_and_the_after_chain_continues(wire):
+def test_mw_a04_an_after_hook_that_returns_the_request_and_response_pair_keeps_the_response_logs_a_warning_and_the_after_chain_continues(wire):
     _run_case(wire, "MW-A04")
 
 
@@ -360,3 +362,7 @@ def test_mw_a08_an_after_hook_replaces_the_response_after_its_own_before_hook_re
 
 def test_mw_a09_a_clean_500_from_an_after_hook_keeps_the_fields_the_request_set_and_drops_the_failed_bodys(wire):
     _run_case(wire, "MW-A09")
+
+
+def test_mw_a10_an_after_hook_that_returns_a_pair_with_another_response_is_a_protocol_error_a_clean_500_and_the_after_chain_continues(wire):
+    _run_case(wire, "MW-A10")
