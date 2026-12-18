@@ -35,8 +35,10 @@ orchestrator and the dispatcher in ``core.server``):
     ==========================  ==============================================
     a Response object           replaces the current response
     None                        keeps it
-    anything else (False and    protocol error: logged, clean 500
-    the pair included)
+    the (request, response)     keeps it, and logs a warning once per hook; it is
+    pair (the framework's own)  what after hooks were told to return before 3.13.171
+    anything else (False        protocol error: logged, clean 500
+    included)
     ==========================  ==============================================
 
     The after chain never stops: every remaining after hook still runs, and
@@ -104,6 +106,13 @@ def _render_forbidden(request, response) -> None:
 
 class MiddlewareProtocolError(TypeError):
     """A middleware hook returned a value outside its result table (ADR-0045)."""
+
+
+class MiddlewareConfigError(RuntimeError):
+    """A registered middleware has no hook, so it would never run (ADR-0123)."""
+
+
+_PAIR_WARNED: set = set()
 
 
 class Middleware:
@@ -210,7 +219,62 @@ class Middleware:
             return result
         if result is None:
             return response
+        if cls._is_own_pair(result, request, response):
+            # What every after hook was told to return before 3.13.171. It says
+            # the same thing as None, so it keeps the response (ADR-0045,
+            # amended 2026-12-18); the log asks for the current form, once.
+            cls._warn_pair(middleware, hook)
+            return response
         return cls.protocol_error(response, middleware, hook, result, request)
+
+    @staticmethod
+    def _warn_pair(middleware, hook: str) -> None:
+        """Log the older after-hook return form, once per hook per process."""
+        klass = middleware if isinstance(middleware, type) else type(middleware)
+        key = (klass.__module__, klass.__qualname__, hook)
+        if key in _PAIR_WARNED:
+            return
+        _PAIR_WARNED.add(key)
+        from tina4_python.debug import Log
+        Log.warning(f"Middleware {klass.__name__}.{hook} returned the request/response pair; the "
+                    "response was kept. An after hook returns None, or a Response to replace it (ADR-0045).")
+
+    @classmethod
+    def has_hooks(cls, middleware) -> bool:
+        """Whether the dispatcher finds any ``before_*`` / ``after_*`` hook on it."""
+        return bool(cls._discover_methods(middleware, "before_")
+                    or cls._discover_methods(middleware, "after_"))
+
+    @classmethod
+    def hookless_error(cls, middleware, where: str = "") -> MiddlewareConfigError:
+        """The error for a middleware nothing would ever call, naming what it does have."""
+        if isinstance(middleware, type) or not hasattr(middleware, "__name__"):
+            klass = middleware if isinstance(middleware, type) else type(middleware)
+            name = klass.__name__
+            found = [n for n, v in vars(klass).items()
+                     if not n.startswith("_") and (callable(v) or isinstance(v, (staticmethod, classmethod)))]
+        else:
+            name, found = middleware.__name__, []
+        return MiddlewareConfigError(
+            f"Middleware {name}{f' ({where})' if where else ''} has no before_* or after_* hook, so it "
+            "would never run and would guard nothing. Name a hook such as before_check"
+            + (f"; its methods are: {', '.join(found[:5])}." if found else "."))
+
+    @classmethod
+    def assert_hooks(cls, routes) -> None:
+        """Refuse a middleware that would never run, at boot (ADR-0123).
+
+        ``AdminAuth.before`` reads like a guard, but only ``before_*`` names are
+        hooks, so the route it was attached to was served to everybody. Covers the
+        global middleware and every route's own. Raises ``MiddlewareConfigError``.
+        """
+        from tina4_python.core.server import _is_function_middleware
+        used = [(mw, "global") for mw in cls._global_middleware]
+        used += [(mw, f"{route.get('method', '?')} {route.get('path')}")
+                 for route in routes for mw in route.get("middleware") or []]
+        for mw, where in used:
+            if not _is_function_middleware(mw) and not cls.has_hooks(mw):
+                raise cls.hookless_error(mw, where)
 
     @classmethod
     def protocol_error(cls, response, middleware, hook: str, result, request=None):
@@ -264,6 +328,9 @@ class Middleware:
         Returns ``(request, response)``.
         """
         for mw_class in middleware_classes:
+            if not cls.has_hooks(mw_class):
+                return request, cls.middleware_500(
+                    response, mw_class, "before_*", cls.hookless_error(mw_class), request)
             for method_name in cls._discover_methods(mw_class, "before_"):
                 try:
                     result = getattr(mw_class, method_name)(request, response)

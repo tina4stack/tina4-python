@@ -1389,17 +1389,20 @@ Logs every incoming request — demonstrates custom middleware:
 ```python
 # src/middleware/request_logger.py
 import time
+from contextvars import ContextVar
 from tina4_python.debug import Log
+
+started = ContextVar("request_started", default=None)
 
 class RequestLogger:
     @staticmethod
-    def before(request, response):
-        request._start_time = time.time()
-        return True  # Continue to route handler
+    def before_log(request, response):
+        started.set(time.time())
+        return None  # Continue to route handler
 
     @staticmethod
-    def after(request, response):
-        duration = (time.time() - request._start_time) * 1000
+    def after_log(request, response):
+        duration = (time.time() - (started.get() or time.time())) * 1000
         Log.info(f"{request.method} {request.url} → {response.status_code} ({duration:.1f}ms)")
 ```
 
@@ -1413,7 +1416,7 @@ from tina4_python.auth import valid_token
 
 class AdminAuth:
     @staticmethod
-    def before(request, response):
+    def before_admin(request, response):
         token = request.session.get("token") if hasattr(request, "session") else None
         if not token:
             return response.redirect("/login")
@@ -1422,7 +1425,7 @@ class AdminAuth:
         if not payload or payload.get("role") != "admin":
             return response({"error": "Admin access required"}, 403)
 
-        return True  # Continue
+        return None  # Continue
 ```
 
 Usage:

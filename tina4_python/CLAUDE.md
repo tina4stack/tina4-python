@@ -1163,8 +1163,12 @@ What a hook returns decides what happens next (ADR-0045):
 
 - `before_*`: a Response answers and stops; `False` refuses with a 403; nothing continues.
   A response left at 400 or more also stops the chain. Anything else is a logged 500.
-- `after_*`: a Response replaces the response; nothing keeps it. Anything else (`False`,
-  the `(request, response)` pair) is a logged 500. Every after hook always runs.
+- `after_*`: a Response replaces the response; nothing keeps it, and so does the
+  `(request, response)` pair, with one logged warning per hook. Anything else (`False`)
+  is a logged 500. Every after hook always runs.
+
+A middleware class without a `before_*` or `after_*` hook stops the boot with
+`MiddlewareConfigError` (ADR-0123): it would never run. `before` alone is not a hook name.
 
 ### Reuse middleware across routes
 

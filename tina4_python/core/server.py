@@ -2014,6 +2014,13 @@ async def _before_pass(request: Request, response: Response, route: dict,
         if _is_function_middleware(_mw_cls):
             continue  # Handled by the continuation wrapper instead
         _mw_inst = _mw_cls() if isinstance(_mw_cls, type) else _mw_cls
+        if not Middleware.has_hooks(_mw_inst):
+            # The boot refuses one of these (ADR-0123). One that arrived later, or
+            # through an entry point without a boot, must not open the route.
+            response = Middleware.middleware_500(
+                response, _mw_inst, "before_*", Middleware.hookless_error(_mw_cls), request)
+            skip = True
+            break
         for _attr_name in _middleware_method_names(_mw_inst, "before_"):
             _mw_method = getattr(_mw_inst, _attr_name)
             try:
@@ -2049,9 +2056,10 @@ async def _after_pass(request: Request, response: Response, route: dict,
     path here — that would stop the after chain on every error response.
 
     Return-value contract: the AFTER table, ``Middleware.apply_after_result``
-    (ADR-0045): a Response replaces the current one, ``None`` keeps it, and
-    anything else (``False`` and the pair included) is a logged protocol error
-    and a clean 500. The after chain never stops on a return value.
+    (ADR-0045): a Response replaces the current one, ``None`` keeps it, so does
+    the framework's own pair (with a logged warning), and anything else
+    (``False`` included) is a logged protocol error and a clean 500. The after
+    chain never stops on a return value.
 
     Resilience (M2): each after_* call is wrapped — a method that THROWS is
     logged and converted to a clean 500; remaining after_* still run.
@@ -4774,6 +4782,14 @@ def _bootstrap_application(root_dir: str = "src") -> None:
     if conflicts:
         print(f"\n  These routes claim a reserved health/readiness path and can never run: "
               f"{', '.join(conflicts)}. Move them to another path.\n", file=sys.stderr)
+        sys.exit(1)
+    # A middleware without a hook would never run: a guard that guards nothing.
+    # Refuse it at boot instead (ADR-0123).
+    from tina4_python.core.middleware import Middleware, MiddlewareConfigError
+    try:
+        Middleware.assert_hooks(Router.get_routes())
+    except MiddlewareConfigError as exc:
+        print(f"\n  {exc}\n", file=sys.stderr)
         sys.exit(1)
     route_count = len(Router.get_routes())
     Log.info(f"Discovered {route_count} routes")

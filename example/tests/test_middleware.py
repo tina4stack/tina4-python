@@ -4,168 +4,71 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Test middleware patterns — demonstrates: request logger middleware timing,
-admin auth middleware role checking.
+"""The store's middleware, driven by real requests through the dispatcher.
 
-These are thin tests since middleware normally runs inside the HTTP server.
-We test the before/after methods directly with mock request/response objects.
+Calling ``AdminAuth.before_admin`` directly proves nothing about the guard: it
+once had a name the dispatcher never calls, its direct tests passed, and every
+admin page was open. So each case here sends a request and looks at the answer.
 """
-import time
 import pytest
-from tina4_python.auth import Auth, get_token, valid_token, get_payload
+from src.middleware.admin_auth import AdminAuth
+from src.middleware.request_logger import RequestLogger, started
+
+from tina4_python.auth import get_token
+from tina4_python.core.middleware import Middleware
+from tina4_python.core.router import Router
+from tina4_python.test_client import TestClient
+
+CUSTOMER = {"user_id": 2, "role": "customer"}
+ADMIN = {"user_id": 1, "role": "admin"}
 
 
-class FakeRequest:
-    """Minimal request mock for middleware tests."""
+@pytest.fixture(scope="module", autouse=True)
+def routes():
+    async def admin_page(request, response):
+        return response("admin page")
 
-    def __init__(self, method="GET", url="/test", headers=None, session=None):
-        self.method = method
-        self.url = url
-        self.headers = headers or {}
-        self.session = session or FakeSession()
+    async def sign_in(role, request, response):
+        request.session.set("token", get_token(ADMIN if role == "admin" else CUSTOMER))
+        return response("signed in")
 
+    async def timed(request, response):
+        return response("timed" if started.get() else "not timed")
 
-class FakeSession:
-    """Minimal session mock."""
-
-    def __init__(self, data=None):
-        self._data = data or {}
-
-    def get(self, key, default=None):
-        return self._data.get(key, default)
-
-    def set(self, key, value):
-        self._data[key] = value
+    Router.add("GET", "/mw-test/admin", admin_page, middleware=[AdminAuth])
+    Router.add("GET", "/mw-test/sign-in/{role}", sign_in)
+    Router.add("GET", "/mw-test/timed", timed, middleware=[RequestLogger])
 
 
-class FakeResponse:
-    """Minimal response mock that captures status codes and redirect targets."""
-
-    def __init__(self):
-        self.status_code = 200
-        self._body = None
-        self._redirect_url = None
-
-    def __call__(self, body, status_code=200):
-        self._body = body
-        self.status_code = status_code
-        return self
-
-    def redirect(self, url):
-        self._redirect_url = url
-        self.status_code = 302
-        return self
+def _admin_page_as(role=None):
+    client, headers = TestClient(), {}
+    if role:
+        signed_in = client.get(f"/mw-test/sign-in/{role}")
+        headers["Cookie"] = signed_in.headers["set-cookie"].split(";", 1)[0]
+    return client.get("/mw-test/admin", headers=headers)
 
 
-class TestRequestLoggerMiddleware:
-    def test_before_sets_start_time(self):
-        from src.middleware.request_logger import RequestLogger
-
-        request = FakeRequest(method="GET", url="/api/products")
-        response = FakeResponse()
-
-        import asyncio
-        result = asyncio.get_event_loop().run_until_complete(
-            RequestLogger.before(request, response)
-        )
-
-        req, resp = result
-        assert hasattr(req, "_start_time")
-        assert isinstance(req._start_time, float)
-
-    def test_after_calculates_duration(self):
-        from src.middleware.request_logger import RequestLogger
-
-        request = FakeRequest(method="GET", url="/api/products")
-        response = FakeResponse()
-        request._start_time = time.time() - 0.05  # 50ms ago
-
-        import asyncio
-        result = asyncio.get_event_loop().run_until_complete(
-            RequestLogger.after(request, response)
-        )
-
-        req, resp = result
-        # Should not raise and should return request/response pair
-        assert req is request
-        assert resp is response
-
-    def test_before_and_after_round_trip(self):
-        from src.middleware.request_logger import RequestLogger
-
-        request = FakeRequest(method="POST", url="/api/orders")
-        response = FakeResponse()
-
-        import asyncio
-        loop = asyncio.get_event_loop()
-
-        req, resp = loop.run_until_complete(RequestLogger.before(request, response))
-        assert hasattr(req, "_start_time")
-
-        req, resp = loop.run_until_complete(RequestLogger.after(req, resp))
-        assert req.method == "POST"
+def test_the_store_middleware_has_hooks_the_dispatcher_calls():
+    Middleware.assert_hooks(Router.get_routes())
 
 
-class TestAdminAuthMiddleware:
-    def test_no_token_redirects_to_login(self):
-        from src.middleware.admin_auth import AdminAuth
+def test_no_token_redirects_to_login():
+    answer = _admin_page_as()
+    assert answer.status == 302
+    assert answer.headers["location"] == "/login"
 
-        session = FakeSession({})
-        request = FakeRequest(session=session)
-        response = FakeResponse()
 
-        import asyncio
-        result = asyncio.get_event_loop().run_until_complete(
-            AdminAuth.before(request, response)
-        )
+def test_a_customer_is_forbidden():
+    answer = _admin_page_as("customer")
+    assert answer.status == 403
+    assert b"admin access required" in answer.body
 
-        # Should redirect to login
-        assert result._redirect_url == "/login" or result.status_code == 302
 
-    def test_invalid_token_redirects_to_login(self):
-        from src.middleware.admin_auth import AdminAuth
+def test_an_admin_reaches_the_page():
+    answer = _admin_page_as("admin")
+    assert (answer.status, answer.body) == (200, b"admin page")
 
-        session = FakeSession({"token": "invalid.jwt.token"})
-        request = FakeRequest(session=session)
-        response = FakeResponse()
 
-        import asyncio
-        result = asyncio.get_event_loop().run_until_complete(
-            AdminAuth.before(request, response)
-        )
-
-        assert result._redirect_url == "/login" or result.status_code == 302
-
-    def test_valid_admin_token_passes(self):
-        from src.middleware.admin_auth import AdminAuth
-
-        token = get_token({"user_id": 1, "role": "admin"})
-        session = FakeSession({"token": token})
-        request = FakeRequest(session=session)
-        response = FakeResponse()
-
-        import asyncio
-        result = asyncio.get_event_loop().run_until_complete(
-            AdminAuth.before(request, response)
-        )
-
-        # Admin passes through: returns (request, response) tuple
-        assert isinstance(result, tuple)
-        assert len(result) == 2
-
-    def test_customer_role_returns_forbidden(self):
-        from src.middleware.admin_auth import AdminAuth
-
-        token = get_token({"user_id": 2, "role": "customer"})
-        session = FakeSession({"token": token})
-        request = FakeRequest(session=session)
-        response = FakeResponse()
-
-        import asyncio
-        result = asyncio.get_event_loop().run_until_complete(
-            AdminAuth.before(request, response)
-        )
-
-        # Non-admin gets 403
-        assert result.status_code == 403
-        assert result._body["error"] == "Forbidden: admin access required"
+def test_the_request_logger_stamps_the_request_and_keeps_the_response():
+    answer = TestClient().get("/mw-test/timed")
+    assert (answer.status, answer.body) == (200, b"timed")
