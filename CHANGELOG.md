@@ -11,6 +11,12 @@ authority for shipped versions.
 
 ## 3.13.171 - 2026-12-17
 
+### Breaking: middleware hooks answer from one table (ADR-0045)
+
+- **An `after_*` hook that returns the `(request, response)` pair now answers 500.** It returns `None` to keep the response, or a Response to replace it. Anything else, the pair and `False` included, is logged as `middleware protocol error` and the request gets a 500. When the hook is global that is every routed page, health checks you route yourself included. Up to 3.13.170 the pair was accepted.
+- **Upgrading:** in every `after_*` hook, change `return request, response` to `return None` (or drop the return). Changes the hook made to the response are kept.
+- `before_*` hooks still accept the pair. Returning something outside their table (`True`, a string, a pair carrying a different response) is now a logged 500 as well, instead of carrying on. `Middleware.apply_hook_result()` is replaced by `apply_before_result()` and `apply_after_result()`.
+
 ### Breaking: health and readiness are system routes (ADR-0046)
 
 - **Health and readiness are answered before everything else**: before sessions, CORS, rate limiting, your middleware and your routes. Middleware no longer runs on `/health`, `/__health`, `/ready`, `/__ready` or the configured paths. Migrate: move probe telemetry out of middleware; the request log still records probes.
