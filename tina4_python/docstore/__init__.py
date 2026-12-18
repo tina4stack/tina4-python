@@ -466,8 +466,9 @@ class Cursor:
         return sql
 
     def __iter__(self):
-        cur = self._c._conn.execute(self._build_sql(), self._params)
-        for (doc_text,) in cur:
+        with self._c._lock:
+            rows = self._c._conn.execute(self._build_sql(), self._params).fetchall()
+        for (doc_text,) in rows:
             yield self._c._load(doc_text, self._projection)
 
     def to_list(self, length=None):
@@ -502,16 +503,21 @@ class DeleteResult:
 class SqliteCollection:
     """A SQLite-backed collection exposing the everyday pymongo API."""
 
-    def __init__(self, conn, name):
+    def __init__(self, conn, name, lock=None):
         self._conn = conn
         self._name = name
+        # One lock per SQLite connection, shared by every collection and cursor
+        # that uses it: the connection is opened with check_same_thread=False
+        # and the server runs route handlers on worker threads.
+        self._lock = lock if lock is not None else threading.RLock()
         # quoted, validated table identifier
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
             raise ValueError(f"DocStore: invalid collection name {name!r}")
         self._q = f'"{name}"'
-        conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {self._q} (_id TEXT PRIMARY KEY, doc TEXT NOT NULL)"
-        )
+        with self._lock:
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {self._q} (_id TEXT PRIMARY KEY, doc TEXT NOT NULL)"
+            )
 
     # -- helpers --
     def _dump(self, document: dict) -> str:
@@ -526,11 +532,12 @@ class SqliteCollection:
         doc = dict(document)
         if "_id" not in doc:
             doc["_id"] = ObjectId()
-        self._conn.execute(
-            f"INSERT INTO {self._q} (_id, doc) VALUES (?, ?)",
-            [_id_key(doc["_id"]), self._dump(doc)],
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                f"INSERT INTO {self._q} (_id, doc) VALUES (?, ?)",
+                [_id_key(doc["_id"]), self._dump(doc)],
+            )
+            self._conn.commit()
         return InsertOneResult(doc["_id"])
 
     def insert_many(self, documents) -> InsertManyResult:
@@ -542,8 +549,9 @@ class SqliteCollection:
                 doc["_id"] = ObjectId()
             ids.append(doc["_id"])
             rows.append((_id_key(doc["_id"]), self._dump(doc)))
-        self._conn.executemany(f"INSERT INTO {self._q} (_id, doc) VALUES (?, ?)", rows)
-        self._conn.commit()
+        with self._lock:
+            self._conn.executemany(f"INSERT INTO {self._q} (_id, doc) VALUES (?, ?)", rows)
+            self._conn.commit()
         return InsertManyResult(ids)
 
     # -- reads --
@@ -557,13 +565,15 @@ class SqliteCollection:
 
     def count_documents(self, filter=None) -> int:
         where, params = compile_filter(filter or {})
-        row = self._conn.execute(
-            f"SELECT count(*) FROM {self._q} WHERE {where}", params
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT count(*) FROM {self._q} WHERE {where}", params
+            ).fetchone()
         return int(row[0])
 
     def estimated_document_count(self) -> int:
-        return int(self._conn.execute(f"SELECT count(*) FROM {self._q}").fetchone()[0])
+        with self._lock:
+            return int(self._conn.execute(f"SELECT count(*) FROM {self._q}").fetchone()[0])
 
     def distinct(self, key, filter=None):
         seen = []
@@ -576,50 +586,54 @@ class SqliteCollection:
     # -- updates (filter pushed to SQL; mutation applied per matched doc) --
     def _matching_rows(self, filter):
         where, params = compile_filter(filter or {})
-        return self._conn.execute(
-            f"SELECT _id, doc FROM {self._q} WHERE {where}", params
-        ).fetchall()
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT _id, doc FROM {self._q} WHERE {where}", params
+            ).fetchall()
 
     def update_one(self, filter, update, upsert=False) -> UpdateResult:
-        rows = self._conn.execute(*self._first_match_sql(filter)).fetchall()
-        if not rows:
-            if upsert:
-                return self._do_upsert(filter, update)
-            return UpdateResult(0, 0)
-        old_id, doc_text = rows[0]
-        doc = decode_value(json.loads(doc_text))
-        new_doc = _apply_update(doc, update)
-        modified = self._write_back(old_id, new_doc)
+        with self._lock:
+            rows = self._conn.execute(*self._first_match_sql(filter)).fetchall()
+            if not rows:
+                if upsert:
+                    return self._do_upsert(filter, update)
+                return UpdateResult(0, 0)
+            old_id, doc_text = rows[0]
+            doc = decode_value(json.loads(doc_text))
+            new_doc = _apply_update(doc, update)
+            modified = self._write_back(old_id, new_doc)
         return UpdateResult(1, 1 if modified else 0)
 
     def update_many(self, filter, update, upsert=False) -> UpdateResult:
-        rows = self._matching_rows(filter)
-        if not rows and upsert:
-            return self._do_upsert(filter, update)
-        matched = 0
-        modified = 0
-        for old_id, doc_text in rows:
-            matched += 1
-            doc = decode_value(json.loads(doc_text))
-            new_doc = _apply_update(doc, update)
-            if self._write_back(old_id, new_doc):
-                modified += 1
+        with self._lock:
+            rows = self._matching_rows(filter)
+            if not rows and upsert:
+                return self._do_upsert(filter, update)
+            matched = 0
+            modified = 0
+            for old_id, doc_text in rows:
+                matched += 1
+                doc = decode_value(json.loads(doc_text))
+                new_doc = _apply_update(doc, update)
+                if self._write_back(old_id, new_doc):
+                    modified += 1
         return UpdateResult(matched, modified)
 
     def replace_one(self, filter, replacement, upsert=False) -> UpdateResult:
-        rows = self._conn.execute(*self._first_match_sql(filter)).fetchall()
-        if not rows:
-            if upsert:
-                doc = dict(replacement)
-                if "_id" not in doc:
-                    doc["_id"] = ObjectId()
-                self.insert_one(doc)
-                return UpdateResult(0, 0, upserted_id=doc["_id"])
-            return UpdateResult(0, 0)
-        old_id, doc_text = rows[0]
-        doc = dict(replacement)
-        doc.setdefault("_id", decode_value(json.loads(doc_text)).get("_id"))
-        self._write_back(old_id, doc)
+        with self._lock:
+            rows = self._conn.execute(*self._first_match_sql(filter)).fetchall()
+            if not rows:
+                if upsert:
+                    doc = dict(replacement)
+                    if "_id" not in doc:
+                        doc["_id"] = ObjectId()
+                    self.insert_one(doc)
+                    return UpdateResult(0, 0, upserted_id=doc["_id"])
+                return UpdateResult(0, 0)
+            old_id, doc_text = rows[0]
+            doc = dict(replacement)
+            doc.setdefault("_id", decode_value(json.loads(doc_text)).get("_id"))
+            self._write_back(old_id, doc)
         return UpdateResult(1, 1)
 
     def _first_match_sql(self, filter):
@@ -628,11 +642,12 @@ class SqliteCollection:
 
     def _write_back(self, old_id, new_doc) -> bool:
         new_key = _id_key(new_doc["_id"])
-        self._conn.execute(
-            f"UPDATE {self._q} SET _id = ?, doc = ? WHERE _id = ?",
-            [new_key, self._dump(new_doc), old_id],
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE {self._q} SET _id = ?, doc = ? WHERE _id = ?",
+                [new_key, self._dump(new_doc), old_id],
+            )
+            self._conn.commit()
         return True
 
     def _do_upsert(self, filter, update) -> UpdateResult:
@@ -646,22 +661,25 @@ class SqliteCollection:
 
     # -- deletes --
     def delete_one(self, filter) -> DeleteResult:
-        row = self._conn.execute(*self._first_match_sql(filter)).fetchone()
-        if not row:
-            return DeleteResult(0)
-        self._conn.execute(f"DELETE FROM {self._q} WHERE _id = ?", [row[0]])
-        self._conn.commit()
+        with self._lock:
+            row = self._conn.execute(*self._first_match_sql(filter)).fetchone()
+            if not row:
+                return DeleteResult(0)
+            self._conn.execute(f"DELETE FROM {self._q} WHERE _id = ?", [row[0]])
+            self._conn.commit()
         return DeleteResult(1)
 
     def delete_many(self, filter) -> DeleteResult:
         where, params = compile_filter(filter or {})
-        cur = self._conn.execute(f"DELETE FROM {self._q} WHERE {where}", params)
-        self._conn.commit()
+        with self._lock:
+            cur = self._conn.execute(f"DELETE FROM {self._q} WHERE {where}", params)
+            self._conn.commit()
         return DeleteResult(cur.rowcount)
 
     def drop(self):
-        self._conn.execute(f"DROP TABLE IF EXISTS {self._q}")
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(f"DROP TABLE IF EXISTS {self._q}")
+            self._conn.commit()
 
 
 def _project(doc: dict, projection: dict) -> dict:
@@ -739,14 +757,16 @@ class SqliteDatabase:
             directory = os.path.dirname(self.path)
             if directory:
                 os.makedirs(directory, exist_ok=True)
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.create_function("regexp", 2, _regexp)
         self._collections = {}
 
     def get_collection(self, name) -> SqliteCollection:
-        if name not in self._collections:
-            self._collections[name] = SqliteCollection(self._conn, name)
-        return self._collections[name]
+        with self._lock:
+            if name not in self._collections:
+                self._collections[name] = SqliteCollection(self._conn, name, self._lock)
+            return self._collections[name]
 
     # dict-style + attribute-style access, like pymongo's Database
     def __getitem__(self, name):
@@ -758,13 +778,15 @@ class SqliteDatabase:
         return self.get_collection(name)
 
     def list_collection_names(self):
-        rows = self._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
         return [r[0] for r in rows]
 
     def close(self):
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
 
 class DocStoreDriverMissing(ImportError):
