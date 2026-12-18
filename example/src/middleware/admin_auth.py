@@ -9,7 +9,7 @@ from tina4_python.auth import valid_token, get_payload
 
 class AdminAuth:
     @staticmethod
-    async def before(request, response):
+    async def before_admin(request, response):
         token = request.session.get("token")
         if not token or not valid_token(token):
             return response.redirect("/login")

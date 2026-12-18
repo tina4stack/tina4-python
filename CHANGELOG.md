@@ -9,11 +9,23 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## 3.13.172 - 2026-12-18
+
+### Breaking: a middleware class without a hook stops the boot (ADR-0123)
+
+- A middleware class with no `before_*` or `after_*` hook was accepted and never ran, so a guard with a misnamed hook let every request through: `before` alone is not a hook name. The app now refuses to start with `MiddlewareConfigError`, naming the class, the route it is on and the methods it has. A class attached after the boot refuses its requests with a logged 500 instead of letting them through.
+- **Upgrading:** if the boot stops, give the class a hook such as `before_check`, or remove it. If it was meant to guard a route, that route has been open: check what was reachable.
+- The example app's `AdminAuth` and `RequestLogger` used `before` and `after`, which are not hook names, so its admin pages had no guard. They are `before_admin`, `before_log` and `after_log` now, tested through real requests. If you copied that guard, rename its hook.
+
+### Fixed
+
+- An `after_*` hook that returns the `(request, response)` pair keeps the response again, as it did up to 3.13.170, and logs a warning once per hook. 3.13.171 answered 500, which took down every page of an app with one such global hook. `None`, or a Response to replace it, is still the form to write. A pair carrying a different response stays a logged 500.
+
 ## 3.13.171 - 2026-12-17
 
 ### Breaking: middleware hooks answer from one table (ADR-0045)
 
-- **An `after_*` hook that returns the `(request, response)` pair now answers 500.** It returns `None` to keep the response, or a Response to replace it. Anything else, the pair and `False` included, is logged as `middleware protocol error` and the request gets a 500. When the hook is global that is every routed page, health checks you route yourself included. Up to 3.13.170 the pair was accepted.
+- **An `after_*` hook that returns the `(request, response)` pair now answers 500.** It returns `None` to keep the response, or a Response to replace it. Anything else, the pair and `False` included, is logged as `middleware protocol error` and the request gets a 500. When the hook is global that is every routed page, health checks you route yourself included. Up to 3.13.170 the pair was accepted, and 3.13.172 accepts it again.
 - **Upgrading:** in every `after_*` hook, change `return request, response` to `return None` (or drop the return). Changes the hook made to the response are kept.
 - `before_*` hooks still accept the pair. Returning something outside their table (`True`, a string, a pair carrying a different response) is now a logged 500 as well, instead of carrying on. `Middleware.apply_hook_result()` is replaced by `apply_before_result()` and `apply_after_result()`.
 

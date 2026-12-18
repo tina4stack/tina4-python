@@ -150,8 +150,13 @@ What a hook returns decides what happens next (ADR-0045):
   continues, but it does not swap objects: change the request and response in place. A
   response left at 400 or more after the hook stops the chain. Anything else is a logged 500.
 - `after_*`: change the response in place and return `None`, or return a `Response` to replace
-  it. Returning `(request, response)`, `False` or anything else is a logged 500. Every
+  it. The `(request, response)` pair also keeps it, with a logged warning (it was a 500 in
+  3.13.171 only). `False` or anything else is a logged 500. Every
   `after_*` runs, whatever an earlier one returned.
+
+A hook is a name starting with `before_` or `after_`. A middleware class with none would never
+run, so the app refuses to start and names the class and its route (`MiddlewareConfigError`,
+ADR-0123, 3.13.172).
 
 Middleware is additive: it never changes a route's auth requirement. Write routes stay
 Bearer-gated (open one with `@noauth()`), and GET routes stay public unless `@secured()`.
