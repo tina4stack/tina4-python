@@ -118,6 +118,48 @@ def _mail_encryption(value, label: str) -> str:
     return normalised
 
 
+_FOLD = re.compile(r"\r?\n[ \t]+(?=\S)")
+
+
+def _find_line_break(subject, from_address, from_name, recipients, reply_to, headers, attachments):
+    """Name the first value that would break out of its header or SMTP command, or None.
+
+    The standard library refuses most of these, but not all of them (a line break
+    that does not look like a header is folded in), and which ones changes between
+    versions. The rule and the message are the same in all four frameworks. A
+    subject, a name, a reply-to and a custom header value only reach a header, so
+    they may be folded: a line break, then spaces or tabs, then more text.
+    Addresses also reach SMTP commands and are never folded.
+    """
+    def breaks(value):
+        return value is not None and any(c in str(value) for c in "\r\n")
+
+    def breaks_unfolded(value):
+        return value is not None and breaks(_FOLD.sub(" ", str(value)))
+
+    if breaks(from_address):
+        return "the from address"
+    if breaks_unfolded(from_name):
+        return "the from name"
+    if breaks_unfolded(subject):
+        return "the subject"
+    if any(breaks(recipient) for recipient in recipients):
+        return "a recipient address"
+    if breaks_unfolded(reply_to):
+        return "the reply-to address"
+    for name, value in (headers or {}).items():
+        if breaks(name):
+            return "a header name"
+        if breaks_unfolded(value):
+            return f"the {name} header"
+    for attachment in attachments or []:
+        parts = ([attachment.get("filename"), attachment.get("mime")] if isinstance(attachment, dict)
+                 else [os.path.basename(str(attachment))])
+        if any(breaks(part) for part in parts):
+            return "an attachment file name or type"
+    return None
+
+
 def _parse_mail_redirect_list(raw: str) -> list[str]:
     """Parse TINA4_MAIL_REDIRECT_TO (MAIL-DEC-01): comma-separated addresses,
     each trimmed, blanks dropped. Empty/unset -> [] (redirect off, no
@@ -331,6 +373,7 @@ class Messenger:
         # recipients) and preserve the originals in a header. Subject/body/
         # attachments are untouched; send()'s return shape is unchanged. Read
         # fresh per call, matching _should_capture()'s own env-read style.
+        original_recipients = to_list + cc_list + bcc_list
         redirect_to = _parse_mail_redirect_list(os.environ.get("TINA4_MAIL_REDIRECT_TO", ""))
         if redirect_to:
             original_to = ", ".join(to_list + cc_list + bcc_list)
@@ -339,6 +382,14 @@ class Messenger:
             bcc_list = []
             headers = dict(headers or {})
             headers["X-Tina4-Original-To"] = original_to
+
+        line_break = _find_line_break(
+            subject, self.from_address, self.from_name,
+            original_recipients + to_list, reply_to, headers, attachments)
+        if line_break:
+            return {"success": False, "id": None,
+                    "message": f"Refusing to send: {line_break} contains a line break (CR or LF), "
+                               "which would add mail headers or SMTP commands"}
 
         has_attachments = bool(attachments)
         has_text_alt = text is not None and html
