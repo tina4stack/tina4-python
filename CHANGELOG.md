@@ -14,10 +14,13 @@ authority for shipped versions.
 ### Security
 
 - **Mail refuses a line break in an address, a header name or value, the reply-to, the subject, the from name or an attachment name.** The standard library already refused these, in its own words and differently between versions; the rule and the message are now the same in all four frameworks. The send returns a failure naming the field, before it connects. A header value may still be folded: a line break, then a space or tab, then more text.
+- **A logout can no longer be undone.** A request that was saving the session when another one logged out wrote the deleted session back, so a copied cookie stayed signed in. A save now writes a stored session only while the store still holds it, on every store.
 - **Login guards you copied from our docs need one more check.** The guards in the documentation accepted any valid token, and the form token a public page carries is one, so a visitor could pass them. The docs, the example app and the skills now check `is_identity_payload(payload)`. The built-in guards always refused it.
 
 ### Upgrading
 
+- Log out with `destroy()`. Our examples used `clear`, which empties the session and leaves it alive.
+- A session handler of your own works as before. Give it `update(id, data, ttl)`, which writes only a session that is still stored and answers whether it did, and a logout holds there too.
 - If you wrote your own login guard with `valid_token()`, add the identity check above.
 
 ## 3.13.172 - 2026-12-18

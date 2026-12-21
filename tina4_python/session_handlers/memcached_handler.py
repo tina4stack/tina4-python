@@ -137,13 +137,23 @@ class MemcachedSessionHandler(SessionHandler):
 
     def write(self, session_id: str, data: dict, ttl: int = 0):
         """Store the session with a TTL (0 falls back to TINA4_SESSION_TTL)."""
+        self._store("set", session_id, data, ttl)
+
+    def update(self, session_id: str, data: dict, ttl: int = 0) -> bool:
+        """`replace`: the server writes only a key that is still there."""
+        return self._store("replace", session_id, data, ttl)
+
+    def _store(self, verb: str, session_id: str, data: dict, ttl: int) -> bool:
         effective_ttl = self._exptime(ttl if ttl > 0 else self._ttl)
         payload = json.dumps(data, default=str).encode()
-        cmd = f"set {self._key(session_id)} 0 {effective_ttl} {len(payload)}\r\n".encode()
+        cmd = f"{verb} {self._key(session_id)} 0 {effective_ttl} {len(payload)}\r\n".encode()
         resp = self._command(cmd + payload + b"\r\n", (b"STORED\r\n", b"ERROR\r\n",
                                                        b"SERVER_ERROR", b"CLIENT_ERROR"))
+        if verb == "replace" and resp.startswith(b"NOT_STORED"):
+            return False
         if not resp.startswith(b"STORED"):
             raise RuntimeError(f"Memcached did not store the session: {resp[:80]!r}")
+        return True
 
     def destroy(self, session_id: str):
         """Delete the session. A key that was already gone is not an error."""

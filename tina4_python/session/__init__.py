@@ -187,6 +187,20 @@ class SessionHandler:
     def write(self, session_id: str, data: dict, ttl: int = 0):
         raise NotImplementedError
 
+    def update(self, session_id: str, data: dict, ttl: int = 0) -> bool:
+        """Write a record only if the store still holds it.
+
+        False when it is gone: another request logged out or regenerated, and
+        this write must not bring the session back. The built-in handlers do it
+        in one step the store makes atomic. This default is for a handler that
+        does not override it: a check and then a write, so a logout between the
+        two can still be undone.
+        """
+        if not self.read(session_id):
+            return False
+        self.write(session_id, data, ttl)
+        return True
+
     def destroy(self, session_id: str):
         raise NotImplementedError
 
@@ -236,6 +250,10 @@ def _replace_file(target: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+#: How long gc() leaves the marker of an ended session on disk.
+_ENDED_MARKER_SECONDS = 3600
+
+
 class FileSessionHandler(SessionHandler):
     """File-based session storage (default, zero-dep)."""
 
@@ -260,9 +278,15 @@ class FileSessionHandler(SessionHandler):
         safe = hashlib.sha256(session_id.encode()).hexdigest()
         return self._path / f"{safe}.json"
 
+    @staticmethod
+    def _ended(record: Path) -> Path:
+        """The marker destroy() leaves beside a record. A save that was already
+        renaming its file into place finds it and takes the record away again."""
+        return record.with_name(f"{record.name}.ended")
+
     def read(self, session_id: str) -> dict:
         f = self._file(session_id)
-        if not f.exists():
+        if not f.exists() or self._ended(f).exists():
             return {}
         try:
             data = json.loads(_read_file(f))
@@ -280,12 +304,36 @@ class FileSessionHandler(SessionHandler):
 
     def write(self, session_id: str, data: dict, ttl: int = 0):
         f = self._file(session_id)
+        self._ended(f).unlink(missing_ok=True)
+        self._store(f, data, ttl)
+
+    def update(self, session_id: str, data: dict, ttl: int = 0) -> bool:
+        f = self._file(session_id)
+        ended = self._ended(f)
+        if ended.exists() or not f.exists():
+            return False
+        self._store(f, data, ttl)
+        # destroy() leaves its marker BEFORE it removes the record. So a rename
+        # that landed after the removal always finds the marker here, and one
+        # that landed before it was removed with the record.
+        if ended.exists():
+            _retrying(lambda: f.unlink(missing_ok=True))
+            return False
+        return True
+
+    def _store(self, f: Path, data: dict, ttl: int) -> None:
         effective_ttl = ttl if ttl > 0 else self._ttl
         expires = time.time() + effective_ttl if effective_ttl > 0 else 0
         _replace_file(f, json.dumps({"_data": data, "_expires": expires}, default=str))
 
     def destroy(self, session_id: str):
-        self._file(session_id).unlink(missing_ok=True)
+        f = self._file(session_id)
+        if not f.exists():
+            return
+        try:
+            self._ended(f).touch()
+        finally:
+            _retrying(lambda: f.unlink(missing_ok=True))
 
     def gc(self, max_lifetime: int = 0):
         now = time.time()
@@ -296,6 +344,13 @@ class FileSessionHandler(SessionHandler):
                     f.unlink(missing_ok=True)
             except (json.JSONDecodeError, OSError):
                 f.unlink(missing_ok=True)
+        # A marker only has to outlast a save that was already writing.
+        for marker in self._path.glob("*.json.ended"):
+            try:
+                if now - marker.stat().st_mtime > _ENDED_MARKER_SECONDS:
+                    marker.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class DatabaseSessionHandler(SessionHandler):
@@ -405,24 +460,36 @@ class DatabaseSessionHandler(SessionHandler):
 
     def write(self, session_id: str, data: dict, ttl: int = 0):
         self._ensure_table()
+        if self._exists(session_id):
+            self.update(session_id, data, ttl)
+            return
+        self._db.execute(
+            "INSERT INTO tina4_session (session_id, data, expires_at) VALUES (?, ?, ?)",
+            [session_id, json.dumps(data, default=str), self._deadline(ttl)],
+        )
+        self._db.commit()
+
+    def update(self, session_id: str, data: dict, ttl: int = 0) -> bool:
+        """An UPDATE never creates a row, so a session deleted meanwhile stays
+        deleted. Whether it was there is read back: the adapters do not all
+        report how many rows a statement touched."""
+        self._ensure_table()
+        self._db.execute(
+            "UPDATE tina4_session SET data = ?, expires_at = ? WHERE session_id = ?",
+            [json.dumps(data, default=str), self._deadline(ttl), session_id],
+        )
+        self._db.commit()
+        return self._exists(session_id)
+
+    def _deadline(self, ttl: int) -> float:
         effective_ttl = ttl if ttl > 0 else self._ttl
-        expires = time.time() + effective_ttl if effective_ttl > 0 else 0
-        payload = json.dumps(data, default=str)
-        existing = self._db.fetch_one(
+        return time.time() + effective_ttl if effective_ttl > 0 else 0
+
+    def _exists(self, session_id: str) -> bool:
+        return bool(self._db.fetch_one(
             "SELECT session_id FROM tina4_session WHERE session_id = ?",
             [session_id],
-        )
-        if existing:
-            self._db.execute(
-                "UPDATE tina4_session SET data = ?, expires_at = ? WHERE session_id = ?",
-                [payload, expires, session_id],
-            )
-        else:
-            self._db.execute(
-                "INSERT INTO tina4_session (session_id, data, expires_at) VALUES (?, ?, ?)",
-                [session_id, payload, expires],
-            )
-        self._db.commit()
+        ))
 
     def destroy(self, session_id: str):
         self._ensure_table()
@@ -625,6 +692,21 @@ class Session:
                 raise
             return False
 
+    def _safe_update(self, session_id: str, data: dict, ttl: int):
+        """True when written, False when the record is gone, None when the
+        backend failed. A handler that is not a SessionHandler and has no
+        update() is written to as before."""
+        update = getattr(self._handler, "update", None)
+        if update is None:
+            return True if self._safe_write(session_id, data, ttl) else None
+        try:
+            return bool(update(session_id, data, ttl))
+        except Exception as exc:
+            self._log_backend_error("write", exc)
+            if self._strict:
+                raise
+            return None
+
     def _safe_destroy(self, session_id: str) -> bool:
         try:
             self._handler.destroy(session_id)
@@ -804,25 +886,36 @@ class Session:
         # both changes are kept. Across processes the saves can still overlap:
         # each writes a whole record (the file store renames a finished file
         # into place), so the record is never left broken, but the later save
-        # can drop what the earlier one changed (last writer wins).
+        # can drop what the earlier one changed (last writer wins). A logout is
+        # the exception: a stored session is written only while the store still
+        # holds it (SessionHandler.update), so no save brings one back.
         with _save_lock(self._session_id):
             return self._save_merged()
 
+    def _end(self) -> bool:
+        """Another request ended this session: forget it and write nothing."""
+        self._forget()
+        self._ended = True
+        return True
+
     def _save_merged(self) -> bool:
         record = self._data
-        if self._stored:
+        resumed = self._stored
+        if resumed:
             current = self._safe_read(self._session_id)
             if self._last_read_failed:
                 # Whether the record still exists is unknown, so nothing is
                 # written; the dirty flag is kept for a later retry.
                 return False
             if not current:
-                self._forget()
-                self._ended = True
-                return True
+                return self._end()
             if not self._cleared:
                 record = self._merged(current)
-        if self._safe_write(self._session_id, record, self._ttl):
+        write = self._safe_update if resumed else self._safe_write
+        written = write(self._session_id, record, self._ttl)
+        if resumed and written is False:
+            return self._end()
+        if written:
             self._dirty = False
             # An empty record is no session (start() never adopts one), so the
             # next save writes whole rather than take this request's own empty
