@@ -200,7 +200,7 @@ async def dashboard(request, response):
 
 @get("/logout")
 async def logout(request, response):
-    request.session.clear()
+    request.session.destroy()
     return response.redirect("/")
 ```
 

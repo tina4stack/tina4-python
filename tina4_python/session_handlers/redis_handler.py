@@ -112,6 +112,16 @@ class RedisSessionHandler(SessionHandler):
             else:
                 self._send_command("SET", key, payload)
 
+    def update(self, session_id: str, data: dict, ttl: int = 0) -> bool:
+        """SET ... XX: the server writes only a key that is still there."""
+        effective_ttl = ttl if ttl > 0 else self._ttl
+        expiry = ["EX", str(effective_ttl)] if effective_ttl > 0 else []
+        command = ["SET", self._key(session_id), json.dumps(data, default=str), *expiry, "XX"]
+        if self._use_redis_pkg:
+            return bool(self._redis_client.execute_command(*command))
+        self._ensure_connected()
+        return self._send_command(*command) is not None
+
     def destroy(self, session_id: str):
         """Delete a session."""
         if self._use_redis_pkg:

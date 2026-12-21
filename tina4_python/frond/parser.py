@@ -79,6 +79,9 @@ _RAW_BLOCK_RE = re.compile(
 _FOR_RE = re.compile(r"for\s+(\w+)(?:\s*,\s*(\w+))?\s+in\s+(.+)")
 
 
+_TAG_OPENER_RE = re.compile(r"\{[{%#]")
+
+
 def _tokenize(source: str) -> list[tuple[str, str]]:
     """Split template source into (type, value) tokens.
 
@@ -128,6 +131,19 @@ def _tokenize(source: str) -> list[tuple[str, str]]:
         tokens = restored
 
     return tokens
+
+
+def token_source(tokens: list) -> str:
+    """The template source of a token list.
+
+    A TEXT token holding a tag opener came out of ``{% raw %}``, so it goes back
+    into one: joined as it stands, its text would become template code when the
+    source is tokenized again.
+    """
+    return "".join(
+        "{% raw %}" + val + "{% endraw %}" if ttype == TEXT and _TAG_OPENER_RE.search(val) else val
+        for ttype, val in tokens
+    )
 
 
 def _strip_tag(raw: str) -> tuple[str, bool, bool]:
@@ -567,7 +583,7 @@ def _parse_block(content: str, strip_before: bool, strip_after: bool,
         return LiveNode(
             content,
             _parse_nodes(body),
-            "".join(raw for (_t, raw) in body),
+            token_source(body),
             nested,
             strip_before,
         ), end

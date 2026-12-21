@@ -39,7 +39,7 @@ from tina4_python.auth import Auth as _FrondAuth, _resolve_secret
 # whole one, so do not prune VAR/COMMENT as dead code.
 from tina4_python.frond.parser import (  # noqa: F401
     TEXT, VAR, BLOCK, COMMENT,
-    _tokenize, _strip_tag, parse, collect_macro_nodes,
+    _tokenize, _strip_tag, _tag_name, token_source, parse, collect_macro_nodes,
 )
 
 
@@ -261,6 +261,9 @@ _BLOCK_RE = re.compile(
 # that nests another block inside it.
 _BLOCK_OPEN_RE = re.compile(r"\{%[-\s]*block\s+(\w+)\s*[-]?%\}")
 _BLOCK_CLOSE_RE = re.compile(r"\{%[-\s]*endblock\s*[-]?%\}")
+# {{ parent() }} / {{ super() }} on its own, and any use of either in a tag.
+_PARENT_CALL_RE = re.compile(r"\{\{-?\s*(?:parent|super)\(\s*\)\s*-?\}\}")
+_PARENT_USE_RE = re.compile(r"(?<![\w.])(?:parent|super)\s*\(")
 
 
 class TemplateSyntaxError(Exception):
@@ -452,16 +455,21 @@ def _resolve_index(value, raw_idx: str, context: dict):
         return None
 
 
+def _attribute(value, name: str):
+    """``value.name`` for a template, None when there is none.
+
+    A dunder name is refused, in the sandbox and out of it (ADR-0077): every
+    function carries ``__globals__``, so one helper in the context was a way to
+    the whole program.
+    """
+    return None if name.startswith("__") else getattr(value, name, None)
+
+
 def _resolve_call(value, call_match, context: dict):
     """Resolve a method call ``name(args)`` against ``value``. None on any miss."""
     method_name = call_match.group(1)
     raw_args = call_match.group(2) or ""
-    if isinstance(value, dict):
-        fn = value.get(method_name)
-    elif hasattr(value, method_name):
-        fn = getattr(value, method_name)
-    else:
-        return None
+    fn = value.get(method_name) if isinstance(value, dict) else _attribute(value, method_name)
     if not callable(fn):
         return None
     args = ([_eval_expr(a.strip(), context) for a in _split_args(raw_args)]
@@ -483,10 +491,8 @@ def _resolve_member(value, part: str, context: dict):
             return value[int(part)]
         except IndexError:
             return None
-    if hasattr(value, part):
-        attr = getattr(value, part)
-        return attr() if callable(attr) else attr
-    return None
+    attr = _attribute(value, part)
+    return attr() if callable(attr) else attr
 
 
 class _CallableGlobal:
@@ -1047,7 +1053,7 @@ def _eval_function_call(expr, context, apply_filters):
         if isinstance(owner, dict):
             function = owner.get(member)
         else:
-            function = getattr(owner, member, None) if owner is not None else None
+            function = _attribute(owner, member)
     else:
         function = context.get(name) or _resolve(name, context)
     if not callable(function):
@@ -1638,7 +1644,7 @@ _BUILTIN_FILTERS = {
     "slice": lambda v, *a: v[int(a[0]):int(a[1])] if len(a) >= 2 else v,
     "batch": lambda v, *a: [v[i:i+int(a[0])] for i in range(0, len(v), int(a[0]))] if a else [v],
     "unique": lambda v, *a: list(dict.fromkeys(v)) if isinstance(v, list) else v,
-    "map": lambda v, *a: [i.get(a[0]) if isinstance(i, dict) else getattr(i, a[0], None) for i in v] if a and isinstance(v, list) else v,
+    "map": lambda v, *a: [i.get(a[0]) if isinstance(i, dict) else _attribute(i, str(a[0])) for i in v] if a and isinstance(v, list) else v,
     "filter": lambda v, *a: [i for i in v if i] if isinstance(v, list) else v,
     "column": lambda v, *a: [row.get(a[0]) for row in v if isinstance(row, dict)] if a and isinstance(v, list) else v,
     "number_format": lambda v, *a: _number_format(v, *a),
@@ -2404,7 +2410,7 @@ class Frond:
                 if content.startswith("extends "):
                     # Extends requires source-based execution for block extraction
                     # Reconstruct source from tokens
-                    source = "".join(val for _, val in tokens)
+                    source = token_source(tokens)
                     return self._execute(source, context)
             break
         compiled = self._get_compiled(compile_key, ast)
@@ -2498,7 +2504,97 @@ class Frond:
 
         return blocks
 
-    def _substitute_blocks(self, source: str, blocks: dict, context: dict) -> str:
+    @staticmethod
+    def _new_splice_table() -> dict:
+        """Per-render table of rendered block bodies, keyed by placeholder.
+
+        The placeholder carries a fresh random nonce, so neither template text
+        nor data can name an entry. Entries map placeholder -> (rendered output,
+        the block's own template source).
+        """
+        nonce = secrets.token_hex(8)
+        return {"_nonce": nonce,
+                "_re": re.compile("\x00FROND_BLOCK_" + nonce + "_\\d+\x00")}
+
+    def _render_spliced(self, source: str, rendered: dict, context: dict) -> str:
+        """Render ``source`` whose block bodies were replaced by placeholders.
+
+        ``_substitute_blocks`` renders every block body ONCE and leaves a
+        placeholder in its place; the rendered text is put back here at TOKEN
+        level, as literal TEXT, after the surrounding template source has been
+        tokenized, so block output is never parsed again: a context value such
+        as ``{{7*7}}`` printed inside a block stays literal, exactly as it does
+        in a template without ``extends`` (no template injection through
+        inheritance).
+
+        A ``{% live %}`` region is the exception: its SOURCE is rendered again on
+        every refresh, so a block in one goes in as template source (its own, not
+        its output). Data still never becomes template code, and the refresh shows
+        the block with fresh data.
+
+        A block tag inside a ``{{ }}`` / ``{% %}`` tag would put the output into
+        expression source, so it is refused.
+        """
+        pattern = rendered["_re"]
+        tokens = []
+        # Same region the parser gives a live body: from {% live %} to the
+        # FIRST {% endlive %} (_collect_live_body does not nest).
+        in_live = False
+        for ttype, val in _tokenize(source):
+            if ttype == BLOCK:
+                tag = _tag_name(val)
+                if tag == "live":
+                    in_live = True
+                elif tag == "endlive":
+                    in_live = False
+            if ttype == COMMENT or not pattern.search(val):
+                tokens.append((ttype, val))
+                continue
+            if ttype != TEXT:
+                raise TemplateSyntaxError(
+                    "a {% block %} cannot be placed inside a {{ }} or {% %} tag"
+                )
+            if in_live:
+                tokens.extend(self._live_tokens(val, rendered))
+                continue
+            # One TEXT token per source TEXT token, exactly as the tokenizer
+            # would have produced from the substituted text, so {%- -%} trims
+            # the same text it always did. A run that was only placeholders
+            # for empty output produced no token before, so it produces none.
+            text = pattern.sub(lambda m: rendered[m.group(0)][0], val)
+            if text:
+                tokens.append((TEXT, text))
+        return self._render_tokens(tokens, context)
+
+    @staticmethod
+    def _live_tokens(text: str, rendered: dict) -> list:
+        """The tokens of a live region's text, its blocks as template source."""
+        pattern = rendered["_re"]
+        tokens = []
+        pos = 0
+        for m in pattern.finditer(text):
+            tokens.append((TEXT, text[pos:m.start()]))
+            tokens.extend(_tokenize(rendered[m.group(0)][1]))
+            pos = m.end()
+        tokens.append((TEXT, text[pos:]))
+        for ttype, val in tokens:
+            if ttype in (VAR, BLOCK) and _PARENT_USE_RE.search(val):
+                raise TemplateSyntaxError(
+                    "in a block inside a {% live %} region, use parent() / super() "
+                    "on its own, as {{ parent() }}"
+                )
+        return [token for token in tokens if token != (TEXT, "")]
+
+    @staticmethod
+    def _live_source(source: str, parent_content: str, rendered: dict) -> str:
+        """A block's source with its nested blocks and {{ parent() }} written out."""
+        source = rendered["_re"].sub(lambda m: rendered[m.group(0)][1], source)
+        # The layout's own content has no parent: a parent() in it prints nothing.
+        parent_content = _PARENT_CALL_RE.sub("", parent_content)
+        return _PARENT_CALL_RE.sub(lambda m: parent_content, source)
+
+    def _substitute_blocks(self, source: str, blocks: dict, context: dict,
+                           rendered: dict) -> str:
         """Depth-aware block substitution against ``source`` (typically the
         fully-resolved root template).
 
@@ -2572,7 +2668,7 @@ class Frond:
 
             parent_content = source[content_start:close_match.start()]
             block_source = blocks.get(name, parent_content)
-            resolved_source = engine._substitute_blocks(block_source, blocks, context)
+            resolved_source = engine._substitute_blocks(block_source, blocks, context, rendered)
 
             rendered_parent = None
 
@@ -2588,7 +2684,12 @@ class Frond:
             block_ctx["parent"] = get_parent
             block_ctx["super"] = get_parent
 
-            pieces.append(engine._render_tokens(_tokenize(resolved_source), block_ctx))
+            # The body is rendered here, once; its output goes back in as a
+            # placeholder so the enclosing pass never re-parses it.
+            output = engine._render_spliced(resolved_source, rendered, block_ctx)
+            key = f"\x00FROND_BLOCK_{rendered['_nonce']}_{len(rendered)}\x00"
+            rendered[key] = (output, engine._live_source(resolved_source, parent_content, rendered))
+            pieces.append(key)
             pos = close_match.end()
 
         return "".join(pieces)
@@ -2637,9 +2738,12 @@ class Frond:
         # First pass: depth-aware block substitution (handles a block nested
         # inside another block at ANY level of the chain, including the root
         # itself — see _substitute_blocks).
-        result = self._substitute_blocks(parent_source, child_blocks, context)
-        # Second pass: render remaining tokens (text, vars outside blocks)
-        return self._render_tokens(_tokenize(result), context)
+        rendered = self._new_splice_table()
+        result = self._substitute_blocks(parent_source, child_blocks, context, rendered)
+        # Second pass: render the root's own tokens (text, vars outside
+        # blocks); the already-rendered block output is spliced back in as
+        # literal text and is NOT rendered a second time.
+        return self._render_spliced(result, rendered, context)
 
     def _render_tokens(self, tokens: list, context: dict) -> str:
         """Parse a token list and render it — the entry point for the paths that

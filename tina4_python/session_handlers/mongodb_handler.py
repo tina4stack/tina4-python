@@ -202,20 +202,27 @@ class MongoDBSessionHandler(SessionHandler):
         per-call ``ttl`` wins over the handler default; previously it was accepted
         and then discarded, so ``Session(ttl=60)`` on mongo really gave 3600.
         """
+        self._store(session_id, data, ttl, upsert=True)
+
+    def update(self, session_id: str, data: dict, ttl: int = 0) -> bool:
+        """The same write without the upsert: only a document that is still there."""
+        return self._store(session_id, data, ttl, upsert=False)
+
+    def _store(self, session_id: str, data: dict, ttl: int, upsert: bool) -> bool:
         now = time.time()
         effective_ttl = ttl if ttl > 0 else self._ttl
         expires_at = now + effective_ttl if effective_ttl > 0 else 0
         fields = {"data": data, "expires_at": expires_at, "last_accessed": now}
         if self._use_pymongo:
-            self._collection.update_one(
+            result = self._collection.update_one(
                 {"_id": session_id},
                 {"$set": fields},
-                upsert=True,
+                upsert=upsert,
             )
-        else:
-            self._ensure_connected()
-            ns = f"{self._database}.{self._collection_name}"
-            self._upsert(ns, {"_id": session_id}, {"_id": session_id, **fields})
+            return upsert or result.matched_count > 0
+        self._ensure_connected()
+        ns = f"{self._database}.{self._collection_name}"
+        return self._replace(ns, {"_id": session_id}, {"_id": session_id, **fields}, upsert) > 0
 
     def destroy(self, session_id: str):
         """Delete a session."""
@@ -345,13 +352,15 @@ class MongoDBSessionHandler(SessionHandler):
         docs = result.get("cursor", {}).get("firstBatch", [])
         return docs[0] if docs else None
 
-    def _upsert(self, namespace: str, filter_doc: dict, doc: dict):
+    def _replace(self, namespace: str, filter_doc: dict, doc: dict, upsert: bool) -> int:
+        """Replace one document; how many the server matched (or inserted)."""
         parts = namespace.split(".", 1)
-        self._command({
+        reply = self._command({
             "update": parts[1],
-            "updates": [{"q": filter_doc, "u": doc, "upsert": True}],
+            "updates": [{"q": filter_doc, "u": doc, "upsert": upsert}],
             "$db": parts[0],
         })
+        return int(reply.get("n") or 0)
 
     def _delete_one(self, namespace: str, filter_doc: dict):
         parts = namespace.split(".", 1)

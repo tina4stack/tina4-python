@@ -14,6 +14,8 @@ Mutation proof: revert ``_sandbox_expr_ok`` (or any of its call sites) and each
 assertion below goes red.
 """
 
+import pytest
+
 from tina4_python.frond.engine import Frond
 
 
@@ -32,6 +34,39 @@ def test_dunder_attribute_walk_is_blocked():
     out = e.render_string(src, {"user": "bob"})
     assert out == ""
     assert "class" not in out and "str" not in out
+
+
+class _Account:
+    def __init__(self):
+        self.owner = "bob"
+
+    def label(self):
+        return "account"
+
+
+@pytest.mark.parametrize("source", [
+    "{{ helper.__globals__ }}",
+    "{{ helper.__globals__.get('SECRET') }}",
+    "{{ helper.__globals__['SECRET'] }}",
+    "{{ account.__class__ }}",
+    "{{ account.__getattribute__('owner') }}",
+    "{{ [helper]|map('__globals__')|first }}",
+    "{% for k in helper.__globals__ %}{{ k }}{% endfor %}",
+    "{% set g = helper.__globals__ %}{{ g }}",
+])
+def test_dunder_attributes_are_refused_without_the_sandbox(source, tmp_path):
+    """One function in the context used to be a way to the whole program."""
+    context = {"helper": test_dunder_attribute_walk_is_blocked, "account": _Account()}
+    (tmp_path / "page.twig").write_text(source, encoding="utf-8")
+    engine = Frond(template_dir=str(tmp_path))
+    assert engine.render_string(source, context) == ""
+    assert engine.render("page.twig", context) == ""  # the compiled path
+
+
+def test_ordinary_attributes_methods_and_dunder_dict_keys_still_resolve():
+    context = {"account": _Account(), "row": {"__v": 3}, "none": None}
+    source = "{{ account.owner }}|{{ account.label }}|{{ account.label() }}|{{ row.__v }}|{{ none.x }}|{{ [account]|map('owner')|first }}"
+    assert Frond().render_string(source, context) == "bob|account|account|3||bob"
 
 
 def test_set_cannot_smuggle_a_blocked_variable():
