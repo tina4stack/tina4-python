@@ -13,12 +13,20 @@ authority for shipped versions.
 
 ### Security
 
+- **What a block prints is text, never template code.** In a template with `{% extends %}` the output of every block was rendered a second time, so a visitor's text holding `{{ ... }}` ran as a template, and in Python that could reach the operating system. A block is rendered once now, and its output goes into the page as it is. If you update for one thing, update for this.
+- Templates refuse names that start with two underscores (`__globals__`, `__class__`) on any object, in the sandbox and out of it.
 - **Mail refuses a line break in an address, a header name or value, the reply-to, the subject, the from name or an attachment name.** The standard library already refused these, in its own words and differently between versions; the rule and the message are now the same in all four frameworks. The send returns a failure naming the field, before it connects. A header value may still be folded: a line break, then a space or tab, then more text.
 - **A logout can no longer be undone.** A request that was saving the session when another one logged out wrote the deleted session back, so a copied cookie stayed signed in. A save now writes a stored session only while the store still holds it, on every store.
 - **Login guards you copied from our docs need one more check.** The guards in the documentation accepted any valid token, and the form token a public page carries is one, so a visitor could pass them. The docs, the example app and the skills now check `is_identity_payload(payload)`. The built-in guards always refused it.
 
+### Fixed
+
+- `{% raw %}` text stays raw when an extending template comes from the cache and when a live region refreshes. A block inside a `{% live %}` region refreshes with fresh data; it used to stay as it was first shown.
+
 ### Upgrading
 
+- A page that printed template code from its data through a block, on purpose, prints it as text now. Render such text with `render_string` yourself, and only when you wrote it.
+- A `{% block %}` written inside a `{{ }}` or `{% %}` tag is an error.
 - Log out with `destroy()`. Our examples used `clear`, which empties the session and leaves it alive.
 - A session handler of your own works as before. Give it `update(id, data, ttl)`, which writes only a session that is still stored and answers whether it did, and a logout holds there too.
 - If you wrote your own login guard with `valid_token()`, add the identity check above.
