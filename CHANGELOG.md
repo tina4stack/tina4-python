@@ -9,6 +9,12 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## 3.13.173 - 2026-12-21
+
+### Security
+
+- **Mail refuses a line break in an address, a header name or value, the reply-to, the subject, the from name or an attachment name.** The standard library already refused these, in its own words and differently between versions; the rule and the message are now the same in all four frameworks. The send returns a failure naming the field, before it connects. A header value may still be folded: a line break, then a space or tab, then more text.
+
 ## 3.13.172 - 2026-12-18
 
 ### Breaking: a middleware class without a hook stops the boot (ADR-0123)
