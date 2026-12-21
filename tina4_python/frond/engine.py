@@ -2589,6 +2589,8 @@ class Frond:
     def _live_source(source: str, parent_content: str, rendered: dict) -> str:
         """A block's source with its nested blocks and {{ parent() }} written out."""
         source = rendered["_re"].sub(lambda m: rendered[m.group(0)][1], source)
+        # The layout's own content has no parent: a parent() in it prints nothing.
+        parent_content = _PARENT_CALL_RE.sub("", parent_content)
         return _PARENT_CALL_RE.sub(lambda m: parent_content, source)
 
     def _substitute_blocks(self, source: str, blocks: dict, context: dict,
