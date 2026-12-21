@@ -131,33 +131,42 @@ def _find_line_break(subject, from_address, from_name, recipients, reply_to, hea
     they may be folded: a line break, then spaces or tabs, then more text.
     Addresses also reach SMTP commands and are never folded.
     """
-    def breaks(value):
-        return value is not None and any(c in str(value) for c in "\r\n")
+    for label, value, may_fold in _mail_fields(
+            subject, from_address, from_name, recipients, reply_to, headers, attachments):
+        if value is None:
+            continue
+        text = _FOLD.sub(" ", str(value)) if may_fold else str(value)
+        if "\r" in text or "\n" in text:
+            return label
+    return None
 
-    def breaks_unfolded(value):
-        return value is not None and breaks(_FOLD.sub(" ", str(value)))
 
-    if breaks(from_address):
-        return "the from address"
-    if breaks_unfolded(from_name):
-        return "the from name"
-    if breaks_unfolded(subject):
-        return "the subject"
-    if any(breaks(recipient) for recipient in recipients):
-        return "a recipient address"
-    if breaks_unfolded(reply_to):
-        return "the reply-to address"
+def _mail_fields(subject, from_address, from_name, recipients, reply_to, headers, attachments):
+    """Every value send() writes into a header or an SMTP command: its name in a
+    refusal, the value, and whether it may be folded."""
+    yield "the from address", from_address, False
+    yield "the from name", from_name, True
+    yield "the subject", subject, True
+    for recipient in recipients:
+        yield "a recipient address", recipient, False
+    yield "the reply-to address", reply_to, True
     for name, value in (headers or {}).items():
-        if breaks(name):
-            return "a header name"
-        if breaks_unfolded(value):
-            return f"the {name} header"
+        yield "a header name", name, False
+        yield f"the {name} header", value, True
     for attachment in attachments or []:
         parts = ([attachment.get("filename"), attachment.get("mime")] if isinstance(attachment, dict)
                  else [os.path.basename(str(attachment))])
-        if any(breaks(part) for part in parts):
-            return "an attachment file name or type"
-    return None
+        for part in parts:
+            yield "an attachment file name or type", part, False
+
+
+def _redirected(to_list, cc_list, bcc_list, headers):
+    """The recipients and headers after TINA4_MAIL_REDIRECT_TO, unchanged without it."""
+    redirect_to = _parse_mail_redirect_list(os.environ.get("TINA4_MAIL_REDIRECT_TO", ""))
+    if not redirect_to:
+        return to_list, cc_list, bcc_list, headers
+    original_to = ", ".join(to_list + cc_list + bcc_list)
+    return redirect_to, [], [], {**(headers or {}), "X-Tina4-Original-To": original_to}
 
 
 def _parse_mail_redirect_list(raw: str) -> list[str]:
@@ -374,14 +383,7 @@ class Messenger:
         # attachments are untouched; send()'s return shape is unchanged. Read
         # fresh per call, matching _should_capture()'s own env-read style.
         original_recipients = to_list + cc_list + bcc_list
-        redirect_to = _parse_mail_redirect_list(os.environ.get("TINA4_MAIL_REDIRECT_TO", ""))
-        if redirect_to:
-            original_to = ", ".join(to_list + cc_list + bcc_list)
-            to_list = redirect_to
-            cc_list = []
-            bcc_list = []
-            headers = dict(headers or {})
-            headers["X-Tina4-Original-To"] = original_to
+        to_list, cc_list, bcc_list, headers = _redirected(to_list, cc_list, bcc_list, headers)
 
         line_break = _find_line_break(
             subject, self.from_address, self.from_name,
