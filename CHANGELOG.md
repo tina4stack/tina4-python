@@ -9,6 +9,13 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## Unreleased
+
+### Fixed
+
+- The consumer `tina4python generate queue` writes stops when its service stops. It wrapped `Queue.consume()`, which never returns, so `runner.stop()` waited out its five-second join and left the thread polling the queue. It now takes one job at a time with `pop()` and returns once `context.stop_event` is set, waking at once when it is idle. Existing consumer files are not rewritten: generate a new one or copy the loop across.
+- `generate queue` no longer says `tina4 serve` runs the consumer: nothing starts `src/services` on serve. The step now reads `Run the worker: tina4python queue work <topic>`.
+
 ## 3.13.173 - 2026-12-21
 
 ### Security
