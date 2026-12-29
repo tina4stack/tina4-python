@@ -25,7 +25,8 @@ that skips (or runs nothing) fails.
       (WSL has 5432 busy, so its postgres host-less cases skip there; CI asserts every
       default port is free first)
 - [x] graph connect-timeout + Arango bound: 3 passed (WSL)
-- [ ] CI run on the PR
+- [x] CI on PR #446 at 4c062cdb (run 52616769430): test 4 split groups 2753/2753/2753/2751 passed, 0 skipped;
+      mongo 8 65 + 20, zero-dep 159 + 9, firebird 244, isolated 325, graph 35, non-linux 1 + 1; all 0 skipped
 
 ## Bugs
 - [x] test_db_concurrency lock-holder race: the slow request could start before the holder
@@ -34,6 +35,7 @@ that skips (or runs nothing) fails.
       fail); parametrised to postgres only
 
 ## Commits
-- (filled in on push)
+- c612c0c3  ci: run every test somewhere and fail any leg that skips
+- 4c062cdb  ci: keep the host-less Firebird redaction cases out of the firebird job
 
-## Status: In Progress
+## Status: Complete (PR #446, awaiting review)
