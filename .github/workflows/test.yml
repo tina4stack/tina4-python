@@ -436,8 +436,10 @@ jobs:
       # and grant it explicitly, as root, once the server is healthy.
       - name: Create additional MySQL database (tina4)
         run: |
+          # The service container, not the mysql-notls one started above (same image).
+          mysql_service="$(docker ps --filter ancestor=mysql:8 --format '{{.ID}} {{.Names}}' | grep -v ' mysql-notls$' | cut -d' ' -f1)"
           for i in $(seq 1 30); do
-            if docker exec "$(docker ps -qf ancestor=mysql:8)" mysql -uroot -ptina4 \
+            if docker exec "$mysql_service" mysql -uroot -ptina4 \
                  -e "CREATE DATABASE IF NOT EXISTS tina4; GRANT ALL PRIVILEGES ON tina4.* TO 'tina4'@'%'; FLUSH PRIVILEGES;" 2>/dev/null; then
               echo "tina4 database ready"; exit 0
             fi
