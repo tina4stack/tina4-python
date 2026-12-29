@@ -24,8 +24,8 @@ real Redis. Test-only change; no framework code moves.
 - [x] `test_ws_backplane_threading.py`: 2 -> 2
 
 ## Bugs
-- [ ] `TestSSEHardening` (2 tests) models a client disconnect as `CancelledError` raised by the source. Reading the code (not yet reproduced), on the built-in server a disconnect surfaces as a write error from `drain()`, which `_send_stream_response` would log as a source error without `aclose()`ing the source. A real rewrite needs a real server and a decision on what a disconnect should do there.
-- [ ] `tests/test_smoke.py` and `tests/test_websocket_frame_limit.py` still feed frames into a bare `StreamReader` (outside this task's file list).
+- [x] `TestSSEHardening` (2 tests) models a client disconnect as `CancelledError` raised by the source. Reading the code (not yet reproduced), on the built-in server a disconnect surfaces as a write error from `drain()`, which `_send_stream_response` would log as a source error without `aclose()`ing the source. A real rewrite needs a real server and a decision on what a disconnect should do there. Done on branch `fix/sse-client-disconnect` (from v3): it found real defects and fixes them; `TestSSEHardening` is replaced by `tests/test_sse_real_server.py`.
+- [x] `tests/test_smoke.py` and `tests/test_websocket_frame_limit.py` fed frames into a bare `StreamReader`: now sent over a real socket to a real Tina4 `WebSocketServer` (branch `tests/websocket-frames-real-sockets`, stacked on this one). `Client`/`Clients`/`client_frame` moved to `conftest.py` beside `WsPeer`, plus a `ws_echo_server` fixture.
 
 ## Commits
 - 5a654308  tests: drive websocket tests over real sockets (the five WS files: 151 -> 155 passed on Windows 11, Python 3.13.10, real Redis 7; mutation-proved)
