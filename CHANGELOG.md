@@ -9,6 +9,14 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## Unreleased
+
+### Fixed
+
+- **A streamed (SSE) response notices its client leaving.** Neither server told a `response.stream()` generator that the client had gone. Under uvicorn a ticking generator ran on forever after the tab closed, and one that produced faster than the client read spun the event loop until the process was killed. An idle generator, waiting for its next event, was never closed on either server, so its `finally` never ran. Now the stream listens for the disconnect: the generator is stopped and closed at once, its `finally` runs, and the server goes on serving.
+- A client leaving a stream is logged at DEBUG as `SSE/stream client disconnected`. On the built-in server it used to be an ERROR, `SSE/stream source error: Connection lost`, which blamed the generator. A generator that really raises is still an ERROR `SSE/stream source error`.
+- The built-in server's ASGI `receive()` now does what the ASGI spec says after the request body: it waits, and answers `http.disconnect` when the client closes. Only a streamed response asks for it.
+
 ## 3.13.173 - 2026-12-21
 
 ### Security

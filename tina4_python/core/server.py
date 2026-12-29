@@ -3730,10 +3730,20 @@ async def app(scope: dict, receive, send):
 
     # Streaming responses bypass ETag/compression — send immediately.
     if getattr(response, "_is_streaming", False):
-        await _send_stream_response(send, response)
+        await _send_stream_response(send, response, receive)
         return
 
     await _send_buffered_response(request, response, send)
+
+
+async def _wait_for_client_to_close(reader) -> None:
+    """Return when the client closes (EOF) or drops (reset) its side of the
+    socket. Whatever else it sends is discarded."""
+    try:
+        while await reader.read(65536):
+            pass
+    except (ConnectionError, OSError):
+        pass
 
 
 async def _handle_lifespan(receive, send):
@@ -3845,9 +3855,21 @@ async def _read_bounded_body(scope, receive, send, body_limit: _BodyLimit):
     return b"".join(chunks)
 
 
-async def _send_stream_response(send, response):
+class _StreamClientGone(Exception):
+    """A streamed response's write failed because the client has gone."""
+
+
+async def _send_stream_response(send, response, receive=None):
     """A streaming response: send the headers, stream the source chunks, then a
-    final empty body. Bypasses ETag/compression."""
+    final empty body. Bypasses ETag/compression.
+
+    The client can leave at any moment (a closed tab, a dropped network). The
+    server says so through ``receive()`` - after the body, ASGI's receive waits
+    and then answers ``http.disconnect`` - or by a write failing. Either way the
+    source is stopped and closed, so its ``finally`` runs at once, including a
+    generator that is idle waiting for its next event. A client leaving is
+    normal: it is logged at DEBUG, never as a source error.
+    """
     stream_headers = [(b"content-type", response.content_type.encode())]
     for name, value in response._headers:
         stream_headers.append((name.lower().encode(), value.encode()))
@@ -3858,34 +3880,90 @@ async def _send_stream_response(send, response):
     await send({"type": "http.response.start", "status": response.status_code, "headers": stream_headers})
 
     source = response._stream_source
+    pump = asyncio.ensure_future(_pump_stream(send, source))
+    watch = asyncio.ensure_future(_wait_for_disconnect(receive))
+    ended = False
+    try:
+        done, _ = await asyncio.wait({pump, watch}, return_when=asyncio.FIRST_COMPLETED)
+        ended = pump in done and pump.result()
+    finally:
+        # Every way out - the source ran out, the client left, or the server
+        # cancelled the request (cancellation is re-raised, never swallowed) -
+        # stops both tasks and closes the source.
+        pump.cancel()
+        watch.cancel()
+        await asyncio.gather(pump, watch, return_exceptions=True)
+        await _close_stream_source(source)
+
+    if not ended:
+        Log.debug("SSE/stream client disconnected")
+        return
+    try:
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+    except OSError as exc:
+        Log.debug(f"SSE/stream client disconnected: {type(exc).__name__}: {exc}")
+
+
+async def _pump_stream(send, source) -> bool:
+    """Send every chunk of the source. True when it ran out (or raised, which is
+    logged), False when a write failed because the client has gone."""
+
+    async def deliver(chunk):
+        if isinstance(chunk, str):
+            chunk = chunk.encode()
+        try:
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        except OSError as exc:
+            raise _StreamClientGone() from exc
+        # Yield to the loop after every chunk. A send() can return without
+        # suspending (uvicorn's does for a client that has gone), so a source
+        # that never awaits would otherwise spin here forever, starving the
+        # loop - and the watcher that would notice the client left.
+        await asyncio.sleep(0)
+
     try:
         if hasattr(source, "__aiter__"):
             async for chunk in source:
-                if isinstance(chunk, str):
-                    chunk = chunk.encode()
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await deliver(chunk)
         elif hasattr(source, "__iter__"):
             for chunk in source:
-                if isinstance(chunk, str):
-                    chunk = chunk.encode()
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                await asyncio.sleep(0)  # yield control
-    except asyncio.CancelledError:
-        # Client disconnected mid-stream. Close the source if it supports it
-        # (best-effort) then re-raise — cancellation must never be swallowed.
-        aclose = getattr(source, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except Exception:
-                pass
-        raise
+                await deliver(chunk)
+    except _StreamClientGone:
+        return False
     except Exception as exc:
-        # The generator itself raised mid-stream. Log and stop cleanly — fall
+        # The generator itself raised mid-stream. Log and stop cleanly - fall
         # through to the final empty-body send rather than crashing the worker.
         Log.error(f"SSE/stream source error: {exc}")
+    return True
 
-    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+async def _wait_for_disconnect(receive) -> None:
+    """Return once the server reports the client has gone.
+
+    After the request body, an ASGI receive() blocks until it can answer
+    http.disconnect. A server that answers anything else cannot tell us, so this
+    waits until it is cancelled and a failed write is the only signal left.
+    """
+    if receive is not None:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            return
+    await asyncio.get_running_loop().create_future()
+
+
+async def _close_stream_source(source) -> None:
+    """Close the source best-effort, so its ``finally`` runs now. A source that
+    already ran out (or raised) is closed already, and closing it is a no-op."""
+    try:
+        aclose = getattr(source, "aclose", None)
+        if aclose is not None:
+            await aclose()
+            return
+        close = getattr(source, "close", None)
+        if close is not None:
+            close()
+    except Exception as exc:  # noqa: BLE001 - cleanup must never fail the request
+        Log.debug(f"SSE/stream source close failed: {type(exc).__name__}: {exc}")
 
 
 #: A file response is buffered only when compression needs the bytes: the
@@ -5072,8 +5150,19 @@ def run(host: str | None = None, port: int | None = None, no_browser: bool = Fal
             resp_headers = []
             resp_body = b""
 
+            body_delivered = False
+
             async def receive():
-                return {"type": "http.request", "body": body, "more_body": False}
+                # ASGI: the body once, then wait until the client goes. Only a
+                # streamed response asks a second time, and a streamed response
+                # closes the connection when it ends, so nothing read here
+                # belonged to a later request.
+                nonlocal body_delivered
+                if not body_delivered:
+                    body_delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                await _wait_for_client_to_close(reader)
+                return {"type": "http.disconnect"}
 
             _headers_sent = False
             _refused = False
