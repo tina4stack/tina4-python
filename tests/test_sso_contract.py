@@ -117,7 +117,10 @@ def browser_code(login_url, callback):
     return {key: values[0] for key, values in parse_qs(urlparse(stopper.location).query).items()}
 
 
-@pytest.mark.skipif(not os.environ.get("TINA4_REQUIRE_OIDC"), reason="[needs:oidc] real OIDC gate runs on the lab (TINA4_REQUIRE_OIDC)")
+# The oidc mark sends this case to CI's isolated job, which starts Keycloak
+# with the lab's tina4-contract realm; the main job deselects it.
+@pytest.mark.oidc
+@pytest.mark.skipif(not os.environ.get("TINA4_REQUIRE_OIDC"), reason="[needs:oidc] real OIDC gate runs with Keycloak (TINA4_REQUIRE_OIDC)")
 def test_real_oidc_pkce_callback_session_refresh_and_logout():
     value = Sso.from_issuer(**options())
     with tempfile.TemporaryDirectory() as directory:

@@ -528,7 +528,34 @@ def _runs_live_odbc(item) -> bool:
     return bool(callspec) and "odbc" in _re.split(r"[-\[\]]", callspec.id)
 
 
+def _runs_live_firebird(item) -> bool:
+    """A case that needs a live Firebird, so CI runs it in the firebird job.
+
+    Three shapes cover every Firebird case in the suite: an explicit
+    ``@pytest.mark.firebird``; an engine-matrix case whose parameter id names
+    the firebird engine; and a ``skipif`` whose reason carries the
+    ``[needs:firebird]`` tag. The reason is read whether or not the condition
+    holds, so a case carries the mark in the run that skips it AND in the run
+    that provisions Firebird. A case this misses would skip in the main job,
+    whose zero-skip guard then fails the run.
+    """
+    if item.get_closest_marker("firebird") is not None:
+        return True
+    callspec = getattr(item, "callspec", None)
+    if callspec and "firebird" in _re.split(r"[-\[\]]", callspec.id):
+        return True
+    return any("[needs:firebird]" in str(mark.kwargs.get("reason", ""))
+               for mark in item.iter_markers("skipif"))
+
+
 def pytest_collection_modifyitems(config, items):
+    # The main CI job deselects these (-m "not firebird") and the firebird job
+    # selects them (-m firebird), so every Firebird case runs exactly once in CI
+    # and neither job reports it as skipped.
+    firebird = pytest.mark.firebird
+    for item in items:
+        if _runs_live_firebird(item):
+            item.add_marker(firebird)
     reason = _odbc_driver_missing_reason()
     if reason:
         skip = pytest.mark.skip(reason=reason)

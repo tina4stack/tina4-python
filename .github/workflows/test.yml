@@ -420,10 +420,22 @@ jobs:
       # this job does not provision, so here they would only skip. They are
       # deselected below and run in the `graph` job instead. Say so in the run
       # summary, with the count, so the relocation is never silent.
-      - name: Graph live cases run in the graph job
+      #
+      # The same holds for every other case this job cannot give what it needs.
+      # Each carries a marker (pyproject.toml), is DESELECTED here, and is
+      # selected by the job that provides it, so every case runs somewhere and no
+      # job reports a skip:
+      #   firebird       -> the firebird job (live Firebird 5.0.2)
+      #   default_ports  -> the isolated job (no service container on any default port)
+      #   oidc           -> the isolated job (Keycloak with the tina4-contract realm)
+      #   non_linux      -> the non-linux job (Windows + macOS)
+      #   ultipa_lab     -> the lab only: Ultipa CE's licence forbids hosted CI
+      - name: Cases relocated to other jobs
         run: |
-          n=$(uv run pytest tests/test_graph.py -m graph_live --collect-only -q -p no:cacheprovider | grep -c '::')
-          echo "::notice title=Graph live cases relocated::${n} graph_live cases are deselected here and run in the graph job"
+          for mark in graph_live firebird default_ports oidc non_linux ultipa_lab; do
+            n=$(uv run pytest tests/ -m "$mark" --collect-only -q -p no:cacheprovider | grep -c '::' || true)
+            echo "::notice title=Relocated ($mark)::${n} cases are deselected here and run in the job that provides them"
+          done
 
       # ADR-0054: the framework owns only the handoff. CI installs the released
       # native engine above and proves that boundary instead of excluding it.
@@ -441,13 +453,20 @@ jobs:
         # TRIAL (tina4-python#170): the http-hardening file is NO LONGER --ignored --
         # runners moved 2->4 vCPU so the original deadlock trigger is gone; if this
         # stays green across several runs the mitigation is retired.
+        # Every group must also report 0 skipped (scripts/assert_no_skips.py):
+        # pytest's exit code is 0 when a case skips, so without that check a
+        # skip is a green test nobody ran.
         run: |
+          set -o pipefail
           uv pip install pytest-timeout pytest-split
           overall=0
           for g in 1 2 3 4; do
             echo "::group::pytest split group $g/4"
-            uv run pytest tests/ -m "not graph_live" \
-              --splits 4 --group "$g" -v --timeout=180 --timeout-method=signal -rfE || overall=1
+            uv run pytest tests/ \
+              -m "not graph_live and not firebird and not default_ports and not oidc and not non_linux and not ultipa_lab" \
+              --splits 4 --group "$g" -v --timeout=180 --timeout-method=signal -rfEs \
+              2>&1 | tee "$RUNNER_TEMP/group-$g.log" || overall=1
+            python scripts/assert_no_skips.py "split group $g/4" "$RUNNER_TEMP/group-$g.log" --min-passed 1000 || overall=1
             echo "::endgroup::"
           done
           exit $overall
@@ -460,8 +479,13 @@ jobs:
           TINA4_MONGO_URI: mongodb://127.0.0.1:27018
           TINA4_SESSION_MONGO_URI: mongodb://127.0.0.1:27018
         run: |
-          uv run pytest -v tests/test_mongo_wire_bson_types.py tests/test_session_zero_dependency_fallback.py tests/test_session_ttl_contract.py tests/test_session_expiry_contract.py tests/test_cache_null_round_trip.py tests/test_docstore_substitutability.py tests/test_queue_mongo_retry_and_purge.py tests/test_mongo_sql_fail_closed.py
-          uv run pytest -v tests/test_session_handlers.py tests/test_cache_backends.py -k mongo
+          set -o pipefail
+          uv run pytest -v -rs tests/test_mongo_wire_bson_types.py tests/test_session_zero_dependency_fallback.py tests/test_session_ttl_contract.py tests/test_session_expiry_contract.py tests/test_cache_null_round_trip.py tests/test_docstore_substitutability.py tests/test_queue_mongo_retry_and_purge.py tests/test_mongo_sql_fail_closed.py \
+            2>&1 | tee "$RUNNER_TEMP/mongo8.log"
+          python scripts/assert_no_skips.py "mongo 8 replica set" "$RUNNER_TEMP/mongo8.log" --min-passed 50
+          uv run pytest -v -rs tests/test_session_handlers.py tests/test_cache_backends.py -k mongo \
+            2>&1 | tee "$RUNNER_TEMP/mongo8-k.log"
+          python scripts/assert_no_skips.py "mongo 8 replica set (-k mongo)" "$RUNNER_TEMP/mongo8-k.log" --min-passed 10
 
       # ADR-0024 rule 4: the ZERO-DEPENDENCY default counts double, because it
       # is the provider every developer starts on. `uv sync --extra test`
@@ -488,7 +512,14 @@ jobs:
               sys.exit('redis driver still importable - this leg would prove nothing')
           print('confirmed: redis driver absent, raw RESP is the only transport')
           "
+          # The four [driver] cases of test_cache_clear_invalidates.py need the
+          # driver this leg removed: they are DESELECTED (they run in the main
+          # suite above, where the driver is installed), so nothing here skips.
           uv run pytest -v \
+            --deselect "tests/test_cache_clear_invalidates.py::test_clear_on_the_raw_resp_transport_is_not_a_no_op[driver]" \
+            --deselect "tests/test_cache_clear_invalidates.py::test_clear_removes_entries_written_by_another_instance[driver]" \
+            --deselect "tests/test_cache_clear_invalidates.py::test_clear_leaves_another_tenants_keys_untouched[driver]" \
+            --deselect "tests/test_cache_clear_invalidates.py::test_stats_reports_a_real_size_on_both_transports[driver]" \
             tests/test_cache_clear_invalidates.py \
             tests/test_cache_key_database_identity.py \
             tests/test_cache_provider_selection.py \
@@ -507,26 +538,14 @@ jobs:
           # The zero-dep failure mode is the mirror image and just as quiet: if
           # redis were UNREACHABLE, every redis test would skip, nothing would
           # fail, and this leg would report success having exercised nothing at
-          # all. So require BOTH a real floor of passing tests AND exactly the
-          # driver-variant skips - no more, no less.
-          python - <<'PY'
-          import re, sys
-          out = open("/tmp/zerodep.txt").read()
-          m = re.search(r"(\d+) passed(?:, (\d+) skipped)?", out)
-          if not m:
-              sys.exit("no pytest summary found - the leg proved nothing")
-          passed, skipped = int(m.group(1)), int(m.group(2) or 0)
-          # The 4 driver-parametrised cases in test_cache_clear_invalidates.py are
-          # the ONLY things allowed to skip here.
-          if skipped != 4:
-              sys.exit(f"expected exactly 4 driver-variant skips, got {skipped}. "
-                       "More means real tests skipped silently (an unreachable "
-                       "service); fewer means the driver is still present.")
-          if passed < 140:
-              sys.exit(f"only {passed} tests passed on the zero-dependency path; "
-                       "expected 140+. The leg ran but exercised almost nothing.")
-          print(f"zero-dependency leg exercised {passed} passing tests, {skipped} driver-variant skips")
-          PY
+          # all. So require BOTH a real floor of passing tests AND zero skips:
+          # the driver variants are deselected above, so any skip here is a real
+          # test that did not run.
+          python scripts/assert_no_skips.py "zero-dependency cache leg" /tmp/zerodep.txt --min-passed 140
+          # pytest ignores a --deselect id that matches nothing, so a renamed
+          # case would come back as a skip; prove the four were deselected.
+          grep -qE "\b4 deselected" /tmp/zerodep.txt || {
+            echo "::error::the [driver] cases were not deselected - check the --deselect node ids"; exit 1; }
           # The swallowed-error warning on the raw transport, with the driver
           # really absent. Its driver variants run in the main job; they are
           # deselected here (not skipped), so this leg must report 0 skipped.
@@ -548,16 +567,13 @@ jobs:
   # Firebird 5.0.2 runs ONLY in this dedicated job (parity with the PHP, Ruby and
   # Node firebird jobs). The main `test` job deliberately does NOT provision
   # Firebird: under the full multi-service load it intermittently hung a Firebird
-  # DDL on GitHub's runners. Firebird-conditioned cases in the main suite skip
-  # green (Firebird is outside the REQUIRE_SERVICES gate); this dedicated job is
-  # the NO-SILENT-SKIP guard focused on the two files where two real
-  # bugs (identifier folding, primary_key hardcoded false) previously reached
-  # production - PHP, Ruby and Node each already run a dedicated Firebird job,
-  # so Python keeps its twin rather than relying solely on the main job. It
-  # stands up a REAL Firebird, installs firebird-driver against libfbclient, and
-  # RUNS the live tests: an unset URL, an unreachable server or a missing driver
-  # fails the job instead of leaving it green. This is the Python twin of Ruby's
-  # `fb`-gem guard and PHP's `php -m | grep interbase` teeth.
+  # DDL on GitHub's runners. The main job DESELECTS every Firebird case (the
+  # `firebird` marker, tests/conftest.py) and this job SELECTS exactly those, so
+  # each runs once in CI and neither job reports a skip. It stands up a REAL
+  # Firebird, installs firebird-driver against libfbclient, and RUNS the cases:
+  # an unset URL, an unreachable server or a missing driver fails the job
+  # instead of leaving it green. This is the Python twin of Ruby's `fb`-gem
+  # guard and PHP's `php -m | grep interbase` teeth.
   firebird:
     runs-on: ubuntu-latest
     env:
@@ -598,8 +614,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The test extra (firebird-driver included): the job runs every
+      # Firebird-marked case in the suite, and those import what the suite does.
       - name: Install dependencies (incl. firebird-driver)
-        run: pip install uv && uv sync && uv pip install firebird-driver
+        run: pip install uv && uv sync --extra test && uv pip install pytest-timeout
 
       # PROVE the driver imports AND finds libfbclient. An ImportError or a
       # missing client library here FAILS the job - it must never degrade the
@@ -608,66 +626,27 @@ jobs:
         run: |
           uv run python -c "import firebird.driver as d; print('firebird-driver', d.__name__, 'imported OK')"
 
-      # The identifier-folding + primary-key regression file: pure-logic cases
-      # plus live ones. Assert cases actually RAN and none skipped, so a broken
-      # URL or driver cannot hide behind pytest's green skip. pytest's own
-      # non-zero exit (with pipefail) covers failures; what a plain exit code
-      # CANNOT distinguish is "all passed" from "all skipped" or "collected 0".
+      # EVERY Firebird case in the suite, in one run: the `firebird` marker
+      # (tests/conftest.py applies it to [firebird] engine cases, [needs:firebird]
+      # skipifs and @pytest.mark.firebird) is what the main job deselects, so this
+      # selection is exactly what the main job hands over. It replaces four
+      # per-file steps that between them ran ~25 of the ~250 Firebird cases;
+      # the rest skipped in the main job and ran nowhere in CI.
       #
-      # Pin the INVARIANT (>= 1 passed, 0 skipped), NOT a literal total: a guard
-      # written as `grep "10 passed"` goes red the day someone adds an 11th case,
-      # which is exactly how the Node Firebird guard broke on a fully passing run.
-      - name: Run Firebird identifier + primary-key tests (no-silent-skip guard)
+      # scripts/assert_no_skips.py pins the invariant (a floor of passing cases,
+      # 0 skipped), not a literal total: pytest's exit code cannot tell "all
+      # passed" from "all skipped", and a literal count goes red the day a case
+      # is added.
+      - name: Run every Firebird case (no-silent-skip guard)
+        env:
+          TINA4_REQUIRE_SERVICES: '1'
+          TINA4_NO_BROWSER: 'true'
         run: |
           set -o pipefail
-          out=$(uv run pytest tests/test_firebird_identifier_and_pk.py -v 2>&1 | tee /dev/stderr)
-          printf '%s\n' "$out" | grep -qE "[1-9][0-9]* passed" || {
-            echo "::error::test_firebird_identifier_and_pk reported no passing tests - its live cases did not run."; exit 1; }
-          if printf '%s\n' "$out" | grep -qE "[1-9][0-9]* skipped"; then
-            echo "::error::test_firebird_identifier_and_pk had skipped tests - the live-Firebird coverage did not run."; exit 1
-          fi
-          echo "test_firebird_identifier_and_pk RAN its cases against live Firebird (0 skipped)."
-
-      # ADR-0122: the foreign key contract's Firebird cases (index by default,
-      # index=False, idempotent CREATE INDEX in migrations, no constraint by
-      # default, the constraint opt-in raising, generated migrations). They are
-      # collected only when TINA4_TEST_FIREBIRD_URL is set, so this job is where
-      # they run; assert they ran and none skipped.
-      - name: Run Firebird foreign key contract cases (no-silent-skip guard)
-        run: |
-          set -o pipefail
-          out=$(uv run pytest tests/test_foreign_key_contract.py -k firebird -v 2>&1 | tee /dev/stderr)
-          printf '%s\n' "$out" | grep -qE "[1-9][0-9]* passed" || {
-            echo "::error::foreign key contract reported no passing Firebird cases - they did not run."; exit 1; }
-          if printf '%s\n' "$out" | grep -qE "[1-9][0-9]* skipped"; then
-            echo "::error::foreign key contract skipped Firebird cases - the live coverage did not run."; exit 1
-          fi
-
-      # The get_next_id seed case on Firebird: rows 1..5 exist, the first id must
-      # be 6. Collected only when TINA4_TEST_FIREBIRD_URL is set, so it runs here.
-      - name: Run Firebird next-id seed case (no-silent-skip guard)
-        run: |
-          set -o pipefail
-          out=$(uv run pytest tests/test_nextid_contract.py -k "continues_after and firebird" -v 2>&1 | tee /dev/stderr)
-          printf '%s\n' "$out" | grep -qE "[1-9][0-9]* passed" || {
-            echo "::error::the Firebird next-id seed case did not run."; exit 1; }
-          if printf '%s\n' "$out" | grep -qE "[1-9][0-9]* skipped"; then
-            echo "::error::the Firebird next-id seed case skipped."; exit 1
-          fi
-
-      # The driver-level live class in the shared driver suite. Its gate imports
-      # firebird-driver first (the adapter's own preference order), so with the
-      # driver installed and the server up it must RUN, not skip.
-      - name: Run live Firebird driver tests (no-silent-skip guard)
-        run: |
-          set -o pipefail
-          out=$(uv run pytest "tests/test_database_drivers.py::TestFirebirdLive" -v 2>&1 | tee /dev/stderr)
-          printf '%s\n' "$out" | grep -qE "[1-9][0-9]* passed" || {
-            echo "::error::TestFirebirdLive reported no passing tests - it skipped instead of running."; exit 1; }
-          if printf '%s\n' "$out" | grep -qE "[1-9][0-9]* skipped"; then
-            echo "::error::TestFirebirdLive skipped - the live driver path did not run."; exit 1
-          fi
-          echo "TestFirebirdLive RAN against live Firebird (0 skipped)."
+          files=$(bash scripts/marked_test_files.sh firebird)
+          uv run pytest $files -m firebird -v -rs -p no:cacheprovider --timeout=180 --timeout-method=signal \
+            2>&1 | tee "$RUNNER_TEMP/firebird.log"
+          python scripts/assert_no_skips.py "firebird job" "$RUNNER_TEMP/firebird.log" --min-passed 200
 
       - name: Stop Firebird
         if: always()
@@ -682,9 +661,9 @@ jobs:
   #
   # TINA4_REQUIRE_SERVICES gives the job teeth: every engine URL below is set, so
   # a neo4j/memgraph/arango skip fails the run (tests/conftest.py). The guard step
-  # also fails if any of the three engines passed nothing. Only the Ultipa cases
-  # skip, tagged [needs:ultipa]: the Ultipa community edition ships no image, so
-  # they run on the lab against gqldb (TINA4_TEST_ULTIPA_URL).
+  # also fails on any skip, or if any of the three engines passed nothing. The
+  # Ultipa cases are deselected (ultipa_lab): Ultipa CE's licence forbids hosted
+  # environments, so they run on the lab against gqldb (TINA4_TEST_ULTIPA_URL).
   graph:
     runs-on: ubuntu-latest
 
@@ -747,28 +726,150 @@ jobs:
         run: uv run python -c "import neo4j, arango; print('neo4j', neo4j.__version__, '| python-arango ok')"
 
       # pytest's exit code cannot tell "all passed" from "all skipped", so count
-      # per engine: each of neo4j, memgraph and arango must pass at least one case
-      # and skip none, and every skip in the run must be a [needs:ultipa] one.
+      # per engine: each of neo4j, memgraph and arango must pass at least one
+      # case, and the whole run must skip nothing. The Ultipa cases carry
+      # ultipa_lab and are deselected here: Ultipa CE's licence forbids hosted
+      # environments, GitHub's runners included, so they run on the lab
+      # (TINA4_TEST_ULTIPA_URL, tina4-documentation lab/ultipa) and nowhere else.
       - name: Run the graph contract suite (no-silent-skip guard)
         run: |
           set -o pipefail
-          uv run pytest tests/test_graph.py -v -rs -p no:cacheprovider 2>&1 | tee "$RUNNER_TEMP/graph.log"
+          n=$(uv run pytest tests/test_graph.py -m ultipa_lab --collect-only -q -p no:cacheprovider | grep -c '::' || true)
+          echo "::notice title=Ultipa cases are lab-only::${n} ultipa_lab cases are deselected here (Ultipa CE may not run on hosted CI) and run on the lab"
+          uv run pytest tests/test_graph.py -m "not ultipa_lab" -v -rs -p no:cacheprovider 2>&1 | tee "$RUNNER_TEMP/graph.log"
+          python scripts/assert_no_skips.py "graph job" "$RUNNER_TEMP/graph.log" --min-passed 30
           python3 - "$RUNNER_TEMP/graph.log" <<'PY'
           import re, sys
           log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
           bad = []
           for engine in ("neo4j", "memgraph", "arango"):
               passed = len(re.findall(rf"\[{engine}\] PASSED", log))
-              skipped = len(re.findall(rf"\[{engine}\] SKIPPED", log))
-              print(f"{engine}: {passed} passed, {skipped} skipped")
-              if passed == 0 or skipped:
+              print(f"{engine}: {passed} passed")
+              if passed == 0:
                   bad.append(engine)
-          ultipa = len(re.findall(r"\[ultipa\] SKIPPED", log))
-          print(f"ultipa: {ultipa} skipped, [needs:ultipa] (lab-only)")
-          stray = [l for l in re.findall(r"^SKIPPED .*$", log, re.M) if "[needs:ultipa]" not in l]
-          for line in stray:
-              print(f"::error::untagged or non-Ultipa skip: {line}")
           if bad:
-              print(f"::error::graph engines that did not run every case: {', '.join(bad)}")
-          sys.exit(1 if bad or stray else 0)
+              print(f"::error::graph engines that ran no case: {', '.join(bad)}")
+          sys.exit(1 if bad else 0)
           PY
+
+  # Cases the main job cannot run, for two reasons it cannot fix, run here on a
+  # runner with NO service containers:
+  #
+  #   default_ports - the credential-redaction suite's host-less URLs
+  #     (`scheme://u:pw@/appdb`) dial each scheme's DEFAULT port on localhost
+  #     (3306, 6379, 27017, 5672, 9092, 1883, ...) and need it free for their
+  #     refusing listener. The main job runs a service container on most of
+  #     them, so there these cases could only skip ([needs:free-port=N]).
+  #   oidc - the real OIDC PKCE login, refresh and logout against Keycloak 26.0
+  #     with the tina4-contract realm, the same realm file the lab imports
+  #     (tina4-documentation lab/keycloak), on the lab's port 24125 (not a
+  #     default port of anything above).
+  #
+  # The main job deselects both markers; this job selects exactly them and fails
+  # on any skip.
+  isolated:
+    runs-on: ubuntu-latest
+    env:
+      TINA4_REQUIRE_SERVICES: '1'
+      TINA4_NO_BROWSER: 'true'
+      TINA4_REQUIRE_OIDC: '1'
+      TINA4_TEST_OIDC_ISSUER: http://127.0.0.1:24125/realms/tina4-contract
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The realm lives with the lab, in tina4-documentation; read it from a
+      # pinned commit so a change there cannot move this job unseen.
+      - name: Check out the lab Keycloak realm
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: tina4stack/tina4-documentation
+          ref: a33cddb63f4ba2857bef752cfc95786db9126015
+          path: lab-docs
+          sparse-checkout: lab/keycloak
+          persist-credentials: false
+
+      - name: Start Keycloak 26.0 with the tina4-contract realm (24125)
+        run: |
+          docker run -d --name tina4-keycloak -p 127.0.0.1:24125:8080 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+            -v "$GITHUB_WORKSPACE/lab-docs/lab/keycloak/tina4-contract-realm.json:/opt/keycloak/data/import/tina4-contract-realm.json:ro" \
+            quay.io/keycloak/keycloak:26.0 start-dev --import-realm
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:24125/realms/tina4-contract/.well-known/openid-configuration | grep -q '"issuer"'; then
+              echo "Keycloak realm ready after ${i} attempt(s)"; exit 0
+            fi
+            sleep 2
+          done
+          echo "Keycloak never served the tina4-contract realm"; docker logs tina4-keycloak | tail -60; exit 1
+
+      # Nothing may listen on a default port here, or a host-less case would
+      # dial a real server instead of its refusing listener.
+      - name: Assert every default port is free
+        run: |
+          busy=0
+          for port in 5432 3306 1433 3050 27017 6379 11211 5672 9092 1883 8883 60061 7687 8529; do
+            if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+              echo "::error::port $port is in use on this runner"; busy=1
+            fi
+          done
+          exit $busy
+
+      # libfbclient: the redaction suite's firebird cases load it through
+      # firebird-driver, exactly as the main job does.
+      - name: Install Firebird client library (libfbclient)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends firebird-dev
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install uv && uv sync --extra test --extra graph && uv pip install pytest-timeout
+
+      - name: Run the default-port and OIDC cases (no-silent-skip guard)
+        run: |
+          set -o pipefail
+          files=$(bash scripts/marked_test_files.sh "default_ports or oidc")
+          uv run pytest $files -m "default_ports or oidc" -v -rs -p no:cacheprovider --timeout=180 --timeout-method=signal \
+            2>&1 | tee "$RUNNER_TEMP/isolated.log"
+          python scripts/assert_no_skips.py "isolated job" "$RUNNER_TEMP/isolated.log" --min-passed 150
+          grep -qE "test_real_oidc_pkce_callback_session_refresh_and_logout PASSED" "$RUNNER_TEMP/isolated.log" || {
+            echo "::error::the real OIDC login case did not pass"; exit 1; }
+
+      - name: Stop Keycloak
+        if: always()
+        run: docker rm -f tina4-keycloak || true
+
+  # Cases that need a platform WITHOUT /proc (the non_linux marker): the dev
+  # admin's current-memory figure where neither psutil nor procfs can supply
+  # one. The Linux jobs deselect them; Windows and macOS run them here, each
+  # through its own branch (Windows has no ru_maxrss; macOS reports a peak).
+  non-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      TINA4_NO_BROWSER: 'true'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        shell: bash
+        run: pip install uv && uv sync
+
+      - name: Run the non-Linux cases (no-silent-skip guard)
+        shell: bash
+        run: |
+          set -o pipefail
+          files=$(bash scripts/marked_test_files.sh non_linux)
+          uv run pytest $files -m non_linux -v -rs -p no:cacheprovider 2>&1 | tee non-linux.log
+          python scripts/assert_no_skips.py "non-linux job (${{ matrix.os }})" non-linux.log --min-passed 1
