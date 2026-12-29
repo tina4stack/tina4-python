@@ -24,10 +24,10 @@ real Redis. Test-only change; no framework code moves.
 - [x] `test_ws_backplane_threading.py`: 2 -> 2
 
 ## Bugs
-- [ ] `TestSSEHardening` (2 tests) models a client disconnect as `CancelledError` raised by the source. On the built-in server a disconnect surfaces as a write error from `drain()`, which `_send_stream_response` logs as a source error and never `aclose()`s the source. A real rewrite needs a real server and a decision on what a disconnect should do there.
+- [ ] `TestSSEHardening` (2 tests) models a client disconnect as `CancelledError` raised by the source. Reading the code (not yet reproduced), on the built-in server a disconnect surfaces as a write error from `drain()`, which `_send_stream_response` would log as a source error without `aclose()`ing the source. A real rewrite needs a real server and a decision on what a disconnect should do there.
 - [ ] `tests/test_smoke.py` and `tests/test_websocket_frame_limit.py` still feed frames into a bare `StreamReader` (outside this task's file list).
 
 ## Commits
-- 5a654308  tests: drive websocket tests over real sockets (the five WS files: 151 -> 155 passed on Windows 11, Python 3.12, real Redis 7; mutation-proved)
+- 5a654308  tests: drive websocket tests over real sockets (the five WS files: 151 -> 155 passed on Windows 11, Python 3.13.10, real Redis 7; mutation-proved)
 
 ## Status: In Progress (TestSSEHardening and the two feed_data files are still open)
