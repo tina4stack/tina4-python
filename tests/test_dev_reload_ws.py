@@ -11,8 +11,8 @@ changed module in-process and then broadcasts an instant reload message to
 every browser connected on ``/__dev_reload``. The mtime poll is only a
 fallback. These tests cover both halves:
 
-* ``_api_reload`` invokes the WebSocket broadcast with ``path="/__dev_reload"``
-  and a JSON ``{type, file, mtime}`` payload (CSS vs code distinction).
+* ``_api_reload`` broadcasts a JSON ``{type, file, mtime}`` payload (CSS vs
+  code distinction) to real sockets registered on ``/__dev_reload``.
 * A real browser connecting on ``/__dev_reload`` receives the broadcast
   end-to-end against a live server (no Rust CLI — the POST is issued directly,
   exactly as the CLI watcher does), and the server is not respawned.
@@ -35,85 +35,110 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-# ── Unit: _api_reload broadcasts on /__dev_reload ───────────────────────────
-
-class _Req:
-    def __init__(self, body=None):
-        self.body = body or {}
-        self.params = {}
-
-
-def _resp_factory():
-    captured = []
-
-    def resp(data, code=200):
-        captured.append((data, code))
-        return data
-
-    resp.captured = captured
-    return resp
+# ── _api_reload broadcasts on /__dev_reload ─────────────────────────────────
+#
+# _api_reload runs in-process with a real Request (parsed from a real JSON body
+# by Request.from_scope), a real Response, and the server's real WebSocket
+# manager. The browsers are real WebSocketConnections on real loopback sockets
+# (the `connections` fixture in conftest.py), registered on /__dev_reload, and
+# each test reads the frame the broadcast really wrote. (A stand-in request and a
+# broadcast replaced by a list-appending function used to be used here, so no
+# frame was ever written to a socket.)
 
 
-async def test_api_reload_broadcasts_reload_payload(monkeypatch):
-    """A code change broadcasts type=reload on /__dev_reload with file+mtime."""
+def _reload_request(body: dict):
+    from tina4_python.core.request import Request
+    raw = json.dumps(body).encode()
+    return Request.from_scope({
+        "type": "http", "method": "POST", "path": "/__dev/api/reload",
+        "raw_path": b"/__dev/api/reload", "query_string": b"",
+        "headers": [(b"content-type", b"application/json"),
+                    (b"content-length", str(len(raw)).encode())],
+        "client": ("127.0.0.1", 0),
+    }, body=raw)
+
+
+async def _api_reload_answer(body: dict) -> dict:
+    from tina4_python.core.response import Response
     from tina4_python.dev_admin import _api_reload
-    from tina4_python.core import server
+    result = await _api_reload(_reload_request(body), Response())
+    assert result.status_code == 200
+    return json.loads(result.content)
 
-    sent = []
 
-    async def fake_broadcast(message, exclude=None, path=None):
-        sent.append({"message": message, "path": path})
+@pytest.fixture
+async def dev_reload_browsers(connections):
+    """Opens real browsers on /__dev_reload in the server's own manager and
+    takes them out again when the test ends."""
+    from tina4_python.core.server import _ws_manager
+    opened = []
 
-    monkeypatch.setattr(server._ws_manager, "broadcast", fake_broadcast)
+    async def open_browser(dead=False):
+        conn = await connections.open(path="/__dev_reload", dead=dead)
+        _ws_manager.add(conn)
+        opened.append(conn)
+        return conn
 
-    req = _Req({"type": "code", "file": "src/routes/index.py"})
-    result = await _api_reload(req, _resp_factory())
+    yield open_browser
+    for conn in opened:
+        _ws_manager.remove(conn)
 
-    assert result["ok"] is True
-    assert result["type"] == "code"
-    # Exactly one broadcast, on the dev-reload path.
-    assert len(sent) == 1
-    assert sent[0]["path"] == "/__dev_reload"
-    payload = json.loads(sent[0]["message"])
+
+async def _no_more_frames(peer):
+    with pytest.raises(asyncio.TimeoutError):
+        await peer.frame(timeout=0.3)
+
+
+async def test_api_reload_broadcasts_reload_payload(dev_reload_browsers, connections):
+    """A code change broadcasts type=reload on /__dev_reload with file+mtime."""
+    from tina4_python.core.server import _ws_manager
+    browser = await dev_reload_browsers()
+    # A socket on another path must not hear the dev-reload broadcast.
+    elsewhere = await connections.open(path="/ws/chat")
+    _ws_manager.add(elsewhere)
+    try:
+        answer = await _api_reload_answer({"type": "code", "file": "src/routes/index.py"})
+    finally:
+        _ws_manager.remove(elsewhere)
+
+    assert answer["ok"] is True
+    assert answer["type"] == "code"
+    # Exactly one message, on the dev-reload path.
+    [message] = await browser.peer.receive(1)
+    await _no_more_frames(browser.peer)
+    await _no_more_frames(elsewhere.peer)
+    payload = json.loads(message)
     assert payload["type"] == "reload"  # code normalised to reload on the wire
     assert payload["file"] == "src/routes/index.py"
     assert isinstance(payload["mtime"], int)
 
 
-async def test_api_reload_broadcasts_css_type(monkeypatch):
+async def test_api_reload_broadcasts_css_type(dev_reload_browsers):
     """A CSS change broadcasts type=css so the client swaps stylesheets."""
-    from tina4_python.dev_admin import _api_reload
-    from tina4_python.core import server
+    browser = await dev_reload_browsers()
+    await _api_reload_answer({"type": "css", "file": "src/public/css/app.css"})
 
-    sent = []
-
-    async def fake_broadcast(message, exclude=None, path=None):
-        sent.append({"message": message, "path": path})
-
-    monkeypatch.setattr(server._ws_manager, "broadcast", fake_broadcast)
-
-    req = _Req({"type": "css", "file": "src/public/css/app.css"})
-    await _api_reload(req, _resp_factory())
-
-    assert len(sent) == 1
-    payload = json.loads(sent[0]["message"])
+    [message] = await browser.peer.receive(1)
+    await _no_more_frames(browser.peer)
+    payload = json.loads(message)
     assert payload["type"] == "css"
     assert payload["file"] == "src/public/css/app.css"
 
 
-async def test_api_reload_survives_broadcast_failure(monkeypatch):
-    """A broadcast exception never 500s the reload endpoint."""
-    from tina4_python.dev_admin import _api_reload
-    from tina4_python.core import server
+async def test_api_reload_survives_broadcast_failure(dev_reload_browsers):
+    """A browser whose socket is gone never 500s the reload endpoint, and the
+    browsers still connected get the reload anyway. The dead one's socket is
+    really torn down, so the broadcast's write to it really fails."""
+    from tina4_python.core.server import _ws_manager
+    gone = await dev_reload_browsers(dead=True)
+    alive = await dev_reload_browsers()
 
-    async def boom(message, exclude=None, path=None):
-        raise RuntimeError("socket gone")
+    answer = await _api_reload_answer({"type": "code", "file": "src/routes/x.py"})
 
-    monkeypatch.setattr(server._ws_manager, "broadcast", boom)
-
-    req = _Req({"type": "code", "file": "src/routes/x.py"})
-    result = await _api_reload(req, _resp_factory())
-    assert result["ok"] is True  # endpoint still succeeds
+    assert answer["ok"] is True  # endpoint still succeeds
+    [message] = await alive.peer.receive(1)
+    assert json.loads(message)["file"] == "src/routes/x.py"
+    assert _ws_manager.get(gone.id) is None  # the dead browser was pruned
 
 
 async def test_dev_reload_ws_route_registered():
