@@ -18,8 +18,10 @@ is fixed in the framework.
 ## Parity
 | Concern | Python | PHP | Ruby | Node |
 |---------|--------|-----|------|------|
-| Ticking stream stops + cleanup runs after a real hang-up | fixed here | checked, see PR | checked, see PR | checked, see PR |
-| Client leaving logged at DEBUG, not as a source error | fixed here | checked | ERROR (tina4-ruby PR, item 3) | checked |
+| Ticking source stops + cleanup runs after a real hang-up | fixed here | yes | yes | yes |
+| Fast (never-awaiting) source stops + cleanup runs | fixed here | yes | yes | fixed in tina4-nodejs#320 |
+| Idle source closed | fixed here (cancelled at its await) | at its next write (PHP is synchronous) | NO: thread blocked in user code (needs Thread#raise; not fixed) | when its own await settles (language limit; fixed as far as JS allows in #320) |
+| A client leaving logged | DEBUG `SSE/stream client disconnected` (here) | not logged | DEBUG (tina4-ruby#272; was ERROR) | DEBUG (tina4-nodejs#320; was not logged) |
 
 ## Tests (real server, real client, no doubles)
 - [x] hang-up stops a ticking generator and runs its `finally` (asyncio, uvicorn)
@@ -37,6 +39,8 @@ is fixed in the framework.
 - [x] uvicorn: a generator that never awaits spun the event loop forever after the client left (the async pump never yielded)
 
 ## Commits
-- (filled in at commit)
+- dfb012ed  server: notice an SSE client leaving and close its generator (tina4-python#444)
+- f5d14b09  tests: prove a reset SSE client is a normal leave on a real socket
+- siblings: tina4-ruby#272 (7a00545, 5be5a88: the leave logged at DEBUG), tina4-nodejs#320 (6930913e, 6715b59e, c27c36b1: a flooding or idle source let go of)
 
 ## Status: Complete
