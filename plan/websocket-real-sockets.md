@@ -30,4 +30,7 @@ real Redis. Test-only change; no framework code moves.
 ## Commits
 - 5a654308  tests: drive websocket tests over real sockets (the five WS files: 151 -> 155 passed on Windows 11, Python 3.13.10, real Redis 7; mutation-proved)
 
-## Status: In Progress (TestSSEHardening and the two feed_data files are still open)
+- 5fa48c0d  tests: send websocket frames over a real socket to a real server (tina4-python#445, stacked on #443; mutation-proved)
+- TestSSEHardening: replaced in tina4-python#444 (from v3)
+
+## Status: Complete
