@@ -28,6 +28,6 @@ real Redis. Test-only change; no framework code moves.
 - [ ] `tests/test_smoke.py` and `tests/test_websocket_frame_limit.py` still feed frames into a bare `StreamReader` (outside this task's file list).
 
 ## Commits
-- (filled in on the PR)
+- 5a654308  tests: drive websocket tests over real sockets (the five WS files: 151 -> 155 passed on Windows 11, Python 3.12, real Redis 7; mutation-proved)
 
-## Status: In Progress
+## Status: In Progress (TestSSEHardening and the two feed_data files are still open)
