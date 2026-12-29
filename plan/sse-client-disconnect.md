@@ -26,12 +26,14 @@ is fixed in the framework.
 - [x] hang-up closes an idle generator (asyncio, uvicorn)
 - [x] hang-up closes a generator that outpaces the client (asyncio, uvicorn)
 - [x] hang-up logged at DEBUG, never `SSE/stream source error` (asyncio, uvicorn)
+- [x] a RESET connection (SO_LINGER 0: WinError 64 / 10054 / 10053 on Windows) is a normal leave: DEBUG, nothing at ERROR, generator closed (ticks + flood, asyncio + uvicorn)
 - [x] a generator raising mid-stream ends the stream cleanly, ERROR logged, server still answers (asyncio, uvicorn)
 
 ## Bugs
 - [x] Built-in server: a hang-up was logged `ERROR SSE/stream source error: Connection lost`, and the generator's `finally` never ran
 - [x] Built-in server: an idle generator was never closed (receive() never reported a disconnect)
 - [x] uvicorn: a ticking generator ran forever after the client left (uvicorn's send() is a silent no-op for a gone client, and nothing listened for `http.disconnect`)
+- [x] Windows, built-in server: a reset client was logged `ERROR SSE/stream source error: [WinError 64] The specified network name is no longer available`
 - [x] uvicorn: a generator that never awaits spun the event loop forever after the client left (the async pump never yielded)
 
 ## Commits

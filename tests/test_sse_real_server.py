@@ -23,6 +23,8 @@ ERROR "source error".
 
 import http.client
 import json
+import socket
+import struct
 import time
 from pathlib import Path
 
@@ -153,6 +155,9 @@ def _open_stream(port: int, path: str):
     """GET an event stream with a real HTTP client; returns (connection, response)."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     connection.request("GET", path, headers={"Accept": "text/event-stream"})
+    # The real socket: http.client hands it to the response (and forgets it)
+    # when the stream is delimited by the connection closing.
+    connection.raw_socket = connection.sock
     response = connection.getresponse()
     assert response.status == 200
     assert response.getheader("content-type", "").startswith("text/event-stream")
@@ -167,6 +172,17 @@ def _first_event(response) -> str:
 
 def _hang_up(connection, response) -> None:
     """The client goes away: the browser tab closes. The socket really closes."""
+    response.close()
+    connection.close()
+
+
+def _reset(connection, response) -> None:
+    """The client's connection is RESET, not closed: SO_LINGER 0 makes the
+    kernel send an RST. On Windows the server's pending read or write then
+    fails with WinError 64 ("the specified network name is no longer
+    available"), 10054 (ConnectionResetError) or 10053
+    (ConnectionAbortedError) - a client leaving all the same."""
+    connection.raw_socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     response.close()
     connection.close()
 
@@ -267,6 +283,26 @@ class TestSSEClientDisconnect:
         assert levels == {"DEBUG"}
         # A client leaving is normal: it is never reported as the source failing.
         assert _records_about(proc, "SSE/stream source error") == []
+        assert _ping(port) == "pong"
+
+
+    @pytest.mark.parametrize("path, closed", [("/sse/ticks", "ticks closed"), ("/sse/flood", "flood closed")])
+    def test_a_reset_connection_is_a_normal_leave(self, sse_server, path, closed):
+        port, proc, events = sse_server
+        connection, response = _open_stream(port, path)
+        assert response.readline().startswith(b"data: ")
+        time.sleep(0.5)  # a flood fills the socket buffers; a tick is mid-sleep
+        _reset(connection, response)
+
+        assert _wait_for(lambda: closed in _events(events)), (
+            f"the generator was never closed after the reset; events={_events(events)[-5:]}\n"
+            f"{read_child_log(proc)[-2000:]}")
+        assert _wait_for(lambda: _records_about(proc, "SSE/stream client disconnected"))
+        assert {r["level"] for r in _records_about(proc, "SSE/stream client disconnected")} == {"DEBUG"}
+        # Whatever the OS called the reset, nothing about it reached ERROR.
+        assert _records_about(proc, "SSE/stream source error") == []
+        errors = [r for r in _log_records(proc) if r.get("level") in ("ERROR", "CRITICAL")]
+        assert errors == [], errors
         assert _ping(port) == "pong"
 
 
