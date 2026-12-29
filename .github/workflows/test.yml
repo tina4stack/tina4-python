@@ -643,8 +643,11 @@ jobs:
           TINA4_NO_BROWSER: 'true'
         run: |
           set -o pipefail
-          files=$(bash scripts/marked_test_files.sh firebird)
-          uv run pytest $files -m firebird -v -rs -p no:cacheprovider --timeout=180 --timeout-method=signal \
+          # "and not default_ports": the redaction suite's host-less Firebird
+          # cases dial localhost:3050, which THIS job's server holds; they run
+          # in the isolated job, where the port is free.
+          files=$(bash scripts/marked_test_files.sh "firebird and not default_ports")
+          uv run pytest $files -m "firebird and not default_ports" -v -rs -p no:cacheprovider --timeout=180 --timeout-method=signal \
             2>&1 | tee "$RUNNER_TEMP/firebird.log"
           python scripts/assert_no_skips.py "firebird job" "$RUNNER_TEMP/firebird.log" --min-passed 200
 
