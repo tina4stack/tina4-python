@@ -19,7 +19,13 @@ Lightweight dependency injection container.
     mailer = container.get("mailer")   # new instance each call
     db     = container.get("db")       # same instance every call
 
-Thread-safe. Factories are plain callables (no arguments).
+Thread-safe. Factories are plain callables (no arguments), and a factory may
+resolve its own dependencies from the same container::
+
+    container.register("repo", lambda: UserRepo(container.get("db")))
+
+A circular dependency (``a`` needs ``b``, ``b`` needs ``a``) raises
+``RecursionError``, the way the PHP, Ruby and Node containers overflow the stack.
 """
 import threading
 
@@ -38,7 +44,11 @@ class Container:
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
+        # Re-entrant: get() holds the lock while a factory runs, so a singleton
+        # is built exactly once however many threads ask for it, and a factory
+        # that calls get() for its own dependency re-enters on the same thread.
+        # A plain Lock hung that nested get() forever.
+        self._lock = threading.RLock()
         self._factories: dict[str, dict] = {}
 
     def register(self, name: str, factory: callable) -> None:
