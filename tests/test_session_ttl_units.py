@@ -136,14 +136,17 @@ def test_session_ttl_above_the_memcached_thirty_day_boundary_survives(handler):
                 "the handler claimed the session was stored but the server does not have it"
             )
             remaining = _raw_remaining_ttl(handler._key(session_id))
-            # Stamped with this host's clock, counted down on memcached's: compare
-            # against memcached's clock (conftest.memcached_clock_lead).
-            expected = over_the_boundary - memcached_clock_lead(MEMCACHED_HOST, MEMCACHED_PORT)
-            assert abs(remaining - expected) < 60, (
-                f"asked for a {over_the_boundary}s session; the server says {remaining}s "
-                "remain. A clamp to the 30-day ceiling silently shortens a lifetime the "
-                "operator explicitly asked to be longer."
-            )
+            # The expiry is stamped on memcached's OWN clock, so the server reports
+            # the ttl (less at most 2 ticks) whatever this host's clock says. The
+            # lead is read only to name the cause when this fails.
+            if not over_the_boundary - 2 <= remaining <= over_the_boundary:
+                lead = round(memcached_clock_lead(MEMCACHED_HOST, MEMCACHED_PORT))
+                pytest.fail(
+                    f"asked for a {over_the_boundary}s session; the server says {remaining}s "
+                    "remain. A clamp to the 30-day ceiling silently shortens a lifetime the "
+                    f"operator explicitly asked to be longer; {over_the_boundary - lead}s would "
+                    f"mean the expiry was stamped from this host's clock, {-lead}s off the server's."
+                )
         finally:
             handler.destroy(session_id)
 

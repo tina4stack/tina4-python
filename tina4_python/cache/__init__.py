@@ -735,6 +735,8 @@ class _MemcachedBackend(_CacheBackend):
         # back from the server - see stats() for why the global counter it does
         # expose is the wrong answer.
         self._own: dict[str, float] = {}
+        # Set once the server answers `stats` without a clock (see _server_now).
+        self._server_has_no_clock = False
         self._available = self._command(b"version\r\n", b"\r\n").startswith(b"VERSION")
 
     def is_available(self) -> bool:
@@ -773,14 +775,15 @@ class _MemcachedBackend(_CacheBackend):
         return (self._prefix + self._generation() + ":"
                 + hashlib.sha256(key.encode()).hexdigest())
 
-    def _command(self, payload: bytes, terminator: bytes) -> bytes:
+    def _command(self, payload: bytes, terminator: bytes | tuple[bytes, ...]) -> bytes:
+        terminators = terminator if isinstance(terminator, tuple) else (terminator,)
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(5)
             sock.connect((self._host, self._port))
             sock.sendall(payload)
             buf = b""
-            while terminator not in buf:
+            while not any(t in buf for t in terminators):
                 chunk = sock.recv(4096)
                 if not chunk:
                     break
@@ -804,7 +807,7 @@ class _MemcachedBackend(_CacheBackend):
         return None
 
     @staticmethod
-    def _exptime(ttl: int) -> int:
+    def _exptime(ttl: int, server_now: int) -> int:
         """Convert a TTL in seconds to memcached's exptime field.
 
         memcached reads exptime as RELATIVE seconds at or below 2592000 (30
@@ -817,16 +820,46 @@ class _MemcachedBackend(_CacheBackend):
         and is also wrong: it silently discards more than half the lifetime the
         operator explicitly configured, which is the same class of
         silent-wrong-answer as the bug it would be replacing.
+
+        The absolute stamp is ``server_now + ttl``, where ``server_now`` is
+        memcached's OWN clock (see _server_now). memcached judges an absolute
+        exptime against its own "now" - its start time plus a monotonic tick -
+        which falls behind the wall clock whenever its VM pauses or its
+        monotonic clock runs slow: measured 3s behind on a CI runner and
+        118-124s on Docker Desktop. Stamping from THIS host's clock moved every
+        long entry's death by that skew; a server a day behind kept a 60-day
+        entry for 61 days.
         """
         if ttl <= 0:
             return 0
         if ttl > MAX_RELATIVE_EXPTIME:
-            return int(time.time()) + ttl
+            return server_now + ttl
         return ttl
+
+    def _server_now(self) -> int:
+        """memcached's own "now": ``stats`` -> ``STAT time <unix seconds>``.
+
+        Read on every write that needs an absolute exptime, never cached: a
+        server whose clock runs slow drifts away from any offset measured once.
+        A write at or below 30 days never pays for it. A server that ANSWERS
+        without a time (a proxy that does not forward ``stats``) falls back to
+        this host's clock and is not asked again; an unreachable one falls back
+        for that write only.
+        """
+        if not self._server_has_no_clock:
+            reply = self._command(b"stats\r\n", (b"END\r\n", b"ERROR\r\n"))
+            for line in reply.split(b"\r\n"):
+                parts = line.split()
+                if len(parts) == 3 and parts[:2] == [b"STAT", b"time"] and parts[2].isdigit():
+                    return int(parts[2])
+            if reply:
+                self._server_has_no_clock = True
+        return int(time.time())
 
     def set(self, key: str, value, ttl: int):
         data = json.dumps(value, default=str).encode()
-        exptime = self._exptime(ttl)
+        server_now = self._server_now() if ttl > MAX_RELATIVE_EXPTIME else 0
+        exptime = self._exptime(ttl, server_now)
         mc_key = self._mc_key(key)
         payload = f"set {mc_key} 0 {exptime} {len(data)}\r\n".encode() + data + b"\r\n"
         self._command(payload, b"\r\n")

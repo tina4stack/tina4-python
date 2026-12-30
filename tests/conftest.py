@@ -465,19 +465,17 @@ def service_address(url_variable, default_url):
     return parts.hostname or "127.0.0.1", parts.port
 
 
-def memcached_clock_lead(host, port) -> float:
-    """Seconds memcached's own clock runs ahead of this host (negative: behind).
+def memcached_server_time(host, port) -> int:
+    """memcached's own "now" in unix seconds (`stats` -> `STAT time`).
 
-    An exptime above 30 days is an ABSOLUTE timestamp, stamped with this host's
-    clock and expired by memcached's. memcached keeps its own time (start time +
-    a monotonic tick), so it falls behind the wall clock whenever its VM is
-    paused or the host sleeps: MEASURED on the Windows lab, 10-14s behind, then
-    ~184s behind after a lab pause, while the container's `date` agreed with the
-    host. A remaining-lifetime assertion must compare against memcached's clock
-    (`stats` -> `STAT time`), or it measures the drift instead of the conversion.
+    Read on a socket the test opens itself, never through the code under test.
+    memcached keeps its own time (start time + a monotonic tick), so it falls
+    behind the wall clock whenever its VM is paused or its monotonic clock runs
+    slow: MEASURED on the Windows lab, 10-14s behind, then ~184s behind after a
+    lab pause, while the container's `date` agreed with the host; 3s behind on a
+    CI runner. An absolute exptime is judged against THIS clock.
     """
     import socket
-    import time
     with socket.create_connection((host, port), timeout=3) as sock:
         sock.sendall(b"stats\r\n")
         reply = b""
@@ -486,12 +484,23 @@ def memcached_clock_lead(host, port) -> float:
             if not chunk:
                 break
             reply += chunk
-        host_now = time.time()
     for line in reply.decode(errors="replace").splitlines():
         parts = line.split()
         if len(parts) == 3 and parts[:2] == ["STAT", "time"]:
-            return int(parts[2]) - host_now
+            return int(parts[2])
     raise AssertionError(f"memcached `stats` reported no time: {reply[:200]!r}")
+
+
+def memcached_clock_lead(host, port) -> float:
+    """Seconds memcached's own clock runs ahead of this host (negative: behind).
+
+    The framework stamps an absolute exptime on memcached's clock, so a
+    remaining-lifetime assertion does not depend on this number. It is read to
+    NAME the skew when such an assertion fails: a lifetime off by exactly the
+    lead means the expiry was stamped from this host's clock.
+    """
+    import time
+    return memcached_server_time(host, port) - time.time()
 
 
 def _odbc_driver_missing_reason(environ=None):

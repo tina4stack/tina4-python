@@ -59,6 +59,8 @@ class MemcachedSessionHandler(SessionHandler):
         self._prefix = config.get("prefix", os.environ.get("TINA4_SESSION_MEMCACHED_PREFIX", "tina4:session:"))
         self._ttl = int(config["ttl"]) if "ttl" in config else session_ttl()
         self._timeout = float(config.get("timeout", 5))
+        # Set once the server answers `stats` without a clock (see _server_now).
+        self._server_has_no_clock = False
 
     def _key(self, session_id: str) -> str:
         key = f"{self._prefix}{session_id}"
@@ -114,7 +116,7 @@ class MemcachedSessionHandler(SessionHandler):
             return {}
 
     @staticmethod
-    def _exptime(ttl: int) -> int:
+    def _exptime(ttl: int, server_now: int) -> int:
         """Convert a ttl in SECONDS to memcached's dual-meaning exptime field.
 
         memcached documents exptime as RELATIVE seconds up to 2592000 (30 days),
@@ -130,10 +132,33 @@ class MemcachedSessionHandler(SessionHandler):
         We CONVERT rather than CLAMP. Clamping a 60-day session down to 30 days
         would silently shorten a lifetime the operator explicitly asked to be
         longer, which is the same class of lie in the other direction.
+
+        The absolute stamp is ``server_now + ttl`` on memcached's OWN clock
+        (see _server_now), never this host's: memcached judges it against its
+        own "now" (start time plus a monotonic tick), which drifts from the wall
+        clock - measured 3s behind on a CI runner, 118-124s on Docker Desktop.
         """
         if ttl > _MAX_RELATIVE_EXPTIME:
-            return int(time.time()) + ttl
+            return server_now + ttl
         return ttl
+
+    def _server_now(self) -> int:
+        """memcached's own "now": ``stats`` -> ``STAT time <unix seconds>``.
+
+        Read on every write that needs an absolute exptime (a slow server clock
+        drifts away from any offset measured once); a write at or below 30 days
+        never pays for it. A server that answers without a time (a proxy that
+        does not forward ``stats``) falls back to this host's clock and is not
+        asked again. A transport failure raises, as every session command does.
+        """
+        if not self._server_has_no_clock:
+            reply = self._command(b"stats\r\n", (b"END\r\n", b"ERROR\r\n"))
+            for line in reply.split(b"\r\n"):
+                parts = line.split()
+                if len(parts) == 3 and parts[:2] == [b"STAT", b"time"] and parts[2].isdigit():
+                    return int(parts[2])
+            self._server_has_no_clock = True
+        return int(time.time())
 
     def write(self, session_id: str, data: dict, ttl: int = 0):
         """Store the session with a TTL (0 falls back to TINA4_SESSION_TTL)."""
@@ -144,7 +169,9 @@ class MemcachedSessionHandler(SessionHandler):
         return self._store("replace", session_id, data, ttl)
 
     def _store(self, verb: str, session_id: str, data: dict, ttl: int) -> bool:
-        effective_ttl = self._exptime(ttl if ttl > 0 else self._ttl)
+        ttl = ttl if ttl > 0 else self._ttl
+        server_now = self._server_now() if ttl > _MAX_RELATIVE_EXPTIME else 0
+        effective_ttl = self._exptime(ttl, server_now)
         payload = json.dumps(data, default=str).encode()
         cmd = f"{verb} {self._key(session_id)} 0 {effective_ttl} {len(payload)}\r\n".encode()
         resp = self._command(cmd + payload + b"\r\n", (b"STORED\r\n", b"ERROR\r\n",

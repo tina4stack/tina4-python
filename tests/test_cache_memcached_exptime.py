@@ -33,6 +33,15 @@ remaining lifetime with meta-get (``mg <key> t v`` -> ``t<seconds>``, memcached
 1.6+) and require it to match what was asked for. That is the server answering,
 not us.
 
+WHOSE CLOCK. An absolute exptime is judged against memcached's OWN "now" (its
+start time plus a monotonic tick, ``STAT time``), which drifts from the wall
+clock: 3s behind on a CI runner, 10-184s on the Windows lab. The backend used to
+stamp the expiry from THIS host's clock, so every long entry's lifetime moved by
+the skew, and this file compensated by measuring the skew and shifting its
+expectation. The backend now anchors on the server's clock, so the lifetime the
+server reports is the ttl to within a tick whatever the skew - asserted to 2s,
+with nothing measured first - and the anchor case pins serverNow + ttl.
+
 Every assertion runs against a REAL memcached. Nothing is simulated.
 """
 import os
@@ -43,7 +52,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from conftest import memcached_clock_lead
+from conftest import memcached_clock_lead, memcached_server_time
 from tina4_python.cache import _MemcachedBackend
 
 MEMCACHED_URL = os.environ.get("TINA4_TEST_MEMCACHED_URL", "memcached://localhost:11211")
@@ -52,6 +61,11 @@ MEMCACHED_URL = os.environ.get("TINA4_TEST_MEMCACHED_URL", "memcached://localhos
 # above it, exptime is an ABSOLUTE unix timestamp.
 THIRTY_DAYS = 2592000
 SIXTY_DAYS = 5184000
+
+# Right after a write the server reports the ttl, less at most the ticks
+# between the write and the read-back - never more. Any skew between this host's
+# clock and the server's lies outside this.
+LIFETIME_TOLERANCE = 2
 
 
 def _reachable() -> bool:
@@ -69,10 +83,19 @@ memcached_up = pytest.mark.skipif(not _reachable(),
                                   reason=f"[needs:memcached] memcached not reachable at {MEMCACHED_URL}")
 
 
-def _server_clock_lead() -> float:
-    """memcached's clock vs this host's (see conftest.memcached_clock_lead)."""
+def _address() -> tuple[str, int]:
     parsed = urlparse(MEMCACHED_URL if "://" in MEMCACHED_URL else "//" + MEMCACHED_URL)
-    return memcached_clock_lead(parsed.hostname or "localhost", parsed.port or 11211)
+    return parsed.hostname or "localhost", parsed.port or 11211
+
+
+def _server_time() -> int:
+    """memcached's own clock, on a socket this test opens (conftest)."""
+    return memcached_server_time(*_address())
+
+
+def _server_clock_lead() -> float:
+    """memcached's clock vs this host's - read only to name a failure."""
+    return memcached_clock_lead(*_address())
 
 
 def _server_remaining_ttl(backend, key: str) -> int | None:
@@ -124,15 +147,43 @@ def test_a_ttl_beyond_the_cliff_keeps_its_full_lifetime():
 
     remaining = _server_remaining_ttl(backend, key)
     assert remaining is not None, "memcached did not report a remaining TTL (needs 1.6+)"
-    # The absolute exptime was stamped by this host's clock; the server counts
-    # down on its own. Expect SIXTY_DAYS shifted by the measured clock offset.
-    expected = SIXTY_DAYS - _server_clock_lead()
-    assert abs(remaining - expected) <= 60, (
-        f"the server intends to keep this entry {remaining}s, not the "
-        f"{SIXTY_DAYS}s that was asked for (expected {expected:.0f}s after the "
-        f"server clock offset). A CLAMP to {THIRTY_DAYS} looks like "
-        "a working cache and silently discards more than half the lifetime the "
-        "operator configured."
+    # The expiry is stamped on the SERVER's clock, so the server reports the ttl
+    # whatever this host's clock says - no skew is measured or subtracted.
+    if not SIXTY_DAYS - LIFETIME_TOLERANCE <= remaining <= SIXTY_DAYS:
+        lead = _server_clock_lead()
+        pytest.fail(
+            f"the server intends to keep this entry {remaining}s, not the "
+            f"{SIXTY_DAYS}s that was asked for (at most {LIFETIME_TOLERANCE}s less). "
+            f"A CLAMP to {THIRTY_DAYS} looks like a working cache and silently "
+            "discards more than half the lifetime the operator configured; "
+            f"{SIXTY_DAYS + round(-lead)}s would mean the expiry was stamped from "
+            f"this host's clock, which is {round(-lead)}s off the server's."
+        )
+
+
+@memcached_up
+def test_an_absolute_exptime_is_anchored_on_the_servers_clock():
+    """The stamp is server_now + ttl, on memcached's clock, never this host's.
+
+    Two halves, both checked against what memcached itself reports:
+    - the backend's _server_now() is the server's STAT time, read on our own
+      socket (on a skewed server a host-clock reading is off by the skew);
+    - _exptime() adds the ttl to the anchor it is GIVEN. The anchor is the
+      server's time a year back - a server a year behind - so a stamp computed
+      from this host's clock cannot equal it on any machine.
+    """
+    backend = _MemcachedBackend(MEMCACHED_URL)
+    before = _server_time()
+    reported = backend._server_now()
+    after = _server_time()
+    assert before <= reported <= after, (
+        f"_server_now() returned {reported}, outside the server's own "
+        f"[{before}, {after}] (this host says {int(time.time())})"
+    )
+    year_behind = before - 365 * 86400
+    assert _MemcachedBackend._exptime(SIXTY_DAYS, year_behind) == year_behind + SIXTY_DAYS, (
+        "the absolute exptime ignored the anchor it was given - it is stamped "
+        "from some other clock"
     )
 
 
@@ -151,17 +202,18 @@ def test_the_thirty_day_boundary_itself_stays_relative():
     over its inputs, needing no service and using no stand-in. Below/at the
     boundary the value must be the ttl ITSELF; above it, a unix timestamp.
     """
-    assert _MemcachedBackend._exptime(THIRTY_DAYS) == THIRTY_DAYS, (
+    now = _server_time()
+    assert _MemcachedBackend._exptime(THIRTY_DAYS, now) == THIRTY_DAYS, (
         "at exactly 2592000 the exptime was CONVERTED to an absolute stamp. "
         "memcached treats 2592000 as relative, so the comparison is off by one "
         "and the server cannot show it - both forms expire at the same instant."
     )
-    above = _MemcachedBackend._exptime(THIRTY_DAYS + 1)
-    assert above > int(time.time()), (
-        f"just above the boundary the exptime is still {above}, a relative "
-        "duration memcached will read as a 1970 timestamp"
+    above = _MemcachedBackend._exptime(THIRTY_DAYS + 1, now)
+    assert above == now + THIRTY_DAYS + 1, (
+        f"just above the boundary the exptime is {above}, not the absolute stamp "
+        f"{now + THIRTY_DAYS + 1}; a relative duration there is read as a 1970 timestamp"
     )
-    assert _MemcachedBackend._exptime(THIRTY_DAYS - 1) == THIRTY_DAYS - 1
+    assert _MemcachedBackend._exptime(THIRTY_DAYS - 1, now) == THIRTY_DAYS - 1
 
     # And the real round trip still has to work at the boundary.
     backend = _MemcachedBackend(MEMCACHED_URL)
@@ -170,7 +222,7 @@ def test_the_thirty_day_boundary_itself_stays_relative():
 
     assert backend.get(key) == {"v": "exactly thirty days"}
     remaining = _server_remaining_ttl(backend, key)
-    assert remaining is not None and abs(remaining - THIRTY_DAYS) <= 60, (
+    assert remaining is not None and THIRTY_DAYS - LIFETIME_TOLERANCE <= remaining <= THIRTY_DAYS, (
         f"at exactly {THIRTY_DAYS}s the server reports {remaining}s remaining"
     )
 
