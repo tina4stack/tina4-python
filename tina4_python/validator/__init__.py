@@ -158,11 +158,16 @@ class Validator:
         return self
 
     def regex(self, field: str, pattern: str) -> "Validator":
-        """Check that a field matches a regular expression."""
+        """Check that the whole of a field matches a regular expression.
+
+        The pattern must match from the first character to the last, so
+        ``regex("code", "abc")`` refuses "xabc" and "abcx", and "a|b" takes only
+        "a" or "b". To allow a match anywhere in the value, write ``".*abc.*"``.
+        """
         value = self._data.get(field)
         if value is None:
             return self
-        if not isinstance(value, str) or not re.match(pattern, value):
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
             self._errors.append({
                 "field": field,
                 "message": f"{field} does not match the required format",
