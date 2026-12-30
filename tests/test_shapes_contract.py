@@ -77,6 +77,10 @@ class CharsIn(Shape):
     word = StringField(max_length=4)
 
 
+class PatternIn(Shape):
+    code = StringField(regex="AB|CD")
+
+
 class DeepIn(Shape):
     name = StringField()
 
@@ -116,7 +120,7 @@ class ValueText(Shape):
 
 
 SHAPES = {cls.__name__: cls for cls in (
-    LineIn, AddressIn, OrderIn, StrictIn, RulesIn, CharsIn, DeepIn, FormIn, FormRequiredIn,
+    LineIn, AddressIn, OrderIn, StrictIn, RulesIn, CharsIn, PatternIn, DeepIn, FormIn, FormRequiredIn,
     ValueWhole, ValueNumber, ValueYesNo, ValueDate, ValueText,
 )}
 KIND_OF = {int: "whole", float: "number", bool: "yesno", datetime: "date", str: "text"}
@@ -357,11 +361,24 @@ _VALIDATOR_RULES = {
     "min_length(code, 3)": lambda v: v.min_length("code", 3),
     "max_length(code, 5)": lambda v: v.max_length("code", 5),
     "regex(code, ^[A-Z]+$)": lambda v: v.regex("code", r"^[A-Z]+$"),
+    "regex(code, AB|CD)": lambda v: v.regex("code", "AB|CD"),
     "min(size, 1)": lambda v: v.min("size", 1),
     "max(size, 10)": lambda v: v.max("size", 10),
     "integer(size)": lambda v: v.integer("size"),
     "in_list(colour, [red, green])": lambda v: v.in_list("colour", ["red", "green"]),
 }
+
+
+def test_a_pattern_matches_the_whole_text_not_a_part_of_it():
+    for row in CASES["SHP-28"]["given"]["rows"]:
+        validator = Validator(row["data"])
+        _VALIDATOR_RULES[row["validator"]](validator)
+        if "clean" in row:
+            assert canonical(PatternIn.read(row["data"])) == row["clean"], row["data"]
+            assert validator.errors() == [], row["data"]
+        else:
+            assert read_problems(PatternIn, row["data"]) == row["problems"], row["data"]
+            assert [e["message"] for e in validator.errors()] == [p["message"] for p in row["problems"]]
 
 
 def test_problem_messages_use_the_validators_existing_words():
