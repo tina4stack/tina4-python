@@ -703,8 +703,7 @@ class GraphQL:
 
         resolvers = self.schema.queries if op["operation"] == "query" else self.schema.mutations
 
-        root_fields = {name: config.get("type") for name, config in resolvers.items()}
-        invalid = self._validate_selections(op["selections"], root_fields, None, fragments)
+        invalid = self._validate_operation(op["selections"], resolvers, fragments)
         if invalid:
             return {"data": None, "errors": invalid}
 
@@ -760,6 +759,11 @@ class GraphQL:
 
         walk(selections, 1)
 
+    def _validate_operation(self, selections: list, resolvers: dict, fragments: dict) -> list:
+        """Check an operation's selections against the schema; the root fields are its resolvers."""
+        root_fields = {name: config.get("type") for name, config in resolvers.items()}
+        return self._validate_selections(selections, root_fields, None, fragments)
+
     def _validate_selections(self, selections: list, fields: dict, type_name: str | None,
                              fragments: dict, depth: int = 1) -> list:
         """Check every selection against the type it is made on, before any resolver runs.
@@ -783,43 +787,46 @@ class GraphQL:
         if depth > depth_cap:
             return []
         errors = []
-        type_resolvers = getattr(self.schema, "field_resolvers", {})
         for sel in selections:
-            kind = sel.get("kind")
-            if kind in ("fragment_spread", "inline_fragment"):
-                if kind == "fragment_spread":
-                    frag = fragments.get(sel["name"])
-                    if not frag:
-                        continue  # the executor reports the missing fragment
-                    on, sub = frag.get("on"), frag["selections"]
-                else:
-                    on, sub = sel.get("on"), sel.get("selections") or []
-                if type_name is not None and on in self.schema.types:
-                    errors.extend(self._validate_selections(
-                        sub, self.schema.types[on], on, fragments, depth + 1))
-                else:
-                    errors.extend(self._validate_selections(sub, fields, type_name, fragments, depth + 1))
-                continue
-
-            name = sel["name"]
-            if name == "__typename":
-                continue
-            if name not in fields:
-                if type_name is not None and (type_name, name) not in type_resolvers:
-                    errors.append({"message": f'Cannot query field "{name}" on type "{type_name}".'})
-                continue
-            declared = fields[name]
-            if isinstance(declared, dict):
-                declared = declared.get("type")
-            child = _named_type(declared)
-            if child not in self.schema.types:
-                continue
-            if not sel.get("selections"):
-                errors.append({"message": f'Field "{name}" of type "{declared}" must have a selection of subfields.'})
-                continue
-            errors.extend(self._validate_selections(
-                sel["selections"], self.schema.types[child], child, fragments, depth + 1))
+            if sel.get("kind") in ("fragment_spread", "inline_fragment"):
+                errors.extend(self._validate_fragment(sel, fields, type_name, fragments, depth))
+            else:
+                errors.extend(self._validate_field(sel, fields, type_name, fragments, depth))
         return errors
+
+    def _validate_fragment(self, sel: dict, fields: dict, type_name: str | None,
+                           fragments: dict, depth: int) -> list:
+        """Check a fragment's selections against its type condition, or the enclosing type."""
+        if sel["kind"] == "fragment_spread":
+            frag = fragments.get(sel["name"])
+            if not frag:
+                return []  # the executor reports the missing fragment
+            on, sub = frag.get("on"), frag["selections"]
+        else:
+            on, sub = sel.get("on"), sel.get("selections") or []
+        if type_name is not None and on in self.schema.types:
+            return self._validate_selections(sub, self.schema.types[on], on, fragments, depth + 1)
+        return self._validate_selections(sub, fields, type_name, fragments, depth + 1)
+
+    def _validate_field(self, sel: dict, fields: dict, type_name: str | None,
+                        fragments: dict, depth: int) -> list:
+        """Check one field: declared on its type, with a selection set when its type is an object type."""
+        name = sel["name"]
+        if name == "__typename":
+            return []
+        if name not in fields:
+            if type_name is None or (type_name, name) in getattr(self.schema, "field_resolvers", {}):
+                return []
+            return [{"message": f'Cannot query field "{name}" on type "{type_name}".'}]
+        declared = fields[name]
+        if isinstance(declared, dict):
+            declared = declared.get("type")
+        child = _named_type(declared)
+        if child not in self.schema.types:
+            return []
+        if not sel.get("selections"):
+            return [{"message": f'Field "{name}" of type "{declared}" must have a selection of subfields.'}]
+        return self._validate_selections(sel["selections"], self.schema.types[child], child, fragments, depth + 1)
 
     def _resolve_selections_into(self, selections: list, resolvers: dict, parent: Any,
                                  variables: dict, context: dict, fragments: dict,
