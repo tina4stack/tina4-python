@@ -155,6 +155,9 @@ def test_with_psutil_memory_is_the_current_rss_not_the_peak(tmp_path):
     _assert_current_not_peak(figures)
 
 
+# non_linux: CI's Linux jobs deselect this case and the non-linux job (Windows
+# and macOS) runs it, so it runs somewhere and no job reports it as a skip.
+@pytest.mark.non_linux
 @pytest.mark.skipif(HAS_PROCFS, reason="[needs:os=non-linux] needs a platform with no "
                     "/proc/self/status, where current RSS has no zero-dependency source")
 def test_where_current_memory_cannot_be_read_it_is_unknown_not_the_peak(tmp_path):
