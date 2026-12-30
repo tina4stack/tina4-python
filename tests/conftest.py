@@ -6,6 +6,7 @@
 
 # Tina4 v3 test configuration
 
+import asyncio as _asyncio
 import atexit as _atexit
 import os
 import re as _re
@@ -13,6 +14,7 @@ import shutil as _shutil
 import sys
 import tempfile as _tempfile
 from pathlib import Path
+from types import SimpleNamespace as _SimpleNamespace
 
 import pytest
 
@@ -108,6 +110,8 @@ _OPTIONAL_ENGINE_COORDINATES = {
     "postgres": "TINA4_TEST_PG_URL",
     "postgis": "TINA4_TEST_POSTGIS_URL",
     "mysql": "TINA4_TEST_MYSQL_URL",
+    # A second MySQL 8 started without TLS (tests/test_mysql_transport.py).
+    "mysql-notls": "TINA4_TEST_MYSQL_NOTLS_URL",
     "mssql": "TINA4_TEST_MSSQL_URL",
     "swoole": "TINA4_TEST_SWOOLE",
     "oidc": "TINA4_TEST_OIDC_ISSUER",
@@ -768,3 +772,92 @@ def _tina4_fresh_rate_limit_policy():
     server_module = sys.modules.get("tina4_python.core.server")
     if server_module is not None:
         server_module._rate_limiter.reset()
+
+
+# ── Real WebSocket connections on real loopback sockets ─────────────────────
+#
+# A WebSocketConnection needs a StreamReader/StreamWriter pair. These come from
+# a real listening socket on 127.0.0.1 and a real client socket connected to it,
+# so every frame the framework writes crosses the kernel and every peer address
+# is the one the kernel reports. Nothing stands in for the transport.
+
+
+class WsPeer:
+    """The client end of a real loopback TCP connection: it writes the bytes a
+    client would send and reads the frames the server side really wrote."""
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+
+    async def send(self, data: bytes):
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def frame(self, timeout=5.0):
+        from tina4_python.websocket import _read_frame
+        return await _asyncio.wait_for(_read_frame(self.reader), timeout)
+
+    async def receive(self, count, timeout=5.0):
+        """The next `count` data messages: str for text frames, bytes for binary."""
+        from tina4_python.websocket import OP_BINARY, OP_TEXT
+        messages = []
+        for _ in range(count):
+            _fin, opcode, payload = await self.frame(timeout)
+            assert opcode in (OP_TEXT, OP_BINARY), f"expected a data frame, got opcode {opcode:#x}"
+            messages.append(payload.decode("utf-8") if opcode == OP_TEXT else payload)
+        return messages
+
+
+@pytest.fixture
+async def connections():
+    """Real loopback socket pairs and the WebSocketConnections built on them.
+
+    ``await connections.pair(client_host=...)`` returns a namespace with the
+    server side ``reader``/``writer`` and the client ``peer``.
+    ``await connections.open(conn_id, path=..., headers=..., params=...)`` wraps
+    a pair in a WebSocketConnection (``.peer`` is the client end); ``dead=True``
+    really tears the server socket down first, so every write fails.
+    ``client_host`` binds the client to another loopback address (127.0.0.2
+    works on Linux and Windows), so the peer address differs from the server's.
+    Every server, socket and writer is closed when the test ends.
+    """
+    from tina4_python.websocket import WebSocketConnection
+
+    servers, writers = [], []
+
+    async def pair(client_host="127.0.0.1"):
+        accepted = _asyncio.get_running_loop().create_future()
+
+        async def on_accept(reader, writer):
+            accepted.set_result((reader, writer))
+
+        server = await _asyncio.start_server(on_accept, "127.0.0.1", 0)
+        servers.append(server)
+        client_reader, client_writer = await _asyncio.open_connection(
+            "127.0.0.1", server.sockets[0].getsockname()[1], local_addr=(client_host, 0))
+        server_reader, server_writer = await accepted
+        writers.extend([client_writer, server_writer])
+        return _SimpleNamespace(reader=server_reader, writer=server_writer,
+                               peer=WsPeer(client_reader, client_writer))
+
+    async def open_connection(conn_id=None, path="/", dead=False, headers=None,
+                              params=None, client_host="127.0.0.1"):
+        ends = await pair(client_host)
+        connection = WebSocketConnection(ends.reader, ends.writer, path, headers, params)
+        if conn_id is not None:
+            connection.id = conn_id
+        connection.peer = ends.peer
+        if dead:
+            # The client is gone and its socket torn down: every write now
+            # really fails.
+            ends.writer.close()
+            await ends.writer.wait_closed()
+        return connection
+
+    yield _SimpleNamespace(pair=pair, open=open_connection)
+    for writer in writers:
+        writer.close()
+    for server in servers:
+        server.close()
+        await server.wait_closed()

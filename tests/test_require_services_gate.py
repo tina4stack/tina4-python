@@ -93,6 +93,7 @@ class TestSkipPredicate:
         ("postgis", "TINA4_TEST_POSTGIS_URL"),
         ("mysql", "TINA4_TEST_MYSQL_URL"),
         ("mssql", "TINA4_TEST_MSSQL_URL"),
+        ("mysql-notls", "TINA4_TEST_MYSQL_NOTLS_URL"),
         ("oidc", "TINA4_TEST_OIDC_ISSUER"),
         ("neo4j", "TINA4_TEST_NEO4J_URL"),
     ])

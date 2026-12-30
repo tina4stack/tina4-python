@@ -36,10 +36,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tina4_python.websocket import (
-    CLOSE_GOING_AWAY, OP_BINARY, OP_CLOSE, OP_TEXT, WebSocketConnection, WebSocketManager,
-    _read_frame, origin_allowed,
-)
+from tina4_python.websocket import CLOSE_GOING_AWAY, OP_CLOSE, WebSocketManager, origin_allowed
 from tina4_python.websocket.backplane import RedisBackplane
 
 REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL", "")
@@ -49,64 +46,8 @@ REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL", "")
 pytestmark = pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
 
 
-# ── Real connections on real sockets ─────────────────────────
-
-
-class Peer:
-    """The client end of a real loopback TCP connection: it reads the frames
-    the server-side WebSocketConnection really wrote to the socket."""
-
-    def __init__(self, reader, writer):
-        self.reader = reader
-        self.writer = writer
-
-    async def frame(self, timeout=5.0):
-        return await asyncio.wait_for(_read_frame(self.reader), timeout)
-
-    async def receive(self, count, timeout=5.0):
-        """The next `count` data messages: str for text frames, bytes for binary."""
-        messages = []
-        for _ in range(count):
-            _fin, opcode, payload = await self.frame(timeout)
-            assert opcode in (OP_TEXT, OP_BINARY), f"expected a data frame, got opcode {opcode:#x}"
-            messages.append(payload.decode("utf-8") if opcode == OP_TEXT else payload)
-        return messages
-
-
-@pytest.fixture
-async def connections():
-    """Opens real WebSocketConnections: `await connections.open("id")`.
-    Every server, socket and writer is closed when the test ends."""
-    servers, writers = [], []
-
-    async def open_connection(conn_id, path="/", dead=False):
-        accepted = asyncio.get_running_loop().create_future()
-
-        async def on_accept(reader, writer):
-            accepted.set_result((reader, writer))
-
-        server = await asyncio.start_server(on_accept, "127.0.0.1", 0)
-        servers.append(server)
-        client_reader, client_writer = await asyncio.open_connection(
-            "127.0.0.1", server.sockets[0].getsockname()[1])
-        server_reader, server_writer = await accepted
-        writers.extend([client_writer, server_writer])
-        connection = WebSocketConnection(server_reader, server_writer, path=path)
-        connection.id = conn_id
-        connection.peer = Peer(client_reader, client_writer)
-        if dead:
-            # The client is gone and its socket torn down: every write now
-            # really fails.
-            server_writer.close()
-            await server_writer.wait_closed()
-        return connection
-
-    yield SimpleNamespace(open=open_connection)
-    for writer in writers:
-        writer.close()
-    for server in servers:
-        server.close()
-        await server.wait_closed()
+# Real connections on real sockets: the `connections` fixture in conftest.py
+# opens real WebSocketConnections on real loopback TCP sockets.
 
 
 # ── Real Redis bus ────────────────────────────────────────────
