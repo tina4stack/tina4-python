@@ -11,8 +11,13 @@ authority for shipped versions.
 
 ## Unreleased
 
+### Added
+
+- **`GraphQL.register_route(path=None)` serves the engine over HTTP**, the same route tina4-php's `register()` and tina4-ruby's `register_route` serve. It registers a public `POST /graphql` (the path argument, else `TINA4_GRAPHQL_ENDPOINT`, else `/graphql`), takes `{"query", "variables"}` and answers with the `{"data", "errors"}` envelope `execute` returns. Resolvers get the request as `ctx["request"]`. The request's media type must be exactly `application/json` (any case, parameters allowed); anything else gets 415. With `TINA4_CSRF=true` the route is still behind the CSRF check. It returns the `RouteRef`, so `.secure()` requires a token. Nothing served HTTP before: the docs said the engine did, and it did not.
+
 ### Security
 
+- **If you serve GraphQL from a route you wrote yourself, switch to `gql.register_route()`.** The route our docs and skills showed (`@noauth()` over `@post("/graphql")`) accepted a request sent in a way a browser allows from another site, so another site could run a mutation as your visitor. The built-in route accepts only `application/json`, which a browser cannot send to another site without asking it first, and it stays behind the CSRF check. The docs, the example app and the skills now use it. A client that posts GraphQL with any other content type must send `application/json`.
 - **A GraphQL query gets only the fields its type declares.** Nothing checked a selected field against its type, so a resolver that returned whole rows (`db.fetch("SELECT * ...").records`) handed over any column a client named, a password hash the type leaves out included. A field the type does not declare is now refused with `Cannot query field "x" on type "T".`, and an object-typed field asked for with no selection set is refused with `Field "x" of type "T" must have a selection of subfields.` Both are the GraphQL spec's rules, and both run before any resolver. A query that relied on either now gets an error instead of data: declare the field on the type. A type the schema does not declare is not checked.
 
 ### Fixed

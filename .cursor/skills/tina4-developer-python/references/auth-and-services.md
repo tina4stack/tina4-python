@@ -312,32 +312,38 @@ document.getElementById("send").onclick = () => {
 
 ## GraphQL
 
-Auto-generate a GraphQL schema from your ORM models, then serve it from a `@post` route you
-write. **Nothing mounts `/graphql` for you.** `GraphQL.set_default(gql)` only stores the instance as
-the default singleton, so `@GraphQL.resolve` decorators that run later attach to it. It registers
-no route and there is no GraphiQL page.
+Auto-generate a GraphQL schema from your ORM models, then serve it with the built-in route,
+`gql.register_route()`. Do not hand-write a `@post` route for it: the built-in route already takes
+care of the request checks below.
 
 ```python
 # src/routes/graphql.py
 from tina4_python import GraphQL
-from tina4_python.core.router import post
 
 gql = GraphQL()
 gql.auto_register(User, Post)   # from_orm() per model; a no-op when TINA4_GRAPHQL_AUTO_SCHEMA=false
 GraphQL.set_default(gql)        # optional: lets later @GraphQL.resolve calls reach this instance
-
-@post("/graphql")               # Bearer-protected by default, like every write route
-async def graphql_endpoint(request, response):
-    result = gql.execute(request.body.get("query", ""), request.body.get("variables") or {})
-    return response(result)     # a dict, so it goes out as JSON
+gql.register_route()            # POST /graphql
 ```
 
-`gql.execute(...)` returns a dict (`{"data": ..., "errors": [...]}`). `gql.execute_json(...)`
-returns the same thing as a JSON STRING, and a route that returns a string sends HTML, so use
-`execute` in a route. `gql.endpoint` (from `TINA4_GRAPHQL_ENDPOINT`, default `/graphql`) is only a
-value you can read when you pick the route path. Add `@noauth()` only for an anonymous read API.
-From the browser, `frond.graphql("/graphql", query, variables, (data, errors) => ...)` posts the
-query and sends the bearer token on your own origin.
+- **Path:** the argument, else `TINA4_GRAPHQL_ENDPOINT`, else `/graphql`. `register_route("api/graphql")`
+  serves `/api/graphql` (a missing leading `/` is added).
+- **Public:** no bearer token is needed. A resolver that needs a user reads it from
+  `ctx["request"]` (the request is in the context). To require a token on every call, chain it:
+  `gql.register_route().secure()`.
+- **JSON only:** the request's media type must be `application/json` (any case, parameters such as
+  `; charset=utf-8` allowed). Anything else gets 415 and
+  `{"data": null, "errors": [{"message": "GraphQL requires a Content-Type of application/json"}]}`.
+- **CSRF still applies:** with `TINA4_CSRF=true` a browser POST needs a form token (`X-Form-Token`)
+  or a bearer token, like any other write route.
+- **Body and reply:** `{"query": "...", "variables": {...}}` in, the `execute` envelope
+  `{"data": ..., "errors": [...]}` out. Malformed JSON gets an `Invalid JSON in request body` error.
+- POST only: there is no GET handler and no GraphiQL page.
+
+From the browser, `frond.graphql("/graphql", query, variables, (data, errors) => ...)` posts JSON
+and sends the bearer token on your own origin. To run a query in code without HTTP, call
+`gql.execute(query, variables, context)`: it returns the same dict. `gql.execute_json(...)` returns
+it as a JSON STRING, and a route that returns a string sends text, so use `execute` in a route.
 
 Decorator-based resolvers register at import time:
 ```python
@@ -348,7 +354,7 @@ def by_email(root, args, ctx):
     return User.find({"email": args["email"]})[0:1]
 ```
 
-To explore the schema, call `gql.introspect()`. There is no built-in GraphiQL page.
+To explore the schema, call `gql.introspect()` or `gql.schema_sdl()`.
 
 ## Events
 

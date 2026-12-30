@@ -4,7 +4,6 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-from tina4_python.core.router import post, noauth
 from tina4_python.graphql import GraphQL
 from tina4_python.orm import ORM
 from src.orm.product import Product
@@ -55,10 +54,6 @@ graphql.schema.add_query(
 )
 
 
-@noauth()
-@post("/api/graphql")
-async def graphql_endpoint(request, response):
-    query = request.body.get("query", "")
-    variables = request.body.get("variables", {})
-    result = graphql.execute(query, variables)
-    return response(result, 200)
+# The built-in route: public POST /api/graphql, application/json only (415 for
+# anything else), still behind the CSRF check when TINA4_CSRF=true.
+graphql.register_route("/api/graphql")
