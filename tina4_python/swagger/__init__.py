@@ -487,6 +487,7 @@ class Swagger:
         }
 
         models: dict[str, type] = {}   # name -> ORM model class, for components.schemas
+        shapes: dict[str, type] = {}   # name -> Shape class (ADR-0124), for components.schemas
         ref_schemas: set[str] = set()  # registered schema names referenced by routes
         used_tags: list[str] = []      # insertion-ordered unique tags
         seen_ids: set[str] = set()     # operationId de-dup
@@ -500,10 +501,15 @@ class Swagger:
                 spec["paths"][path] = {}
 
             spec["paths"][path][method] = self._build_operation(
-                route, path, method, schemes, models, ref_schemas, used_tags, seen_ids
+                route, path, method, schemes, models, ref_schemas, used_tags, seen_ids,
+                shapes,
             )
 
         self._build_component_schemas(spec, models, ref_schemas)
+        if shapes:
+            schemas = spec["components"].setdefault("schemas", {})
+            for name, shape in shapes.items():
+                schemas.setdefault(name, self._shape_schema(shape))
 
         # top-level tags[] (name-only is valid OpenAPI; descriptions optional)
         if used_tags:
@@ -539,7 +545,7 @@ class Swagger:
 
     def _build_operation(self, route: dict, path: str, method: str, schemes: dict,
                          models: dict, ref_schemas: set, used_tags: list,
-                         seen_ids: set) -> dict:
+                         seen_ids: set, shapes: dict | None = None) -> dict:
         """Build the OpenAPI operation object for one route (method + path).
 
         Accumulators (models/ref_schemas/used_tags/seen_ids) are threaded through
@@ -565,7 +571,8 @@ class Swagger:
         # Extract metadata from handler decorators
         if handler:
             self._operation_metadata(operation, handler)
-            self._operation_request_body(operation, handler, method, ref, ref_schemas)
+            self._operation_request_body(operation, handler, method, ref, ref_schemas,
+                                         route.get("accepts"), shapes)
             self._operation_responses(operation, handler, ref)
             self._operation_response_schemas(operation, handler, ref_schemas)
 
@@ -605,10 +612,12 @@ class Swagger:
             operation["deprecated"] = True
 
     def _operation_request_body(self, operation: dict, handler, method: str,
-                                ref, ref_schemas: set) -> None:
+                                ref, ref_schemas: set, shape=None,
+                                shapes: dict | None = None) -> None:
         """Build requestBody for write methods — a $ref to a registered request
-        schema (preferred), else the model schema, else an inferred schema from
-        @example. application/json unless the example declares multipart/form-data."""
+        schema (preferred), else the route's shape (ADR-0124), else the model
+        schema, else an inferred schema from @example. application/json unless
+        the example declares multipart/form-data."""
         if method not in ("post", "put", "patch"):
             return
         req_schema = getattr(handler, "_swagger_request_schema", None)
@@ -620,6 +629,8 @@ class Swagger:
             ct = sct or ct
             ref_schemas.add(sname)
             media["schema"] = {"$ref": f"#/components/schemas/{sname}"}
+        elif shape is not None and shapes is not None:
+            media["schema"] = self._shape_ref(shape, shapes)
         elif ref is not None:
             media["schema"] = {"$ref": ref}
         elif ex is not None:
@@ -870,6 +881,42 @@ class Swagger:
         schema = {"type": "object", "properties": props}
         if required:
             schema["required"] = required
+        return schema
+
+    @classmethod
+    def _shape_ref(cls, shape, shapes: dict) -> dict:
+        """A $ref to ``shape``'s component, registering it and every shape
+        nested in it (ADR-0124)."""
+        if shape.__name__ not in shapes:
+            shapes[shape.__name__] = shape
+            cls._shape_schema(shape, shapes)
+        return {"$ref": f"#/components/schemas/{shape.__name__}"}
+
+    @classmethod
+    def _shape_schema(cls, shape, shapes: dict | None = None) -> dict:
+        """A shape as a JSON Schema object: its fields in declaration order,
+        nested shapes as $refs, lists as arrays, the required ones listed."""
+        from tina4_python.shapes import ShapeField, ListField
+        shapes = {} if shapes is None else shapes
+
+        def field_schema(field) -> dict:
+            if isinstance(field, ShapeField):
+                return cls._shape_ref(field.shape, shapes)
+            if isinstance(field, ListField):
+                return {"type": "array", "items": field_schema(field.of)}
+            return cls._field_schema(field)
+
+        props = {}
+        required = []
+        for name, field in shape._shape_fields.items():
+            props[name] = field_schema(field)
+            if field.required:
+                required.append(name)
+        schema = {"type": "object", "properties": props}
+        if required:
+            schema["required"] = required
+        if shape.refuse_unknown:
+            schema["additionalProperties"] = False
         return schema
 
     @staticmethod

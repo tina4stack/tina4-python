@@ -11,6 +11,14 @@ authority for shipped versions.
 
 ## Unreleased
 
+### Added: shapes (ADR-0124, feature 143)
+
+- **A shape declares what outside data should look like, and reading against it gives back clean data or every problem at once.** It's declared with the ORM's field classes, plus `ShapeField` for a nested shape and `ListField` for a list, in `tina4_python.shapes`. `OrderIn.read(data)` returns an `OrderIn` whose values are their declared types, or raises `ShapeError` whose `problems` lists each `{field, message}`, with paths such as `lines[0].quantity`. A field the shape doesn't name is dropped; a shape with `refuse_unknown = True` reports it instead. Type hints are never read.
+- **A route takes a shape with `@accepts(OrderIn)`,** `.accepts(OrderIn)` on the route chain or the `accepts=` route option. The body will be read after authentication and the before-middleware. If it doesn't fit, the answer is the `VALIDATION_FAILED` 400 envelope with every problem under `errors`, and the handler isn't called. If it fits, the clean data is `request.data` and `request.body` still holds what was sent.
+- Swagger shows a route's shape as its request body, with nested shapes as their own components.
+- What counts as a whole number, a number, a yes/no, a date and text comes from one table, the same in all four frameworks (`shapes_contract.json`). Data nested more than 32 levels deep is refused before any field is read.
+- An app that declares no shape answers exactly as it did on 3.13.173, compared against a recording made there.
+
 ### Fixed
 
 - A JSON body nested deeper than the parser can follow, 100000 lists inside each other say, reaches the route as malformed JSON: `request.body` holds the raw text. Up to 3.13.173 the built-in server dropped the connection with no answer and uvicorn sent a bare 500, on every JSON route.

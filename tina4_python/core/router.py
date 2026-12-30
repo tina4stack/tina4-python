@@ -100,6 +100,14 @@ class RouteRef:
         self._route["max_body_size"] = _valid_body_limit(limit)
         return self
 
+    def accepts(self, shape):
+        """Read this route's body against ``shape`` before the handler runs.
+
+        Bad data is answered with the ``VALIDATION_FAILED`` 400 envelope and
+        the handler isn't called; good data is ``request.data`` (ADR-0124)."""
+        self._route["accepts"] = _valid_shape(shape)
+        return self
+
     def middleware(self, *middleware_classes):
         """Append middleware class(es) to this route.
 
@@ -470,6 +478,11 @@ class Router:
             "swagger_meta": swagger_meta or options.get("swagger_meta", {}),
             "template": template or options.get("template"),
         }
+        # A shape (ADR-0124) is only ever added when one is given, so a route
+        # without one is the same dict it always was.
+        shape = options["accepts"] if "accepts" in options else getattr(handler, "_accepts", None)
+        if shape is not None:
+            route["accepts"] = _valid_shape(shape)
         if getattr(handler, "_cached", False) or options.get("cached"):
             _mark_cached(route, getattr(handler, "_cache_max_age", None) or options.get("cache_max_age"))
 
@@ -1170,6 +1183,37 @@ def max_body_size(limit: int):
             ref._route["max_body_size"] = limit
         return fn
     return decorator
+
+
+def accepts(shape):
+    """Read the route's body against ``shape`` before the handler runs (ADR-0124).
+
+        @post("/api/orders")
+        @accepts(OrderIn)
+        async def create(request, response):
+            return response(request.data.lines[0].quantity)   # a whole number
+
+    Bad data gets the ``VALIDATION_FAILED`` 400 envelope with every problem
+    under ``errors``, and the handler isn't called. ``request.body`` still holds
+    what was sent. Works above or below the route decorator.
+    """
+    shape = _valid_shape(shape)
+
+    def decorator(fn):
+        # Below the route decorators: registration reads this attribute.
+        fn._accepts = shape
+        # Above them: every route already registered for this handler.
+        for ref in getattr(fn, "_route_refs", ()):
+            ref._route["accepts"] = shape
+        return fn
+    return decorator
+
+
+def _valid_shape(shape):
+    from tina4_python.shapes import Shape
+    if not (isinstance(shape, type) and issubclass(shape, Shape)):
+        raise TypeError(f"accepts() takes a Shape class, not {shape!r}")
+    return shape
 
 
 def _valid_body_limit(limit) -> int:
