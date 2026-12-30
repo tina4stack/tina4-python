@@ -6,6 +6,7 @@
 
 # Tests for tina4_python.container — Lightweight DI container
 import threading
+import time
 import pytest
 from tina4_python.container import Container
 
@@ -305,6 +306,102 @@ class TestThreadSafety:
             assert c.has(f"svc-{i}") is True
             assert resolved[f"svc-{i}"] == i
             assert c.get(f"svc-{i}") == i
+
+
+# ── Nested resolution: a factory that calls get() ─────────────────
+
+
+def _resolve_in_thread(fn, timeout=5):
+    """Run *fn* on a real thread and report (finished, value, error).
+
+    A daemon thread with a join timeout, so a deadlocked get() fails the test
+    instead of hanging the suite.
+    """
+    outcome = {}
+
+    def target():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # RecursionError is what a cycle raises
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return (not worker.is_alive(), outcome.get("value"), outcome.get("error"))
+
+
+class TestNestedResolution:
+    """A factory may resolve its own dependencies from the same container.
+
+    get() used to hold a non-reentrant lock while the factory ran, so a
+    factory calling get() blocked on the lock its own thread held, forever.
+    """
+
+    def test_transient_factory_resolves_singleton_dependency(self):
+        c = Container()
+        c.singleton("db", lambda: {"conn": "sqlite"})
+        c.register("repo", lambda: {"repo": "users", "db": c.get("db")})
+
+        finished, repo, error = _resolve_in_thread(lambda: c.get("repo"))
+
+        assert finished, "get('repo') deadlocked resolving its 'db' dependency"
+        assert error is None
+        assert repo["db"] is c.get("db")
+
+    def test_singleton_factory_resolves_two_levels_deep(self):
+        c = Container()
+        c.singleton("config", lambda: {"dsn": "sqlite:///app.db"})
+        c.singleton("db", lambda: {"dsn": c.get("config")["dsn"]})
+        c.singleton("service", lambda: {"db": c.get("db")})
+
+        finished, service, error = _resolve_in_thread(lambda: c.get("service"))
+
+        assert finished, "a two-level singleton chain deadlocked"
+        assert error is None
+        assert service["db"]["dsn"] == "sqlite:///app.db"
+        assert c.get("service") is service
+
+    def test_racing_threads_build_a_slow_singleton_once(self):
+        c = Container()
+        builds = []
+
+        def build():
+            builds.append(threading.get_ident())
+            time.sleep(0.2)  # wide window: an unguarded build would run twice
+            return object()
+
+        c.singleton("db", build)
+        start = threading.Barrier(2)
+        results = []
+
+        def racer():
+            start.wait()
+            results.append(c.get("db"))
+
+        threads = [threading.Thread(target=racer) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert len(builds) == 1, f"singleton factory ran {len(builds)} times"
+        assert len(results) == 2
+        assert results[0] is results[1]
+
+    def test_circular_dependency_raises_instead_of_hanging(self):
+        c = Container()
+        c.singleton("a", lambda: {"b": c.get("b")})
+        c.singleton("b", lambda: {"a": c.get("a")})
+
+        finished, _, error = _resolve_in_thread(lambda: c.get("a"))
+
+        assert finished, "a circular dependency hung instead of failing"
+        assert isinstance(error, RecursionError)
+        # The failed build left nothing half-made: both names still resolve
+        # once the cycle is broken.
+        c.singleton("b", lambda: "b")
+        assert c.get("a") == {"b": "b"}
 
 
 # ── Multiple Independent Containers ───────────────────────────────

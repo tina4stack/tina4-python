@@ -9,6 +9,12 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## Unreleased
+
+### Fixed
+
+- **A container factory can ask the container for its own dependencies.** `container.register("repo", lambda: Repo(container.get("db")))` hung forever: `get()` held its lock while the factory ran, and the nested `get()` waited on that same lock. The lock is re-entrant now. A singleton is still built once however many threads ask for it at the same moment, and a circular dependency raises `RecursionError` instead of hanging, the way the PHP, Ruby and Node containers fail on one.
+
 ## 3.13.173 - 2026-12-21
 
 ### Security
