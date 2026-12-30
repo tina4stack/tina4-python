@@ -769,6 +769,49 @@ class TestQueueGenerator:
         _gen_queue("invoices", {})
         assert "already exists" in capsys.readouterr().out
 
+    def test_next_steps_name_the_topic_and_a_real_command(self):
+        steps = cli_module._next_steps_for("queue", "send-email", {}, {})
+        assert "Run the worker: tina4python queue work send-email" in steps
+        # Nothing starts src/services on `tina4 serve`; the step said it did.
+        assert not any("tina4 serve" in s for s in steps)
+
+    def test_consumer_handles_a_job_then_stops_with_the_runner(self, tmp_project):
+        """The generated consumer runs on the REAL ServiceRunner thread, takes a
+        real job off the file-backed Queue, and returns when runner.stop() sets
+        the stop event. It used to wrap Queue.consume(), which never returns, so
+        stop() waited out its 5 s join and left the thread polling."""
+        import threading
+        import time
+        from tina4_python.queue import Queue
+        from tina4_python.service import ServiceRunner
+
+        _gen_queue("send-email", {})
+        path = tmp_project / "src" / "services" / "send_email_consumer.py"
+        src = path.read_text(encoding="utf-8")
+        stub = next(line for line in src.splitlines() if "raise NotImplementedError(" in line)
+        # Fill the AI-FILL body the way a developer does: edit the generated file.
+        path.write_text("SEEN = []\n" + src.replace(stub, "    SEEN.append(data)"), encoding="utf-8")
+        mod = _load_generated(path, "gen_queue_send_email")
+
+        Queue(topic="send-email").push({"to": "a@b.c"})
+        runner = ServiceRunner()
+        runner.register(mod.service["name"], mod.service["handler"], daemon=mod.service["daemon"])
+        runner.start()
+        try:
+            deadline = time.time() + 5
+            while not mod.SEEN and time.time() < deadline:
+                time.sleep(0.02)
+            assert mod.SEEN == [{"to": "a@b.c"}], "the consumer never handled the job"
+            assert Queue(topic="send-email").size() == 0
+
+            started = time.time()
+            runner.stop()
+            alive = [t for t in threading.enumerate() if t.name == "svc-send-email-consumer"]
+            assert alive == [], "the consumer kept polling after runner.stop()"
+            assert time.time() - started < 2.0
+        finally:
+            runner._stop_event.set()
+
 
 def ServiceRunnerNames(tmp_project):
     from tina4_python.service import ServiceRunner
