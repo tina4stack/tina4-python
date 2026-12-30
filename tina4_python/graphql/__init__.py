@@ -35,6 +35,24 @@ import sys
 from typing import Any
 
 
+# ── HTTP media type ───────────────────────────────────────────
+
+# The only request media type the built-in route takes.
+JSON_MEDIA_TYPE = "application/json"
+JSON_REQUIRED_MESSAGE = "GraphQL requires a Content-Type of application/json"
+
+
+def is_json_media_type(content_type) -> bool:
+    """True when a Content-Type header names exactly ``application/json``.
+
+    The media type is the part before any ``;``, trimmed, compared
+    case-insensitively. A substring test is not enough: a value such as
+    ``text/plain; application/json`` contains it, yet a browser treats it as
+    text/plain and sends it cross-site with no CORS preflight.
+    """
+    return str(content_type or "").split(";", 1)[0].strip().lower() == JSON_MEDIA_TYPE
+
+
 # ── Lexer ─────────────────────────────────────────────────────
 
 class Token:
@@ -522,7 +540,8 @@ class GraphQL:
                                    are wired into the schema. Set to false
                                    to opt out and build the schema manually.
         TINA4_GRAPHQL_ENDPOINT     Default URL path for the HTTP endpoint
-                                   (default: "/graphql"). Read by .endpoint.
+                                   (default: "/graphql"). Read by .endpoint and
+                                   used by register_route().
     """
 
     # ── Class-level resolver registry ──────────────────────────────────
@@ -723,6 +742,60 @@ class GraphQL:
     def execute_json(self, query: str, variables: dict = None, context: dict = None) -> str:
         """Execute and return JSON string."""
         return json.dumps(self.execute(query, variables, context))
+
+    # ── HTTP route ─────────────────────────────────────────────────────
+
+    def register_route(self, path: str = None):
+        """Serve this engine over HTTP: ``POST <path>`` (default ``self.endpoint``).
+
+        ``path`` falls back to ``TINA4_GRAPHQL_ENDPOINT``, then ``/graphql``; a
+        missing leading ``/`` is added. Same route as tina4-php's ``register()``
+        and tina4-ruby's ``register_route``::
+
+            gql = GraphQL()
+            gql.schema.from_orm(Product)
+            gql.register_route()                # POST /graphql
+            gql.register_route("/api/graphql")  # custom path
+
+        The route is public (no bearer token): a resolver that needs a user
+        reads ``context["request"]``. Chain ``.secure()`` on the returned
+        ``RouteRef`` to require a token instead.
+
+        It takes only the ``application/json`` media type (415 for anything
+        else). A browser sends a cross-site POST without a CORS preflight only
+        as text/plain, form-urlencoded or multipart, so a forged cross-site
+        form cannot reach a resolver. It does NOT opt out of CSRF: with
+        ``TINA4_CSRF`` on, a browser POST still needs a form token or a bearer
+        token.
+
+        The body is ``{"query": ..., "variables": {...}}``; the reply is the
+        ``{"data": ..., "errors": [...]}`` envelope ``execute`` returns.
+        """
+        from tina4_python.core.router import Router
+
+        path = str(path or self.endpoint or "/graphql")
+        if not path.startswith("/"):
+            path = "/" + path
+        engine = self
+
+        async def graphql_route(request, response):
+            if not is_json_media_type(request.content_type):
+                return response({"data": None, "errors": [{"message": JSON_REQUIRED_MESSAGE}]}, 415)
+            try:
+                body = json.loads(request.raw_body or b"")
+            except ValueError:
+                return response({"data": None, "errors": [{"message": "Invalid JSON in request body"}]})
+            if not isinstance(body, dict):
+                body = {}
+            variables = body.get("variables")
+            result = engine.execute(
+                str(body.get("query") or ""),
+                variables if isinstance(variables, dict) else {},
+                {"request": request},
+            )
+            return response(result)
+
+        return Router.post(path, graphql_route).no_auth()
 
     def _assert_complexity(self, selections: list, fragments: dict) -> None:
         """Count the expanded selection nodes, aborting past ``max_nodes`` (F2).
