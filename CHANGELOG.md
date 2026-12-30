@@ -11,6 +11,10 @@ authority for shipped versions.
 
 ## Unreleased
 
+### Security
+
+- **A GraphQL query gets only the fields its type declares.** Nothing checked a selected field against its type, so a resolver that returned whole rows (`db.fetch("SELECT * ...").records`) handed over any column a client named, a password hash the type leaves out included. A field the type does not declare is now refused with `Cannot query field "x" on type "T".`, and an object-typed field asked for with no selection set is refused with `Field "x" of type "T" must have a selection of subfields.` Both are the GraphQL spec's rules, and both run before any resolver. A query that relied on either now gets an error instead of data: declare the field on the type. A type the schema does not declare is not checked.
+
 ### Fixed
 
 - **A container factory can ask the container for its own dependencies.** `container.register("repo", lambda: Repo(container.get("db")))` hung forever: `get()` held its lock while the factory ran, and the nested `get()` waited on that same lock. The lock is re-entrant now. A singleton is still built once however many threads ask for it at the same moment, and a circular dependency raises `RecursionError` instead of hanging, the way the PHP, Ruby and Node containers fail on one.
@@ -19,6 +23,7 @@ authority for shipped versions.
 - The built-in server's ASGI `receive()` now does what the ASGI spec says after the request body: it waits, and answers `http.disconnect` when the client closes. Only a streamed response asks for it.
 - The consumer `tina4python generate queue` writes stops when its service stops. It wrapped `Queue.consume()`, which never returns, so `runner.stop()` waited out its five-second join and left the thread polling the queue. It now takes one job at a time with `pop()` and returns once `context.stop_event` is set, waking at once when it is idle. Existing consumer files are not rewritten: generate a new one or copy the loop across.
 - `generate queue` no longer says `tina4 serve` runs the consumer: nothing starts `src/services` on serve. The step now reads `Run the worker: tina4python queue work <topic>`.
+- A GraphQL resolver that returns `db.fetch(...)` gets the selected fields of each row, as a list. The result came back as one object with every field null.
 
 ## 3.13.173 - 2026-12-21
 
