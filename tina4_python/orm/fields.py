@@ -194,9 +194,9 @@ class Field:
                     f"Field '{self.name}': maximum value is {self.max_value}, got {value}"
                 )
 
-        # Regex pattern
+        # Regex pattern: the whole value must match, not a part of it
         if self.regex and isinstance(value, str):
-            if not self.regex.match(value):
+            if not self.regex.fullmatch(value):
                 raise ValueError(
                     f"Field '{self.name}': value does not match pattern {self.regex_pattern}"
                 )
@@ -239,7 +239,8 @@ class Field:
                 errors.append(f"{name} must be at least {self.min_length} characters")
             if self.max_length is not None and len(value) > self.max_length:
                 errors.append(f"{name} must be at most {self.max_length} characters")
-            if self.regex is not None and not self.regex.match(value):
+            # The whole value must match: match() alone took "abcx" for "abc".
+            if self.regex is not None and not self.regex.fullmatch(value):
                 errors.append(f"{name} does not match the required format")
 
         if isinstance(value, (int, float)) and not isinstance(value, bool):

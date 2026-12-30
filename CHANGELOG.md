@@ -24,6 +24,11 @@ authority for shipped versions.
 - The consumer `tina4python generate queue` writes stops when its service stops. It wrapped `Queue.consume()`, which never returns, so `runner.stop()` waited out its five-second join and left the thread polling the queue. It now takes one job at a time with `pop()` and returns once `context.stop_event` is set, waking at once when it is idle. Existing consumer files are not rewritten: generate a new one or copy the loop across.
 - `generate queue` no longer says `tina4 serve` runs the consumer: nothing starts `src/services` on serve. The step now reads `Run the worker: tina4python queue work <topic>`.
 - A GraphQL resolver that returns `db.fetch(...)` gets the selected fields of each row, as a list. The result came back as one object with every field null.
+- **A pattern has to match the whole value.** `Validator.regex()` and a field's `regex=` only checked that the value started with a match, so `regex=r"[0-9]{4}"` took `"1234abc"`, `"a|b"` took `"ab"`, and `r"^abc$"` took `"abc\n"`. Now the whole value must match, from the first character to the last. PHP, Ruby and Node matched anywhere in the value, so they took `"x1234"` as well; all four answer the same now.
+
+### Upgrading
+
+- A pattern that relied on matching only the start of the value now refuses the rest. To keep the old answer, say so in the pattern: `"abc.*"` for "starts with", `".*abc.*"` for "contains". A pattern already written with `^` and `$` answers as before, except that a trailing newline no longer slips past the `$`.
 
 ## 3.13.173 - 2026-12-21
 
