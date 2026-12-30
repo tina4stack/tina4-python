@@ -67,6 +67,7 @@ class TestMssqlMissingTableHint:
             db.close()
 
 
+@pytest.mark.firebird
 class TestFirebirdMissingTableHint:
     def test_hint_present(self):
         url = os.environ.get("TINA4_TEST_FIREBIRD_URL")

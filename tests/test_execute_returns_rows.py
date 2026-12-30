@@ -151,9 +151,11 @@ def test_execute_update_without_returning_keeps_its_return_value(engine):
     assert engine.committed_rows() == 3
 
 
+# The idle-in-transaction symptom is PostgreSQL's (pg_stat_activity), so this
+# case runs on postgres only. It used to take every engine and return early on
+# the other five: five passes that could never fail.
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 def test_execute_select_leaves_no_transaction_open_on_postgres(engine):
-    if engine.name != "postgres":
-        return  # the idle-in-transaction symptom is PostgreSQL's; the other cases cover the rest
     from tina4_python.database import Database
     engine.db.execute(f"SELECT id FROM {engine.table} WHERE id = ?", [1])
     pid = engine.db._get_adapter()._conn.info.backend_pid
