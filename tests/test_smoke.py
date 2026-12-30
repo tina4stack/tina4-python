@@ -15,6 +15,8 @@ import time
 
 import pytest
 
+from conftest import Clients, client_frame
+
 from tina4_python.core.router import Router, get, post
 from tina4_python.core.request import Request
 from tina4_python.core.response import Response
@@ -588,12 +590,14 @@ class TestWebSocket:
         assert frame[2:] == payload
 
     @pytest.mark.asyncio
-    async def test_read_frame(self):
+    async def test_read_frame(self, ws_echo_server):
+        # A masked client frame crosses a real socket to a real Tina4 server,
+        # which echoes it; read_frame parses the server's frame off the socket.
         payload = b"async test"
-        frame = build_frame(OP_TEXT, payload)
-        reader = asyncio.StreamReader()
-        reader.feed_data(frame)
-        fin, opcode, data = await read_frame(reader)
+        async with Clients() as clients:
+            client = await clients.open(ws_echo_server, "/echo")
+            await client.send(client_frame(payload))
+            fin, opcode, data = await asyncio.wait_for(read_frame(client.reader), 5)
         assert fin is True
         assert opcode == OP_TEXT
         assert data == payload
@@ -1178,16 +1182,18 @@ class TestWebSocketAdvanced:
         assert length == 200
 
     @pytest.mark.asyncio
-    async def test_read_frame_roundtrip_various_sizes(self):
-        for size in [0, 1, 125, 126, 1000]:
-            payload = b"a" * size
-            frame = build_frame(OP_TEXT, payload)
-            reader = asyncio.StreamReader()
-            reader.feed_data(frame)
-            fin, opcode, data = await read_frame(reader)
-            assert fin is True
-            assert opcode == OP_TEXT
-            assert data == payload
+    async def test_read_frame_roundtrip_various_sizes(self, ws_echo_server):
+        # Every length form both ways over a real socket: 7-bit (0, 1, 125),
+        # 16-bit (126, 1000) and 64-bit (65536).
+        async with Clients() as clients:
+            client = await clients.open(ws_echo_server, "/echo")
+            for size in [0, 1, 125, 126, 1000, 65536]:
+                payload = b"a" * size
+                await client.send(client_frame(payload))
+                fin, opcode, data = await asyncio.wait_for(read_frame(client.reader), 5)
+                assert fin is True
+                assert opcode == OP_TEXT
+                assert data == payload, f"size {size}"
 
 
 # ── 38. DevMailbox Advanced ──────────────────────────────────────
