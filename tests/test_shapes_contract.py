@@ -381,6 +381,13 @@ def test_a_pattern_matches_the_whole_text_not_a_part_of_it():
             assert [e["message"] for e in validator.errors()] == [p["message"] for p in row["problems"]]
 
 
+def test_swagger_publishes_a_shapes_pattern_anchored():
+    # SHP-28: JSON Schema's pattern matches anywhere, so the whole-text rule is
+    # published as ^(?:pattern)$.
+    from tina4_python.swagger import Swagger
+    assert Swagger._shape_schema(PatternIn) == CASES["SHP-28"]["then"]["swagger_component"]
+
+
 def test_problem_messages_use_the_validators_existing_words():
     for row in CASES["SHP-22"]["given"]["rows"]:
         assert read_problems(RulesIn, row["data"]) == row["problems"], row["data"]
