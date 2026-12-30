@@ -21,7 +21,12 @@ authority for shipped versions.
 
 ### Fixed
 
+- `Validator.integer` follows the same table as shapes. Python accepted `1.5` and `"1_000"`, because `int()` reads both, while PHP and Node refused them.
 - A JSON body nested deeper than the parser can follow, 100000 lists inside each other say, reaches the route as malformed JSON: `request.body` holds the raw text. Up to 3.13.173 the built-in server dropped the connection with no answer and uvicorn sent a bare 500, on every JSON route.
+
+### Upgrading
+
+- **`Validator.integer` refuses more than it did.** A whole number is a JSON number with no fraction, or plain digits with an optional sign, from -9007199254740991 to 9007199254740991. It now refuses `1.5` and any other number with a fraction, `"1_000"`, text with a space round the digits, digits from other scripts, and whole numbers past that range, which it accepted. `true`, hex and `"1e3"` stay refused. If a client sends one of these, have it send plain digits, or read the field as a number. The message for an out-of-range value is `<field> must be at most 9007199254740991` (or at least the negative).
 
 ## 3.13.173 - 2026-12-21
 

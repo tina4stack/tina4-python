@@ -90,22 +90,21 @@ class Validator:
         return self
 
     def integer(self, field: str) -> "Validator":
-        """Check that a field is an integer (or can be parsed as one)."""
+        """Check that a field is a whole number, by the shapes conversion table.
+
+        A whole JSON number, or plain decimal digits with an optional sign, held
+        to +/-9007199254740991. 1.5, true, "0x1A", "1_000" and "1e3" are refused
+        (ADR-0124; the four frameworks disagreed on these before 3.13.175).
+        """
         value = self._data.get(field)
         if value is None:
             return self
-        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        from tina4_python.shapes.convert import to_whole
+        ok, problem = to_whole(value)
+        if not ok:
             self._errors.append({
                 "field": field,
-                "message": f"{field} must be an integer",
-            })
-            return self
-        try:
-            int(value)
-        except (ValueError, TypeError):
-            self._errors.append({
-                "field": field,
-                "message": f"{field} must be an integer",
+                "message": f"{field} {problem}",
             })
         return self
 
