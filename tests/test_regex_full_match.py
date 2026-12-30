@@ -95,6 +95,29 @@ def test_a_pattern_keeps_its_flags():
     assert not orm_accepts("(?i)ABC", "xabc")
 
 
+def test_swagger_publishes_a_field_pattern_anchored():
+    # JSON Schema's pattern matches anywhere, so the field's whole-value rule is
+    # published as ^(?:pattern)$ and a client validates what the server accepts.
+    from tina4_python.swagger import Swagger
+
+    class FullMatchDoc(ORM):
+        table_name = "fullmatch_doc"
+        id = IntegerField(primary_key=True, auto_increment=True)
+        code = StringField(regex="a|b")
+        anchored = StringField(regex="^abc$")
+        free = StringField()
+
+    props = Swagger._model_schema(FullMatchDoc)["properties"]
+    assert props["code"] == {"type": "string", "pattern": "^(?:a|b)$"}
+    assert props["anchored"] == {"type": "string", "pattern": "^(?:^abc$)$"}
+    assert "pattern" not in props["free"]
+    # the published text answers as the server does, in an ECMA-style search
+    published = re.compile(props["code"]["pattern"])
+    for value, matches in [("a", True), ("b", True), ("ab", False), ("xa", False)]:
+        assert bool(published.search(value)) is matches, value
+        assert validator_accepts("a|b", value) is matches, value
+
+
 def test_a_partly_matching_value_never_reaches_the_database(tmp_path):
     db = Database(f"sqlite:///{tmp_path / 'fullmatch.db'}")
     db.execute("CREATE TABLE fullmatch_save (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT)")

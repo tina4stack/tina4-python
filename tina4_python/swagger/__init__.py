@@ -851,7 +851,9 @@ class Swagger:
         if getattr(field, "max_value", None) is not None:
             schema["maximum"] = field.max_value
         if getattr(field, "regex_pattern", None):
-            schema["pattern"] = field.regex_pattern
+            # JSON Schema's pattern matches anywhere; the field matches the whole
+            # value, so publish it anchored and a client checks the same rule.
+            schema["pattern"] = f"^(?:{field.regex_pattern})$"
         if getattr(field, "choices", None):
             schema["enum"] = list(field.choices)
         if getattr(field, "primary_key", False) and getattr(field, "auto_increment", False):

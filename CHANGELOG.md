@@ -29,6 +29,7 @@ authority for shipped versions.
 ### Upgrading
 
 - A pattern that relied on matching only the start of the value now refuses the rest. To keep the old answer, say so in the pattern: `"abc.*"` for "starts with", `".*abc.*"` for "contains". A pattern already written with `^` and `$` answers as before, except that a trailing newline no longer slips past the `$`.
+- Swagger publishes a field's `regex=` as `^(?:pattern)$`: `regex="a|b"` reads `"pattern": "^(?:a|b)$"` in the model schema, so a client that validates against the OpenAPI document checks the whole value too. A client or snapshot that compares the pattern text sees the new string.
 
 ## 3.13.173 - 2026-12-21
 
