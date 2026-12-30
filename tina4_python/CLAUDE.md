@@ -1336,11 +1336,25 @@ from tina4_python.graphql import GraphQL
 gql = GraphQL()
 gql.schema.from_orm(User)
 gql.schema.from_orm(Product)
-# The engine serves HTTP at gql.endpoint (default "/graphql", set via TINA4_GRAPHQL_ENDPOINT).
-# To wire it manually, call gql.execute_json(...) from a @post route.
+gql.register_route()            # serve it: POST /graphql
 ```
 
 `from_orm()` creates: type, single query (`user(id: ID)`), list query (`users(limit, offset)`), create/update/delete mutations.
+
+### Serving it over HTTP
+
+`gql.register_route(path=None)` registers the built-in route, the same one tina4-php's `register()`
+and tina4-ruby's `register_route` serve. Use it instead of writing your own `@post` route.
+
+- **Path:** the argument, else `TINA4_GRAPHQL_ENDPOINT`, else `/graphql` (a missing leading `/` is added).
+- **Public:** no bearer token needed. A resolver that needs a user reads `ctx["request"]`. The call
+  returns the `RouteRef`, so `gql.register_route().secure()` requires a token instead.
+- **JSON only:** the media type (before any `;`, trimmed, any case) must be exactly `application/json`.
+  Anything else gets 415 with `{"data": null, "errors": [{"message": "GraphQL requires a Content-Type of application/json"}]}`.
+- **CSRF still applies:** with `TINA4_CSRF=true` a browser POST needs a form token or a bearer token.
+- **Envelope:** `{"query", "variables"}` in; `{"data": ..., "errors": [...]}` out, as `execute` returns it.
+  Malformed JSON gets `Invalid JSON in request body`.
+- POST only: there is no GET handler and no GraphiQL page.
 
 ### Manual schema
 
