@@ -6,13 +6,17 @@
 
 # Tina4 v3 test configuration
 
+import asyncio as _asyncio
 import atexit as _atexit
+import base64 as _base64
 import os
 import re as _re
 import shutil as _shutil
+import struct as _struct
 import sys
 import tempfile as _tempfile
 from pathlib import Path
+from types import SimpleNamespace as _SimpleNamespace
 
 import pytest
 
@@ -108,6 +112,8 @@ _OPTIONAL_ENGINE_COORDINATES = {
     "postgres": "TINA4_TEST_PG_URL",
     "postgis": "TINA4_TEST_POSTGIS_URL",
     "mysql": "TINA4_TEST_MYSQL_URL",
+    # A second MySQL 8 started without TLS (tests/test_mysql_transport.py).
+    "mysql-notls": "TINA4_TEST_MYSQL_NOTLS_URL",
     "mssql": "TINA4_TEST_MSSQL_URL",
     "swoole": "TINA4_TEST_SWOOLE",
     "oidc": "TINA4_TEST_OIDC_ISSUER",
@@ -768,3 +774,211 @@ def _tina4_fresh_rate_limit_policy():
     server_module = sys.modules.get("tina4_python.core.server")
     if server_module is not None:
         server_module._rate_limiter.reset()
+
+
+# ── Real WebSocket connections on real loopback sockets ─────────────────────
+#
+# A WebSocketConnection needs a StreamReader/StreamWriter pair. These come from
+# a real listening socket on 127.0.0.1 and a real client socket connected to it,
+# so every frame the framework writes crosses the kernel and every peer address
+# is the one the kernel reports. Nothing stands in for the transport.
+
+
+class WsPeer:
+    """The client end of a real loopback TCP connection: it writes the bytes a
+    client would send and reads the frames the server side really wrote."""
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+
+    async def send(self, data: bytes):
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def frame(self, timeout=5.0):
+        from tina4_python.websocket import _read_frame
+        return await _asyncio.wait_for(_read_frame(self.reader), timeout)
+
+    async def receive(self, count, timeout=5.0):
+        """The next `count` data messages: str for text frames, bytes for binary."""
+        from tina4_python.websocket import OP_BINARY, OP_TEXT
+        messages = []
+        for _ in range(count):
+            _fin, opcode, payload = await self.frame(timeout)
+            assert opcode in (OP_TEXT, OP_BINARY), f"expected a data frame, got opcode {opcode:#x}"
+            messages.append(payload.decode("utf-8") if opcode == OP_TEXT else payload)
+        return messages
+
+
+@pytest.fixture
+async def connections():
+    """Real loopback socket pairs and the WebSocketConnections built on them.
+
+    ``await connections.pair(client_host=...)`` returns a namespace with the
+    server side ``reader``/``writer`` and the client ``peer``.
+    ``await connections.open(conn_id, path=..., headers=..., params=...)`` wraps
+    a pair in a WebSocketConnection (``.peer`` is the client end); ``dead=True``
+    really tears the server socket down first, so every write fails.
+    ``client_host`` binds the client to another loopback address (127.0.0.2
+    works on Linux and Windows), so the peer address differs from the server's.
+    Every server, socket and writer is closed when the test ends.
+    """
+    from tina4_python.websocket import WebSocketConnection
+
+    servers, writers = [], []
+
+    async def pair(client_host="127.0.0.1"):
+        accepted = _asyncio.get_running_loop().create_future()
+
+        async def on_accept(reader, writer):
+            accepted.set_result((reader, writer))
+
+        server = await _asyncio.start_server(on_accept, "127.0.0.1", 0)
+        servers.append(server)
+        client_reader, client_writer = await _asyncio.open_connection(
+            "127.0.0.1", server.sockets[0].getsockname()[1], local_addr=(client_host, 0))
+        server_reader, server_writer = await accepted
+        writers.extend([client_writer, server_writer])
+        return _SimpleNamespace(reader=server_reader, writer=server_writer,
+                               peer=WsPeer(client_reader, client_writer))
+
+    async def open_connection(conn_id=None, path="/", dead=False, headers=None,
+                              params=None, client_host="127.0.0.1"):
+        ends = await pair(client_host)
+        connection = WebSocketConnection(ends.reader, ends.writer, path, headers, params)
+        if conn_id is not None:
+            connection.id = conn_id
+        connection.peer = ends.peer
+        if dead:
+            # The client is gone and its socket torn down: every write now
+            # really fails.
+            ends.writer.close()
+            await ends.writer.wait_closed()
+        return connection
+
+    yield _SimpleNamespace(pair=pair, open=open_connection)
+    for writer in writers:
+        writer.close()
+    for server in servers:
+        server.close()
+        await server.wait_closed()
+
+
+# ── A real client for a real Tina4 WebSocket server ─────────────────────────
+#
+# The client side of the RFC 6455 conversation, written by hand on a real
+# socket: it performs the upgrade, sends masked client frames byte for byte
+# and reads the server's frames back, so what a test asserts is what crossed
+# the wire to and from the framework's own server.
+
+
+def client_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    """A masked client frame (a client must mask), in the shortest length form."""
+    n = len(payload)
+    if n < 126:
+        head = bytes([0x80 | opcode, 0x80 | n])
+    elif n < 65536:
+        head = bytes([0x80 | opcode, 0x80 | 126]) + _struct.pack(">H", n)
+    else:
+        head = bytes([0x80 | opcode, 0x80 | 127]) + _struct.pack(">Q", n)
+    mask = os.urandom(4)
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+class Client:
+    """A raw upgraded WebSocket client on a real socket to a real Tina4 server."""
+
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+
+    @classmethod
+    async def open(cls, port: int, path: str) -> "Client":
+        reader, writer = await _asyncio.wait_for(_asyncio.open_connection("127.0.0.1", port), 5)
+        key = _base64.b64encode(os.urandom(16)).decode()
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+                     f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        head = await _asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        assert b" 101 " in head.split(b"\r\n")[0], head
+        return cls(reader, writer)
+
+    async def send(self, data: bytes) -> None:
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def text(self, timeout: float = 10) -> str:
+        """The next text frame the server sends (server frames are unmasked)."""
+        async def read():
+            while True:
+                b0, b1 = await self.reader.readexactly(2)
+                n = b1 & 0x7F
+                if n == 126:
+                    n = _struct.unpack(">H", await self.reader.readexactly(2))[0]
+                elif n == 127:
+                    n = _struct.unpack(">Q", await self.reader.readexactly(8))[0]
+                payload = await self.reader.readexactly(n)
+                if b0 & 0x0F == 0x1:
+                    return payload.decode()
+        return await _asyncio.wait_for(read(), timeout)
+
+    async def closed_within(self, seconds: float = 3) -> bool:
+        """True once the server has closed the connection (EOF or reset)."""
+        try:
+            while True:
+                chunk = await _asyncio.wait_for(self.reader.read(65536), seconds)
+                if not chunk:
+                    return True
+        except (_asyncio.TimeoutError, TimeoutError):
+            return False
+        except (ConnectionError, OSError):
+            return True
+
+    def close(self) -> None:
+        self.writer.close()
+
+
+class Clients:
+    """Every client a test opens, closed on the way out whether the test passed or not.
+
+    A client left open after a failed assertion keeps its server-side handler
+    alive, and since Python 3.12 Server.wait_closed() waits for it - a red test
+    would hang in teardown instead of failing.
+    """
+
+    def __init__(self):
+        self._opened: list[Client] = []
+
+    async def open(self, port: int, path: str) -> Client:
+        client = await Client.open(port, path)
+        self._opened.append(client)
+        return client
+
+    async def __aenter__(self) -> "Clients":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        for client in self._opened:
+            client.writer.close()
+            try:
+                await _asyncio.wait_for(client.writer.wait_closed(), 2)
+            except Exception:
+                pass
+
+
+@pytest.fixture
+async def ws_echo_server():
+    """A real standalone Tina4 WebSocketServer on an ephemeral loopback port.
+    ``/echo`` sends every message straight back. Yields the port."""
+    from tina4_python.websocket import WebSocketServer
+
+    server = WebSocketServer(host="127.0.0.1", port=0)
+
+    @server.route("/echo")
+    async def echo(conn):
+        @conn.on_message
+        async def on_message(message):
+            await conn.send(message)
+
+    await server.start()
+    yield server._server.sockets[0].getsockname()[1]
+    await _asyncio.wait_for(server.stop(), 10)

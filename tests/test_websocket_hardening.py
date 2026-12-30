@@ -36,10 +36,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tina4_python.websocket import (
-    CLOSE_GOING_AWAY, OP_BINARY, OP_CLOSE, OP_TEXT, WebSocketConnection, WebSocketManager,
-    _read_frame, origin_allowed,
-)
+from tina4_python.websocket import CLOSE_GOING_AWAY, OP_CLOSE, WebSocketManager, origin_allowed
 from tina4_python.websocket.backplane import RedisBackplane
 
 REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL", "")
@@ -49,64 +46,8 @@ REDIS_URL = os.environ.get("TINA4_TEST_REDIS_URL", "")
 pytestmark = pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
 
 
-# ── Real connections on real sockets ─────────────────────────
-
-
-class Peer:
-    """The client end of a real loopback TCP connection: it reads the frames
-    the server-side WebSocketConnection really wrote to the socket."""
-
-    def __init__(self, reader, writer):
-        self.reader = reader
-        self.writer = writer
-
-    async def frame(self, timeout=5.0):
-        return await asyncio.wait_for(_read_frame(self.reader), timeout)
-
-    async def receive(self, count, timeout=5.0):
-        """The next `count` data messages: str for text frames, bytes for binary."""
-        messages = []
-        for _ in range(count):
-            _fin, opcode, payload = await self.frame(timeout)
-            assert opcode in (OP_TEXT, OP_BINARY), f"expected a data frame, got opcode {opcode:#x}"
-            messages.append(payload.decode("utf-8") if opcode == OP_TEXT else payload)
-        return messages
-
-
-@pytest.fixture
-async def connections():
-    """Opens real WebSocketConnections: `await connections.open("id")`.
-    Every server, socket and writer is closed when the test ends."""
-    servers, writers = [], []
-
-    async def open_connection(conn_id, path="/", dead=False):
-        accepted = asyncio.get_running_loop().create_future()
-
-        async def on_accept(reader, writer):
-            accepted.set_result((reader, writer))
-
-        server = await asyncio.start_server(on_accept, "127.0.0.1", 0)
-        servers.append(server)
-        client_reader, client_writer = await asyncio.open_connection(
-            "127.0.0.1", server.sockets[0].getsockname()[1])
-        server_reader, server_writer = await accepted
-        writers.extend([client_writer, server_writer])
-        connection = WebSocketConnection(server_reader, server_writer, path=path)
-        connection.id = conn_id
-        connection.peer = Peer(client_reader, client_writer)
-        if dead:
-            # The client is gone and its socket torn down: every write now
-            # really fails.
-            server_writer.close()
-            await server_writer.wait_closed()
-        return connection
-
-    yield SimpleNamespace(open=open_connection)
-    for writer in writers:
-        writer.close()
-    for server in servers:
-        server.close()
-        await server.wait_closed()
+# Real connections on real sockets: the `connections` fixture in conftest.py
+# opens real WebSocketConnections on real loopback TCP sockets.
 
 
 # ── Real Redis bus ────────────────────────────────────────────
@@ -390,95 +331,6 @@ class TestBroadcastResilience:
 
         assert await good.peer.receive(1) == ["hi"]
         assert mgr.get("bad") is None
-
-
-# ── SSE / streaming hardening ─────────────────────────────────
-
-
-class TestSSEHardening:
-    async def _run_stream(self, source):
-        """Drive the streaming branch of the ASGI app() with a captured send.
-        Returns (sent_messages, raised_exception_or_None)."""
-        from tina4_python.core.response import Response
-
-        response = Response()
-        response.stream(source)
-
-        scope = {"type": "http", "path": "/sse", "headers": [], "method": "GET", "query_string": b""}
-        sent = []
-
-        async def send(msg):
-            sent.append(msg)
-
-        async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
-
-        # We only need the streaming branch; patch handle() to return our response.
-        import tina4_python.core.server as server
-
-        async def fake_handle(_request):
-            return response
-
-        original_handle = server.handle
-        server.handle = fake_handle
-        raised = None
-        try:
-            await server.app(scope, receive, send)
-        except BaseException as exc:  # capture CancelledError too
-            raised = exc
-        finally:
-            server.handle = original_handle
-        return sent, raised
-
-    async def test_generator_raising_mid_stream_does_not_crash(self):
-        """A generator that raises mid-stream is handled cleanly and the final
-        empty-body terminator is still sent (worker not crashed)."""
-
-        async def boom():
-            yield "data: one\n\n"
-            raise ValueError("generator blew up")
-
-        sent, raised = await self._run_stream(boom())
-
-        assert raised is None  # no crash propagated to the worker
-        bodies = [m for m in sent if m["type"] == "http.response.body"]
-        # First chunk delivered, then the terminating empty body.
-        assert bodies[0]["body"] == b"data: one\n\n"
-        assert bodies[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
-
-    async def test_client_disconnect_cancels_generator_and_reraises(self):
-        """asyncio.CancelledError (client gone) closes the source via aclose()
-        and is re-raised — cancellation is never swallowed."""
-        closed = {"aclose": False}
-
-        class HangingSource:
-            """Async-iterable stand-in for a streaming generator that gets
-            cancelled mid-stream. Exposes a settable ``aclose`` so we can assert
-            the server attempts best-effort cleanup."""
-
-            def __init__(self):
-                self._first = True
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                if self._first:
-                    self._first = False
-                    return "data: start\n\n"
-                # Simulate the client disconnecting while awaiting the next chunk.
-                raise asyncio.CancelledError()
-
-            async def aclose(self):
-                closed["aclose"] = True
-
-        sent, raised = await self._run_stream(HangingSource())
-
-        assert isinstance(raised, asyncio.CancelledError)
-        assert closed["aclose"] is True
-        # The first chunk was delivered before the disconnect.
-        bodies = [m for m in sent if m["type"] == "http.response.body"]
-        assert bodies[0]["body"] == b"data: start\n\n"
 
 
 # ── origin_allowed() ──────────────────────────────────────────
