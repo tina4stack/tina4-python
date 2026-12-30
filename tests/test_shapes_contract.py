@@ -418,12 +418,22 @@ def calls(request, response):
     return response({"calls": CALLS["n"]})
 
 
-# Three spellings of the same thing: the decorator, the chain and the option.
+def _own(name):
+    """A handler of its own per route, so no route borrows another's shape."""
+    def handler(request, response):
+        return shaped(request, response)
+    handler.__name__ = name
+    return handler
+
+
+# Four spellings of the same thing. The documented one first: @accepts below
+# the route decorator. Then @accepts above it, the chain, and the option.
 from tina4_python.core.router import accepts, noauth, post
-noauth()(accepts(OrderIn)(post("/shapes/orders")(shaped)))
-Router.post("/shapes/strict", lambda request, response: shaped(request, response)).accepts(StrictIn).no_auth()
+noauth()(post("/shapes/orders")(accepts(OrderIn)(_own("orders"))))
+noauth()(accepts(OrderIn)(post("/shapes/above")(_own("above"))))
+Router.post("/shapes/strict", _own("strict")).accepts(StrictIn).no_auth()
+Router.post("/shapes/option", _own("option"), auth_required=False, accepts=OrderIn)
 Router.post("/shapes/plain", plain, auth_required=False)
-Router.post("/shapes/option", shaped, auth_required=False, accepts=OrderIn)
 Router.get("/shapes/calls", calls)
 '''
 
@@ -545,13 +555,14 @@ def test_a_hostile_deeply_nested_body_on_a_route_is_a_400_not_a_500(wire):
         assert wire.calls() - before == then["calls_added"], row
 
 
-def test_the_accepts_route_option_checks_the_route_the_same_way(wire):
+@pytest.mark.parametrize("path", ["/shapes/above", "/shapes/option"])
+def test_accepts_above_the_route_decorator_and_as_a_route_option_check_the_route_the_same_way(wire, path):
     before = wire.calls()
-    status, body = wire.send("POST", "/shapes/option", {"json": {"customer": "Ada"}})
+    status, body = wire.send("POST", path, {"json": {"customer": "Ada"}})
     assert status == 400, body
     assert json.loads(body)["errors"] == [{"field": "lines", "message": "lines is required"}]
     assert wire.calls() == before
-    status, body = wire.send("POST", "/shapes/option", {"json": {"customer": "Ada", "lines": [{"product": "t", "quantity": "1"}]}})
+    status, body = wire.send("POST", path, {"json": {"customer": "Ada", "lines": [{"product": "t", "quantity": "1"}]}})
     assert status == 200, body
     assert json.loads(body)["data"]["lines"][0]["quantity"] == 1
 
