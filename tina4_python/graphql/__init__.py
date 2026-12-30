@@ -31,6 +31,7 @@ Supported:
 import json
 import os
 import re
+import sys
 from typing import Any
 
 
@@ -441,6 +442,26 @@ class Schema:
                           _make_orm_delete_resolver(orm_class, pk_field))
 
 
+def _named_type(declared) -> str:
+    """The named type inside a type reference: ``"[Item!]!"`` -> ``"Item"``."""
+    return str(declared or "").replace("!", "").replace("[", "").replace("]", "").strip()
+
+
+def _selectable(value):
+    """The value a selection set is applied to.
+
+    A resolver may return what ``db.fetch(...)`` returns, a DatabaseResult. It is
+    not a list, so the selection set was applied to the result object itself:
+    every selected field came back null, and a list field came back as one
+    object. A result is its rows. The class is looked up only when the database
+    package is loaded, because without it no DatabaseResult can exist.
+    """
+    adapter = sys.modules.get("tina4_python.database.adapter")
+    if adapter is not None and isinstance(value, adapter.DatabaseResult):
+        return value.records
+    return value
+
+
 def _make_orm_single_resolver(orm_class, pk_field):
     def resolve(root, args, ctx):
         obj = orm_class()
@@ -682,6 +703,11 @@ class GraphQL:
 
         resolvers = self.schema.queries if op["operation"] == "query" else self.schema.mutations
 
+        root_fields = {name: config.get("type") for name, config in resolvers.items()}
+        invalid = self._validate_selections(op["selections"], root_fields, None, fragments)
+        if invalid:
+            return {"data": None, "errors": invalid}
+
         for vdef in op.get("variables", []):
             if vdef["name"] not in variables and vdef["default"] is not None:
                 variables[vdef["name"]] = vdef["default"]
@@ -733,6 +759,67 @@ class GraphQL:
                     walk(sel["selections"], depth + 1)
 
         walk(selections, 1)
+
+    def _validate_selections(self, selections: list, fields: dict, type_name: str | None,
+                             fragments: dict, depth: int = 1) -> list:
+        """Check every selection against the type it is made on, before any resolver runs.
+
+        Two rules from the GraphQL spec (5.3.1 and 5.3.3). Together they keep a
+        response to the fields the schema declares, whatever the resolver returns:
+
+        * a field must be declared on its type. A resolver may return whole rows
+          (``SELECT *``), and a client could otherwise name any column a row holds,
+          a password hash the type leaves out included;
+        * a field whose type is an object type needs a selection set. Without one
+          the resolver's value was sent whole, every column included.
+
+        ``fields`` maps the names declared on ``type_name`` to their types. The root
+        passes its queries or mutations with ``type_name`` None, and an unknown root
+        field is not an error here (it resolves to null, as before). A type the
+        schema does not declare is not checked, and a field with a type resolver
+        registered for it counts as declared.
+        """
+        depth_cap = self.max_depth if self.max_depth > 0 else 1000
+        if depth > depth_cap:
+            return []
+        errors = []
+        type_resolvers = getattr(self.schema, "field_resolvers", {})
+        for sel in selections:
+            kind = sel.get("kind")
+            if kind in ("fragment_spread", "inline_fragment"):
+                if kind == "fragment_spread":
+                    frag = fragments.get(sel["name"])
+                    if not frag:
+                        continue  # the executor reports the missing fragment
+                    on, sub = frag.get("on"), frag["selections"]
+                else:
+                    on, sub = sel.get("on"), sel.get("selections") or []
+                if type_name is not None and on in self.schema.types:
+                    errors.extend(self._validate_selections(
+                        sub, self.schema.types[on], on, fragments, depth + 1))
+                else:
+                    errors.extend(self._validate_selections(sub, fields, type_name, fragments, depth + 1))
+                continue
+
+            name = sel["name"]
+            if name == "__typename":
+                continue
+            if name not in fields:
+                if type_name is not None and (type_name, name) not in type_resolvers:
+                    errors.append({"message": f'Cannot query field "{name}" on type "{type_name}".'})
+                continue
+            declared = fields[name]
+            if isinstance(declared, dict):
+                declared = declared.get("type")
+            child = _named_type(declared)
+            if child not in self.schema.types:
+                continue
+            if not sel.get("selections"):
+                errors.append({"message": f'Field "{name}" of type "{declared}" must have a selection of subfields.'})
+                continue
+            errors.extend(self._validate_selections(
+                sel["selections"], self.schema.types[child], child, fragments, depth + 1))
+        return errors
 
     def _resolve_selections_into(self, selections: list, resolvers: dict, parent: Any,
                                  variables: dict, context: dict, fragments: dict,
@@ -817,6 +904,7 @@ class GraphQL:
                     errors.append({"message": detail, "path": [name]})
                     return None, errors
 
+        value = _selectable(value)
         if not sel.get("selections"):
             return value, errors
 

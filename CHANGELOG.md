@@ -9,6 +9,16 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## Unreleased
+
+### Security
+
+- **A GraphQL query gets only the fields its type declares.** Nothing checked a selected field against its type, so a resolver that returned whole rows (`db.fetch("SELECT * ...").records`) handed over any column a client named, a password hash the type leaves out included. A field the type does not declare is now refused with `Cannot query field "x" on type "T".`, and an object-typed field asked for with no selection set is refused with `Field "x" of type "T" must have a selection of subfields.` Both are the GraphQL spec's rules, and both run before any resolver. A query that relied on either now gets an error instead of data: declare the field on the type. A type the schema does not declare is not checked.
+
+### Fixed
+
+- A GraphQL resolver that returns `db.fetch(...)` gets the selected fields of each row, as a list. The result came back as one object with every field null.
+
 ## 3.13.173 - 2026-12-21
 
 ### Security
