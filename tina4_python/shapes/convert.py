@@ -30,10 +30,9 @@ _NUMBER_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?", re.ASCII)
 _DATE_TEXT = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
     r"(?:T([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,9}))?)?"
-    r"(Z|[+-][0-9]{2}:[0-9]{2})?)?",
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?",
     re.ASCII,
 )
-_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 WHOLE = "must be an integer"
 NUMBER = "must be a number"
@@ -52,42 +51,44 @@ def _range(n: int):
 
 def to_whole(value):
     """A whole JSON number, or plain decimal digits with an optional sign."""
-    if isinstance(value, bool):
-        return False, WHOLE
-    if isinstance(value, int):
+    if isinstance(value, str):
+        return _whole_text(value)
+    # A JSON 1.0 or 1e3 reaches JavaScript as an integer, so a float is judged
+    # by its value too.
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return _range(int(value))
+    if isinstance(value, int) and not isinstance(value, bool):
         return _range(value)
-    if isinstance(value, float):
-        # A JSON 1.0 or 1e3 reaches JavaScript as an integer, so it is judged
-        # by its value here too.
-        if not math.isfinite(value) or not value.is_integer():
-            return False, WHOLE
-        return _range(int(value))
-    if isinstance(value, str) and _WHOLE_TEXT.fullmatch(value):
-        digits = value.lstrip("+-").lstrip("0")
-        if len(digits) > 16:
-            # Don't hand int() thousands of digits (it refuses past 4300);
-            # anything this long is out of range whichever way it points.
-            return _range(-WHOLE_MAX - 1 if value.startswith("-") else WHOLE_MAX + 1)
-        return _range(int(value))
     return False, WHOLE
+
+
+def _whole_text(text: str):
+    if not _WHOLE_TEXT.fullmatch(text):
+        return False, WHOLE
+    if len(text.lstrip("+-").lstrip("0")) > 16:
+        # Don't hand int() thousands of digits (it refuses past 4300);
+        # anything this long is out of range whichever way it points.
+        return _range(-WHOLE_MAX - 1 if text[0] == "-" else WHOLE_MAX + 1)
+    return _range(int(text))
 
 
 def to_number(value):
     """Any finite JSON number, or plain decimal text."""
-    if isinstance(value, bool):
-        return False, NUMBER
-    if isinstance(value, (int, float)):
-        try:
-            number = float(value)
-        except OverflowError:
-            return False, NUMBER
-    elif isinstance(value, str) and _NUMBER_TEXT.fullmatch(value):
-        number = float(value)
+    if isinstance(value, str):
+        number = float(value) if _NUMBER_TEXT.fullmatch(value) else math.nan
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = _float(value)
     else:
-        return False, NUMBER
-    if not math.isfinite(number):
-        return False, NUMBER
-    return True, number
+        number = math.nan
+    return (True, number) if math.isfinite(number) else (False, NUMBER)
+
+
+def _float(value) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        # A JSON integer too large for a float.
+        return math.nan
 
 
 def to_yesno(value):
@@ -104,35 +105,30 @@ def to_yesno(value):
 
 
 def to_date(value):
-    """YYYY-MM-DD, optionally with a time and an offset; no offset means UTC."""
-    if not isinstance(value, str):
+    """YYYY-MM-DD, optionally with a time and an offset; no offset means UTC.
+
+    The pattern fixes the form and the offset's range; datetime() itself
+    refuses what the calendar doesn't have (30 February, hour 24, second 60,
+    year 0)."""
+    m = _DATE_TEXT.fullmatch(value) if isinstance(value, str) else None
+    if m is None:
         return False, DATE
-    m = _DATE_TEXT.fullmatch(value)
-    if not m:
-        return False, DATE
-    year, month, day = int(m[1]), int(m[2]), int(m[3])
-    hour = int(m[4] or 0)
-    minute = int(m[5] or 0)
-    second = int(m[6] or 0)
-    micro = int((m[7] or "").ljust(6, "0")[:6] or 0)
-    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
-    if (year < 1 or not 1 <= month <= 12
-            or not 1 <= day <= (_DAYS[month - 1] if month != 2 or leap else 28)
-            or hour > 23 or minute > 59 or second > 59):
-        return False, DATE
-    offset = timedelta(0)
-    zone = m[8]
-    if zone and zone != "Z":
-        oh, om = int(zone[1:3]), int(zone[4:6])
-        if oh > 23 or om > 59:
-            return False, DATE
-        offset = timedelta(hours=oh, minutes=om) * (1 if zone[0] == "+" else -1)
+    year, month, day, hour, minute, second, fraction, zone = m.groups()
+    micro = int((fraction or "0").ljust(6, "0")[:6])
     try:
-        moment = datetime(year, month, day, hour, minute, second, micro, tzinfo=timezone.utc)
-        return True, moment - offset
-    except OverflowError:
-        # 0001-01-01T00:30+01:00 is before the first instant a date can hold.
+        moment = datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0),
+                          int(second or 0), micro, tzinfo=timezone.utc)
+        return True, moment - _offset(zone)
+    except (ValueError, OverflowError):
+        # OverflowError: 0001-01-01T00:30+01:00 is before the first instant.
         return False, DATE
+
+
+def _offset(zone) -> timedelta:
+    if not zone or zone == "Z":
+        return timedelta(0)
+    sign = 1 if zone[0] == "+" else -1
+    return sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[4:6]))
 
 
 def to_text(value):
