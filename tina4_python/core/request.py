@@ -510,7 +510,11 @@ def _parse_body(body: bytes, content_type: str) -> dict | str | None:
     if "application/json" in content_type:
         try:
             parsed = json.loads(body)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # Nested deeper than the parser can follow (json.loads recurses),
+            # the body is read as malformed JSON - the raw string - instead of
+            # the RecursionError dropping the connection (built-in server) or
+            # answering a bare 500 (uvicorn) before any route ran.
             return body.decode(errors="replace")
         # An escaped half of a surrogate pair (a high one with no low one after
         # it, or a low one alone) holds no valid text, so the body is read as

@@ -9,6 +9,12 @@ https://tina4.com/python/36-releases
 This file records framework-specific changes. The release notes above remain the
 authority for shipped versions.
 
+## Unreleased
+
+### Fixed
+
+- A JSON body nested deeper than the parser can follow, 100000 lists inside each other say, reaches the route as malformed JSON: `request.body` holds the raw text. Up to 3.13.173 the built-in server dropped the connection with no answer and uvicorn sent a bare 500, on every JSON route.
+
 ## 3.13.173 - 2026-12-21
 
 ### Security
