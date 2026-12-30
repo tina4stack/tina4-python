@@ -17,6 +17,7 @@ authority for shipped versions.
 - **A route takes a shape with `@accepts(OrderIn)`,** `.accepts(OrderIn)` on the route chain or the `accepts=` route option. The body will be read after authentication and the before-middleware. If it doesn't fit, the answer is the `VALIDATION_FAILED` 400 envelope with every problem under `errors`, and the handler isn't called. If it fits, the clean data is `request.data` and `request.body` still holds what was sent.
 - Swagger shows a route's shape as its request body, with nested shapes as their own components.
 - What counts as a whole number, a number, a yes/no, a date and text comes from one table, the same in all four frameworks (`shapes_contract.json`). Data nested more than 32 levels deep is refused before any field is read.
+- Form posts read the way a form sends them: a ticked checkbox's `"on"` is yes, and a whole-number, number or date field sent as `""` counts as left out, taking its default or null, or "is required" when it's required. `Validator.integer` still refuses `""`.
 - An app that declares no shape answers exactly as it did on 3.13.173, compared against a recording made there.
 
 ### Fixed

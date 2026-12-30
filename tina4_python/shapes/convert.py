@@ -92,12 +92,14 @@ def _float(value) -> float:
 
 
 def to_yesno(value):
-    """true/false, 1/0 and their text forms "true"/"false"/"1"/"0" - nothing else."""
+    """true/false, 1/0, their text forms "true"/"false"/"1"/"0", and "on" - the
+    text a ticked HTML checkbox with no value sends (owner, 2026-12-30). Nothing
+    else: "off", "yes" and "ON" are refused."""
     if isinstance(value, bool):
         return True, value
     if isinstance(value, (int, float)) and value in (0, 1):
         return True, value == 1
-    if value in ("true", "1"):
+    if value in ("true", "1", "on"):
         return True, True
     if value in ("false", "0"):
         return True, False

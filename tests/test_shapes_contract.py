@@ -81,6 +81,20 @@ class DeepIn(Shape):
     name = StringField()
 
 
+class FormIn(Shape):
+    count = IntegerField()
+    price = FloatField()
+    due = DateTimeField()
+    size = IntegerField(default=3)
+    label = StringField()
+
+
+class FormRequiredIn(Shape):
+    count = IntegerField(required=True)
+    price = FloatField(required=True)
+    due = DateTimeField(required=True)
+
+
 class ValueWhole(Shape):
     value = IntegerField()
 
@@ -102,7 +116,7 @@ class ValueText(Shape):
 
 
 SHAPES = {cls.__name__: cls for cls in (
-    LineIn, AddressIn, OrderIn, StrictIn, RulesIn, CharsIn, DeepIn,
+    LineIn, AddressIn, OrderIn, StrictIn, RulesIn, CharsIn, DeepIn, FormIn, FormRequiredIn,
     ValueWhole, ValueNumber, ValueYesNo, ValueDate, ValueText,
 )}
 KIND_OF = {int: "whole", float: "number", bool: "yesno", datetime: "date", str: "text"}
@@ -261,6 +275,17 @@ def _table(case_id):
     for row in given["refused"]:
         assert read_problems(shape, {"value": row["in"]}) == [
             {"field": "value", "message": row["problem"]}], row
+    for row in given.get("not_given", []):
+        # Read as the field left out: null here, the field has no default.
+        assert canonical(shape.read({"value": row["in"]}).value, field) == row["out"], row
+
+
+def _rows(case_id, shape):
+    for row in CASES[case_id]["given"]["rows"]:
+        if "clean" in row:
+            assert canonical(shape.read(row["data"])) == row["clean"], row["data"]
+        else:
+            assert read_problems(shape, row["data"]) == row["problems"], row["data"]
 
 
 def test_whole_numbers_follow_the_conversion_table():
@@ -281,6 +306,27 @@ def test_dates_follow_the_conversion_table():
 
 def test_text_follows_the_conversion_table():
     _table("SHP-20")
+
+
+def test_a_ticked_checkboxs_on_reads_as_yes_and_off_is_still_refused():
+    _table("SHP-25")
+
+
+def test_an_optional_whole_number_number_or_date_sent_as_empty_text_reads_as_not_given():
+    _rows("SHP-26", FormIn)
+
+
+def test_a_required_whole_number_number_or_date_sent_as_empty_text_is_required():
+    _rows("SHP-27", FormRequiredIn)
+
+
+def test_empty_text_in_a_list_of_whole_numbers_is_still_refused():
+    # The rule is for a field left blank on a form, not for an item of a list.
+    class Counts(Shape):
+        counts = ListField(IntegerField())
+
+    assert read_problems(Counts, {"counts": ["1", ""]}) == [
+        {"field": "counts[1]", "message": "counts[1] must be an integer"}]
 
 
 def test_a_length_counts_characters_not_bytes():

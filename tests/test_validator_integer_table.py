@@ -40,5 +40,11 @@ def test_validator_integer_refuses_the_five_values_the_frameworks_disagreed_on()
         assert _errors(value) == [{"field": "value", "message": "value must be an integer"}], value
 
 
+def test_validator_integer_still_refuses_empty_text_which_only_a_shape_reads_as_not_given():
+    # Owner, 2026-12-30: empty text is not given in shapes only.
+    for row in TABLE["not_given"]:
+        assert _errors(row["in"]) == [{"field": "value", "message": row["converter_refuses"]}], row
+
+
 def test_validator_integer_still_skips_a_field_that_is_not_there():
     assert Validator({}).integer("value").errors() == []

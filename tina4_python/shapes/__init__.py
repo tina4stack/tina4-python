@@ -120,6 +120,16 @@ def _check_field(field, where: str):
         raise TypeError(f"{where}: {e}") from None
 
 
+# A form sends "" for an input left blank. On these kinds that is the field
+# left out - its default, or "is required" (owner, 2026-12-30). Text keeps "",
+# and the converters themselves (and Validator.integer) still refuse it.
+_BLANK_IS_LEFT_OUT = frozenset(("whole", "number", "date"))
+
+
+def _left_blank(field, value) -> bool:
+    return value == "" and getattr(field, "_shape_kind", ("",))[0] in _BLANK_IS_LEFT_OUT
+
+
 def _join(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
@@ -190,7 +200,7 @@ class Shape:
         inst = cls.__new__(cls)
         for name, field in cls._shape_fields.items():
             path = _join(prefix, name)
-            if name not in data:
+            if name not in data or _left_blank(field, data[name]):
                 if field.default is not None:
                     value = _fresh(field.default)
                 else:

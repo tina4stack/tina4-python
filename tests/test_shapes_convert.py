@@ -58,5 +58,23 @@ def test_each_converter_refuses_the_rows_its_table_refuses_with_the_message_tail
         assert to_kind(row["in"]) == (False, row["problem"].removeprefix("value ")), row
 
 
+@pytest.mark.parametrize("kind", ["whole", "number", "date"])
+def test_the_converter_itself_still_refuses_empty_text_that_a_shape_reads_as_not_given(kind):
+    # Empty text is a rule of reading a field (SHP-26), not of the table.
+    to_kind, _ = CONVERTERS[kind]
+    rows = TABLES[kind]["not_given"]
+    assert rows
+    for row in rows:
+        assert to_kind(row["in"]) == (False, row["converter_refuses"].removeprefix("value ")), row
+
+
+def test_the_yes_no_converter_reads_a_ticked_checkboxs_on():
+    case = next(c for inv in FIXTURE["invariants"] for c in inv["cases"] if c["id"] == "SHP-25")["given"]
+    for row in case["accepted"]:
+        assert convert.to_yesno(row["in"]) == (True, row["out"]), row
+    for row in case["refused"]:
+        assert convert.to_yesno(row["in"]) == (False, row["problem"].removeprefix("value ")), row
+
+
 def test_every_kind_in_the_fixture_has_a_converter():
     assert set(TABLES) == set(CONVERTERS)

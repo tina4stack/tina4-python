@@ -70,6 +70,21 @@
     "is not text. Lengths count Unicode code points, not bytes and not UTF-16",
     "units - in JavaScript that is [...s].length, not s.length.",
     "",
+    "Yes/no also takes the text \"on\" as true, because a ticked HTML checkbox",
+    "with no value attribute sends it (owner, 2026-12-30). \"off\", \"yes\", \"no\"",
+    "and any other casing stay refused (SHP-18, SHP-25).",
+    "",
+    "EMPTY TEXT IS NOT GIVEN on a whole-number, number or date field (owner,",
+    "2026-12-30): a form sends \"\" for an input left blank. Reading a shape,",
+    "such a field sent as \"\" is treated exactly as if it were left out: it",
+    "takes its default or null, and a required one is \"is required\" (SHP-26,",
+    "SHP-27). The rule belongs to reading a field, not to the converter, so",
+    "Validator.integer still refuses \"\" and the converter itself still",
+    "refuses it; the tables list \"\" under `not_given` for that reason. It is",
+    "only exactly \"\" (\" \" is still refused), only on those three kinds (\"\"",
+    "is text for a text field and refused for yes/no), and only for a field,",
+    "not for an item of a list.",
+    "",
     "THE OTHER RULES, all pinned by cases below:",
     "  - a field left out takes its default, or null when it has none; a field",
     "    sent as null stays null - the default never fills a null (SHP-06/08);",
@@ -206,6 +221,22 @@
     "DeepIn": {
       "fields": [
         {"name": "name", "kind": "text"}
+      ]
+    },
+    "FormIn": {
+      "fields": [
+        {"name": "count", "kind": "whole"},
+        {"name": "price", "kind": "number"},
+        {"name": "due", "kind": "date"},
+        {"name": "size", "kind": "whole", "default": 3},
+        {"name": "label", "kind": "text"}
+      ]
+    },
+    "FormRequiredIn": {
+      "fields": [
+        {"name": "count", "kind": "whole", "required": true},
+        {"name": "price", "kind": "number", "required": true},
+        {"name": "due", "kind": "date", "required": true}
       ]
     },
     "ValueWhole": {"fields": [{"name": "value", "kind": "whole"}]},
@@ -361,6 +392,29 @@
             {"extra_list_depth": 5000, "problems": [{"field": "data", "message": "data must be at most 32 levels deep"}]}
           ]},
           "then": {"each_row": "32 levels reads, 33 and more are refused before any field is read, and 5000 neither raises the language's own stack error nor reports more than this one problem"}
+        },
+        {
+          "id": "SHP-26",
+          "name": "an optional whole number number or date sent as empty text reads as not given",
+          "given": {"shape": "FormIn", "rows": [
+            {"data": {"count": "", "price": "", "due": "", "size": "", "label": ""}, "clean": {"count": null, "price": null, "due": null, "size": 3, "label": ""}},
+            {"data": {"count": "4", "price": "2.50", "due": "2026-12-30", "size": "5", "label": "x"}, "clean": {"count": 4, "price": 2.5, "due": "2026-12-30T00:00:00.000Z", "size": 5, "label": "x"}},
+            {"data": {"count": " ", "label": ""}, "problems": [{"field": "count", "message": "count must be an integer"}]}
+          ]},
+          "then": {"each_row": "empty text on a whole-number, number or date field is the field left out: null, or its default (size is 3); empty text on a text field is text; only exactly empty text counts, so a space is still refused"}
+        },
+        {
+          "id": "SHP-27",
+          "name": "a required whole number number or date sent as empty text is required",
+          "given": {"shape": "FormRequiredIn", "rows": [
+            {"data": {"count": "", "price": "", "due": ""}, "problems": [
+              {"field": "count", "message": "count is required"},
+              {"field": "price", "message": "price is required"},
+              {"field": "due", "message": "due is required"}
+            ]},
+            {"data": {"count": "1", "price": "0", "due": "2026-12-30T10:15Z"}, "clean": {"count": 1, "price": 0.0, "due": "2026-12-30T10:15:00.000Z"}}
+          ]},
+          "then": {"each_row": "a required field sent as empty text reports is required, exactly as if it were left out; filled in, it reads"}
         }
       ]
     },
@@ -442,7 +496,6 @@
               {"in": "1e3", "problem": "value must be an integer"},
               {"in": " 12", "problem": "value must be an integer"},
               {"in": "12 ", "problem": "value must be an integer"},
-              {"in": "", "problem": "value must be an integer"},
               {"in": "twelve", "problem": "value must be an integer"},
               {"in": "\u0661\u0662", "problem": "value must be an integer"},
               {"in": [1], "problem": "value must be an integer"},
@@ -451,9 +504,12 @@
               {"in": "9007199254740993", "problem": "value must be at most 9007199254740991"},
               {"in": 1e20, "problem": "value must be at most 9007199254740991"},
               {"in": -9007199254740992, "problem": "value must be at least -9007199254740991"}
+            ],
+            "not_given": [
+              {"in": "", "out": null, "converter_refuses": "value must be an integer"}
             ]
           },
-          "then": {"each_row": "accepted rows come back as the language's integer type equal to out; refused rows report exactly the problem"}
+          "then": {"each_row": "accepted rows come back as the language's integer type equal to out; refused rows report exactly the problem; a not_given row reads as the field left out (null here, the field has no default), while the converter alone, and Validator.integer, still refuse it with converter_refuses"}
         },
         {
           "id": "SHP-17",
@@ -478,7 +534,6 @@
               {"in": "5.", "problem": "value must be a number"},
               {"in": "1,5", "problem": "value must be a number"},
               {"in": " 2.5", "problem": "value must be a number"},
-              {"in": "", "problem": "value must be a number"},
               {"in": "NaN", "problem": "value must be a number"},
               {"in": "Infinity", "problem": "value must be a number"},
               {"in": "0x1A", "problem": "value must be a number"},
@@ -486,9 +541,12 @@
               {"in": "\u0662.\u0665", "problem": "value must be a number"},
               {"in": [], "problem": "value must be a number"},
               {"in": {}, "problem": "value must be a number"}
+            ],
+            "not_given": [
+              {"in": "", "out": null, "converter_refuses": "value must be a number"}
             ]
           },
-          "then": {"each_row": "accepted rows come back as the language's floating type equal to out; refused rows report exactly the problem"}
+          "then": {"each_row": "accepted rows come back as the language's floating type equal to out; refused rows report exactly the problem; a not_given row reads as the field left out (null here), while the converter alone still refuses it with converter_refuses"}
         },
         {
           "id": "SHP-18",
@@ -503,14 +561,14 @@
               {"in": 0, "out": false},
               {"in": 1.0, "out": true},
               {"in": "1", "out": true},
-              {"in": "0", "out": false}
+              {"in": "0", "out": false},
+              {"in": "on", "out": true}
             ],
             "refused": [
               {"in": "True", "problem": "value must be true or false"},
               {"in": "FALSE", "problem": "value must be true or false"},
               {"in": "yes", "problem": "value must be true or false"},
               {"in": "no", "problem": "value must be true or false"},
-              {"in": "on", "problem": "value must be true or false"},
               {"in": "off", "problem": "value must be true or false"},
               {"in": "t", "problem": "value must be true or false"},
               {"in": "", "problem": "value must be true or false"},
@@ -558,13 +616,15 @@
               {"in": "2026-12-30T10:15:30.1234567890Z", "problem": "value must be a valid date"},
               {"in": "2026-12-30T10:15:30+0200", "problem": "value must be a valid date"},
               {"in": "2026-12-30T10:15:30+24:00", "problem": "value must be a valid date"},
-              {"in": "", "problem": "value must be a valid date"},
               {"in": 1767052800, "problem": "value must be a valid date"},
               {"in": true, "problem": "value must be a valid date"},
               {"in": [], "problem": "value must be a valid date"}
+            ],
+            "not_given": [
+              {"in": "", "out": null, "converter_refuses": "value must be a valid date"}
             ]
           },
-          "then": {"each_row": "accepted rows come back as the language's date-time type, equal to out when written as UTC to the millisecond; refused rows report exactly the problem"}
+          "then": {"each_row": "accepted rows come back as the language's date-time type, equal to out when written as UTC to the millisecond; refused rows report exactly the problem; a not_given row reads as the field left out (null here), while the converter alone still refuses it with converter_refuses"}
         },
         {
           "id": "SHP-20",
@@ -598,6 +658,24 @@
             {"data": {"word": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"}, "problems": [{"field": "word", "message": "word must be at most 4 characters"}]}
           ]},
           "then": {"each_row": "four code points pass max_length 4 whatever their bytes (cafe with an accent is 5 bytes; four emoji are 16 bytes and 8 UTF-16 units); five are refused"}
+        },
+        {
+          "id": "SHP-25",
+          "name": "a ticked checkbox's on reads as yes and off is still refused",
+          "given": {"shape": "ValueYesNo", "kind": "yesno",
+            "accepted": [
+              {"in": "on", "out": true}
+            ],
+            "refused": [
+              {"in": "off", "problem": "value must be true or false"},
+              {"in": "ON", "problem": "value must be true or false"},
+              {"in": "On", "problem": "value must be true or false"},
+              {"in": "yes", "problem": "value must be true or false"},
+              {"in": "no", "problem": "value must be true or false"},
+              {"in": "", "problem": "value must be true or false"}
+            ]
+          },
+          "then": {"each_row": "\"on\" comes back as the boolean true; every refused row reports exactly the problem. Owner, 2026-12-30: a ticked HTML checkbox with no value sends \"on\"; an unticked one sends nothing, which is a field left out. Empty text is not a yes/no."}
         }
       ]
     },
