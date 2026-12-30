@@ -1549,7 +1549,7 @@ def _next_steps_for(target: str, name: str, resolution: dict, flags: dict) -> li
         return [
             f"Edit src/services/{slug}_consumer.py: implement handle_{slug}(data) to process ONE job",
             f"Produce a job:  from src.services.{slug}_consumer import publish_{slug}; publish_{slug}({{...}})",
-            f"The consumer is discovered by ServiceRunner (src/services); tina4 serve runs it",
+            f"Run the worker: tina4python queue work {topic}",
             f"Run the co-emitted test:  .venv/bin/python -m pytest tests/test_{slug}.py",
         ]
 
@@ -3365,8 +3365,10 @@ def _gen_queue(name: str, flags: dict = None):
         "Produce from anywhere:   publish___SLUG__({...})\n"
         "The consumer is a long-running worker wired as a daemon `service` so\n"
         '    ServiceRunner().discover("src/services") + runner.start()\n'
-        "runs it without blocking boot (consume() is an endless generator).\n"
+        "runs it without blocking boot, and runner.stop() ends it between jobs.\n"
         '"""\n'
+        "import threading\n"
+        "\n"
         "from tina4_python.queue import Queue\n"
         "\n"
         "\n"
@@ -3381,10 +3383,18 @@ def _gen_queue(name: str, flags: dict = None):
         "__BODY__"
         "\n\n"
         "def consume___SLUG__(context=None):\n"
-        '    """Long-running __TOPIC__ worker. consume() yields Jobs; ack with\n'
-        "    job.complete(), nack with job.fail(). `context` is the ServiceContext\n"
-        '    when run under ServiceRunner (unused here)."""\n'
-        '    for job in Queue(topic="__TOPIC__").consume():\n'
+        '    """Long-running __TOPIC__ worker: takes one job at a time, acks it with\n'
+        "    job.complete(), nacks it with job.fail(). `context` is the ServiceContext\n"
+        "    under ServiceRunner; it polls until runner.stop() sets\n"
+        "    context.stop_event. Called with no context it polls until the process\n"
+        '    ends."""\n'
+        '    queue = Queue(topic="__TOPIC__")\n'
+        "    stop = context.stop_event if context is not None else threading.Event()\n"
+        "    while not stop.is_set():\n"
+        "        job = queue.pop()\n"
+        "        if job is None:\n"
+        "            stop.wait(1)            # idle: poll once a second, wake at once on stop\n"
+        "            continue\n"
         "        try:\n"
         "            handle___SLUG__(job.data)\n"
         "            job.complete()          # ack — job done, remove from the queue\n"
