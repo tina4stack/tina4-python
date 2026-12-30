@@ -207,7 +207,7 @@ class Request:
         "method", "path", "raw_path", "url", "scheme", "query_string", "params", "query",
         "headers", "body", "raw_body", "cookies", "files", "ip", "remote_ip",
         "content_type", "session", "user", "_route_params", "_handler", "_frozen",
-        "_tina4_rate_decision",
+        "_tina4_rate_decision", "data",
     )
 
     def __init__(self):
@@ -232,6 +232,8 @@ class Request:
         self.remote_ip: str = ""        # Raw socket peer (never X-Forwarded-For) — for trust decisions
         self.content_type: str = ""
         self.session = None             # Set by session middleware
+        self.data = None                # Clean data from the route's shape (ADR-0124);
+                                        # None on a route without one.
         self.user = None                # Authenticated payload — set by auth middleware
                                         # after token validation (REQ-PY-NO-USER, 3.13.99).
         self._route_params: dict = {}   # Dynamic route params ({id}, etc.)
@@ -510,7 +512,11 @@ def _parse_body(body: bytes, content_type: str) -> dict | str | None:
     if "application/json" in content_type:
         try:
             parsed = json.loads(body)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # Nested deeper than the parser can follow (json.loads recurses),
+            # the body is read as malformed JSON - the raw string - instead of
+            # the RecursionError dropping the connection (built-in server) or
+            # answering a bare 500 (uvicorn) before any route ran.
             return body.decode(errors="replace")
         # An escaped half of a surrogate pair (a high one with no low one after
         # it, or a low one alone) holds no valid text, so the body is read as

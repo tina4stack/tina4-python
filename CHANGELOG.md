@@ -11,13 +11,28 @@ authority for shipped versions.
 
 ## Unreleased
 
+### Added: shapes (ADR-0124, feature 143)
+
+- **A shape declares what outside data should look like, and reading against it gives back clean data or every problem at once.** It's declared with the ORM's field classes, plus `ShapeField` for a nested shape and `ListField` for a list, in `tina4_python.shapes`. `OrderIn.read(data)` returns an `OrderIn` whose values are their declared types, or raises `ShapeError` whose `problems` lists each `{field, message}`, with paths such as `lines[0].quantity`. A field the shape doesn't name is dropped; a shape with `refuse_unknown = True` reports it instead. Type hints are never read.
+- **A route takes a shape with `@accepts(OrderIn)`,** `.accepts(OrderIn)` on the route chain or the `accepts=` route option. The body will be read after authentication and the before-middleware. If it doesn't fit, the answer is the `VALIDATION_FAILED` 400 envelope with every problem under `errors`, and the handler isn't called. If it fits, the clean data is `request.data` and `request.body` still holds what was sent.
+- Swagger shows a route's shape as its request body, with nested shapes as their own components.
+- What counts as a whole number, a number, a yes/no, a date and text comes from one table, the same in all four frameworks (`shapes_contract.json`). Data nested more than 32 levels deep is refused before any field is read.
+- Form posts read the way a form sends them: a ticked checkbox's `"on"` is yes, and a whole-number, number or date field sent as `""` counts as left out, taking its default or null, or "is required" when it's required. `Validator.integer` still refuses `""`.
+- An app that declares no shape answers exactly as it did on 3.13.173, compared against a recording made there.
+
 ### Fixed
 
+- `Validator.integer` follows the same table as shapes. Python accepted `1.5` and `"1_000"`, because `int()` reads both, while PHP and Node refused them.
+- A JSON body nested deeper than the parser can follow, 100000 lists inside each other say, reaches the route as malformed JSON: `request.body` holds the raw text. Up to 3.13.173 the built-in server dropped the connection with no answer and uvicorn sent a bare 500, on every JSON route.
 - **A streamed (SSE) response notices its client leaving.** Neither server told a `response.stream()` generator that the client had gone. Under uvicorn a ticking generator ran on forever after the tab closed, and one that produced faster than the client read spun the event loop until the process was killed. An idle generator, waiting for its next event, was never closed on either server, so its `finally` never ran. Now the stream listens for the disconnect: the generator is stopped and closed at once, its `finally` runs, and the server goes on serving.
 - A client leaving a stream is logged at DEBUG as `SSE/stream client disconnected`, however the operating system reports it. On the built-in server it used to be an ERROR that blamed the generator: `SSE/stream source error: Connection lost`, or on Windows, when the client's connection was reset, `SSE/stream source error: [WinError 64] The specified network name is no longer available`. A reset, a broken pipe and an aborted connection (`ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, WinError 64, 10053, 10054) are all the client leaving. A generator that really raises is still an ERROR `SSE/stream source error`.
 - The built-in server's ASGI `receive()` now does what the ASGI spec says after the request body: it waits, and answers `http.disconnect` when the client closes. Only a streamed response asks for it.
 - The consumer `tina4python generate queue` writes stops when its service stops. It wrapped `Queue.consume()`, which never returns, so `runner.stop()` waited out its five-second join and left the thread polling the queue. It now takes one job at a time with `pop()` and returns once `context.stop_event` is set, waking at once when it is idle. Existing consumer files are not rewritten: generate a new one or copy the loop across.
 - `generate queue` no longer says `tina4 serve` runs the consumer: nothing starts `src/services` on serve. The step now reads `Run the worker: tina4python queue work <topic>`.
+
+### Upgrading
+
+- **`Validator.integer` refuses more than it did.** A whole number is a JSON number with no fraction, or plain digits with an optional sign, from -9007199254740991 to 9007199254740991. It now refuses `1.5` and any other number with a fraction, `"1_000"`, text with a space round the digits, digits from other scripts, and whole numbers past that range, which it accepted. `true`, hex and `"1e3"` stay refused. If a client sends one of these, have it send plain digits, or read the field as a number. The message for an out-of-range value is `<field> must be at most 9007199254740991` (or at least the negative).
 
 ## 3.13.173 - 2026-12-21
 

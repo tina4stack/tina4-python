@@ -2246,9 +2246,34 @@ def _handler_args(handler, request, response, params: dict) -> tuple[list, dict]
     return _args, _kwargs
 
 
+def _read_shape(shape, request: Request, response: Response) -> Response | None:
+    """Put the clean data on ``request.data``, or answer the route's 400.
+
+    The answer is the existing envelope - VALIDATION_FAILED, its message the
+    first problem's - with every problem added under ``errors``.
+    """
+    from tina4_python.shapes import ShapeError
+    from tina4_python.core.response import error_response
+    try:
+        request.data = shape.read(request.body)
+        return None
+    except ShapeError as e:
+        envelope = error_response("VALIDATION_FAILED", e.problems[0]["message"], 400)
+        envelope["errors"] = e.problems
+        return response.json(envelope, 400)
+
+
 async def _invoke_handler(request: Request, response: Response, route: dict, params: dict) -> Response:
     """Call the route handler with the correct arguments."""
     import inspect
+    # tina4: ADR-0124 - a route with a shape reads its body here, after auth and
+    # the before-middleware, so bad data never reaches the handler. A route
+    # without one carries no "accepts" key and takes no new step at all.
+    shape = route.get("accepts")
+    if shape is not None:
+        refused = _read_shape(shape, request, response)
+        if refused is not None:
+            return refused
     _args, _kwargs = _handler_args(route["handler"], request, response, params)
 
     # A SYNC HANDLER RUNS IN A THREAD, AN ASYNC ONE RUNS ON THE LOOP.
