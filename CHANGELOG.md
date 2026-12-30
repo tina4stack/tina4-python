@@ -23,6 +23,9 @@ authority for shipped versions.
 
 - `Validator.integer` follows the same table as shapes. Python accepted `1.5` and `"1_000"`, because `int()` reads both, while PHP and Node refused them.
 - A JSON body nested deeper than the parser can follow, 100000 lists inside each other say, reaches the route as malformed JSON: `request.body` holds the raw text. Up to 3.13.173 the built-in server dropped the connection with no answer and uvicorn sent a bare 500, on every JSON route.
+- **A streamed (SSE) response notices its client leaving.** Neither server told a `response.stream()` generator that the client had gone. Under uvicorn a ticking generator ran on forever after the tab closed, and one that produced faster than the client read spun the event loop until the process was killed. An idle generator, waiting for its next event, was never closed on either server, so its `finally` never ran. Now the stream listens for the disconnect: the generator is stopped and closed at once, its `finally` runs, and the server goes on serving.
+- A client leaving a stream is logged at DEBUG as `SSE/stream client disconnected`, however the operating system reports it. On the built-in server it used to be an ERROR that blamed the generator: `SSE/stream source error: Connection lost`, or on Windows, when the client's connection was reset, `SSE/stream source error: [WinError 64] The specified network name is no longer available`. A reset, a broken pipe and an aborted connection (`ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, WinError 64, 10053, 10054) are all the client leaving. A generator that really raises is still an ERROR `SSE/stream source error`.
+- The built-in server's ASGI `receive()` now does what the ASGI spec says after the request body: it waits, and answers `http.disconnect` when the client closes. Only a streamed response asks for it.
 
 ### Upgrading
 
