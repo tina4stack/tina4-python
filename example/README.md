@@ -797,7 +797,6 @@ Auto-generated from ORM models — zero schema writing:
 
 ```python
 # src/routes/api/graphql.py
-from tina4_python.core.router import get, post, noauth
 from tina4_python.graphql import GraphQL
 from src.orm.product import Product
 from src.orm.category import Category
@@ -820,13 +819,7 @@ gql.schema.add_query(
     ]
 )
 
-@noauth()
-@post("/api/graphql")
-async def graphql_endpoint(request, response):
-    query = request.body.get("query", "")
-    variables = request.body.get("variables", {})
-    result = gql.execute(query, variables)
-    return response(result)
+gql.register_route("/api/graphql")   # public POST, application/json only (415 otherwise)
 ```
 
 **Example queries:**
