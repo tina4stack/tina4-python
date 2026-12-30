@@ -55,12 +55,15 @@ def _reachable(url) -> bool:
 def _live_engines():
     live = []
     for name, cfg in ENGINES.items():
+        # Ultipa CE's licence forbids hosted environments, GitHub's runners
+        # included, so its cases carry ultipa_lab: CI deselects them and the lab
+        # (TINA4_TEST_ULTIPA_URL, lab/ultipa) runs them.
+        marks = [pytest.mark.ultipa_lab] if name == "ultipa" else []
         url = os.environ.get(cfg["env"])
-        if url and _reachable(url):
-            live.append(pytest.param(name, id=name))
-        else:
-            live.append(pytest.param(name, marks=pytest.mark.skip(
-                reason=f"[needs:{name}] {name} not configured/reachable ({cfg['env']})"), id=name))
+        if not (url and _reachable(url)):
+            marks.append(pytest.mark.skip(
+                reason=f"[needs:{name}] {name} not configured/reachable ({cfg['env']})"))
+        live.append(pytest.param(name, marks=marks, id=name))
     return live
 
 
@@ -213,8 +216,11 @@ def test_graph_write_fails_loud(graph):
     assert graph.get_error() is not None
 
 
-@pytest.mark.skipif(not os.environ.get("TINA4_TEST_ULTIPA_URL"),
-                    reason="[needs:ultipa] needs a graph engine port to point the black hole at")
+# No engine is dialled (the host is a black hole), so the gate is the driver,
+# not an engine URL: graph_live sends it to the graph job, which installs the
+# graph extra (tina4-ultipa included). It used to skip unless an Ultipa URL was
+# set, which CI never sets, so it ran nowhere but the lab.
+@pytest.mark.graph_live
 def test_graph_connect_timeout(monkeypatch):
     """An unreachable host throws GraphConnectTimeout within the bound, naming
     host and port (mirrors the relational connect-timeout contract)."""
@@ -228,8 +234,9 @@ def test_graph_connect_timeout(monkeypatch):
     assert "10.255.255.1" in str(excinfo.value) and "60071" in str(excinfo.value)
 
 
-@pytest.mark.skipif(not os.environ.get("TINA4_TEST_ARANGO_URL"),
-                    reason="[needs:arango] the run that provisions ArangoDB installs its driver")
+# Needs python-arango, not a server: graph_live sends it to the graph job, which
+# installs the graph extra. The main job deselects it instead of skipping it.
+@pytest.mark.graph_live
 @pytest.mark.parametrize("target", ["black-hole", "refusing-listener"])
 def test_arango_connect_honours_the_bound(monkeypatch, target):
     """The Arango connect gives up within TINA4_GRAPH_CONNECT_TIMEOUT.

@@ -297,30 +297,38 @@ LOCK_HELD_SLOW = {"firebird", "mysql"}
 
 def _lock_holder(served):
     """Firebird has no sleep, and MySQL's follows the server clock: hold the probe
-    row's lock for 2s from our own connection instead."""
+    row's lock for 2s from our own connection instead.
+
+    Returns (thread, locked): `locked` is set once the row lock is really held.
+    The slow request starts only then. A fixed 0.3s head start lost the race on
+    a loaded host: the holder was still connecting, the slow UPDATE took the
+    free row lock at once, and the probe "proved nothing" (MEASURED in WSL, 0.64s
+    against the 1.5s floor)."""
     if served["engine"] not in LOCK_HELD_SLOW:
-        return None
+        return None, None
+    locked = threading.Event()
 
     def hold():
         db = _database(served["url"], served["user"], served["password"])
         try:
             db.start_transaction()
             db.execute("UPDATE t4conc_lock SET v = v + 1 WHERE id = 1")
+            locked.set()
             time.sleep(2.0)
             db.rollback()
         finally:
             db.close()
-    return threading.Thread(target=hold)
+    return threading.Thread(target=hold), locked
 
 
 def _probe_during_slow(served, slow_path, probe_path):
     """(probe seconds, slow seconds) for probe_path fired 0.3s into slow_path."""
     port = served["port"]
     outcome = {}
-    holder = _lock_holder(served)
+    holder, locked = _lock_holder(served)
     if holder:
         holder.start()
-        time.sleep(0.3)
+        assert locked.wait(30), "the lock holder never took the probe row's lock"
     slow = threading.Thread(target=lambda: outcome.setdefault("slow", _get(port, slow_path)))
     slow.start()
     time.sleep(0.3)

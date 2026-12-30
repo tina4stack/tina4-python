@@ -426,9 +426,17 @@ CONNECT_MATRIX = [(t, p) for t, p in MATRIX if not (t == HOSTLESS_TEMPLATE and "
 
 
 def _connect_cases(schemes):
-    cases = [(s, t, p) for s in schemes for t, p in CONNECT_MATRIX]
-    ids = [f"{s}-t{TEMPLATES.index(t) + 1}-{p}" for s, t, p in cases]
-    return pytest.mark.parametrize("scheme, template, password", cases, ids=ids)
+    # A host-less case dials the scheme's DEFAULT port on localhost, so it needs
+    # that port free for its refusing listener. The main CI job runs a service
+    # container on most of those ports (3306, 6379, 27017, ...), where these
+    # cases could only skip, so they carry default_ports: the main job deselects
+    # them and the isolated job, which runs no service container, runs them.
+    cases = [
+        pytest.param(s, t, p, id=f"{s}-t{TEMPLATES.index(t) + 1}-{p}",
+                     marks=[pytest.mark.default_ports] if t in HOSTLESS else [])
+        for s in schemes for t, p in CONNECT_MATRIX
+    ]
+    return pytest.mark.parametrize("scheme, template, password", cases)
 
 
 def _target(listeners, template, scheme, password) -> str:

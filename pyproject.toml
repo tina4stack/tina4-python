@@ -100,6 +100,11 @@ test = [
     "openapi-spec-validator>=0.7",
     # TEST-ONLY: exercises Feature 140's optional native crypto capability.
     "cryptography>=50.0.0",
+    # TEST-ONLY: the dev admin reads current memory through psutil when it is
+    # installed (tina4_python/dev_admin). tests/test_dev_admin_memory.py proves
+    # that branch against the kernel's VmRSS; without psutil here it could only
+    # skip. psutil has no dependencies of its own.
+    "psutil>=7.0",
 ]
 
 [dependency-groups]
@@ -145,6 +150,11 @@ testpaths = ["tests"]
 markers = [
     "slow: a test that needs real wall-clock time to reproduce a timing bug (deselect with -m 'not slow')",
     "graph_live: a case that needs a live graph engine; CI runs these in the graph job (deselect with -m 'not graph_live')",
+    "firebird: a case that needs a live Firebird; CI runs these in the firebird job (tests/conftest.py also applies it to [firebird] engine cases and [needs:firebird] skipifs)",
+    "ultipa_lab: an Ultipa case; Ultipa CE may not run on hosted CI (its licence), so CI deselects these and the lab runs them",
+    "default_ports: needs every service default port on localhost free; CI runs these in the isolated job, where no service container listens",
+    "oidc: needs the Keycloak tina4-contract realm (TINA4_TEST_OIDC_ISSUER); CI runs these in the isolated job",
+    "non_linux: needs a platform without /proc (Windows, macOS); CI runs these in the non-linux job",
 ]
 
 [tool.ruff]

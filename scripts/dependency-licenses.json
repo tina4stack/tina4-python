@@ -274,6 +274,15 @@
     },
     {
       "ecosystem": "pypi",
+      "name": "psutil",
+      "version": "7.2.2",
+      "platform": "",
+      "lock_license": "NOASSERTION",
+      "upstream_declaration": "BSD-3-Clause",
+      "evidence": "https://pypi.org/pypi/psutil/7.2.2/json"
+    },
+    {
+      "ecosystem": "pypi",
       "name": "psycopg2-binary",
       "version": "2.9.11",
       "platform": "",
